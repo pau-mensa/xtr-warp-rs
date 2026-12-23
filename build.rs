@@ -1,7 +1,10 @@
-use std::env;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[cfg(feature = "legacy-torch")]
+use std::{env, path::PathBuf, process::Command};
 
+#[cfg(not(feature = "legacy-torch"))]
+fn main() {}
+
+#[cfg(feature = "legacy-torch")]
 fn main() {
     // Declare the custom cfg we flip from build_cuda_shim so downstream
     // `#[cfg(xtr_has_cuda_shim)]` stops emitting a rustc lint.
@@ -43,6 +46,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 
+#[cfg(feature = "legacy-torch")]
 fn build_cuda_shim() -> Result<(), String> {
     // libtorch include/lib — pulled from torch-sys env via DEP_TCH_*.
     let torch_lib = env::var_os("DEP_TCH_LIBTORCH_LIB")
@@ -66,8 +70,8 @@ fn build_cuda_shim() -> Result<(), String> {
     //   1) venv nvidia/cuda_runtime/include  (pip-installed CUDA)
     //   2) /usr/local/cuda/include
     //   3) /opt/cuda/include
-    let cuda_include = find_cuda_include()
-        .ok_or("no cuda_runtime.h found in common locations".to_string())?;
+    let cuda_include =
+        find_cuda_include().ok_or("no cuda_runtime.h found in common locations".to_string())?;
 
     // PyTorch 2.x wheels since ~2.6 use the CXX11 ABI (=1). Older wheels
     // use =0. Ask python at build time to avoid guessing.
@@ -91,7 +95,10 @@ fn build_cuda_shim() -> Result<(), String> {
 
     // We statically link the shim into the cdylib via cc, but the shim
     // calls into libc10_cuda's C++ API, which we must link against.
-    println!("cargo:rustc-link-search=native={}", torch_lib_path.display());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        torch_lib_path.display()
+    );
     println!("cargo:rustc-link-lib=c10_cuda");
     println!("cargo:rustc-link-lib=c10");
     println!("cargo:rustc-cfg=xtr_has_cuda_shim");
@@ -99,6 +106,7 @@ fn build_cuda_shim() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "legacy-torch")]
 fn find_cuda_include() -> Option<PathBuf> {
     // Preference order:
     //   1) triton's bundled CUDA headers (has both cuda_runtime.h AND
@@ -120,18 +128,16 @@ fn find_cuda_include() -> Option<PathBuf> {
         }
     };
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = ask(
-        "import triton.backends.nvidia as m, os; \
-         print(os.path.join(os.path.dirname(m.__file__), 'include'))",
-    ) {
+    if let Some(p) = ask("import triton.backends.nvidia as m, os; \
+         print(os.path.join(os.path.dirname(m.__file__), 'include'))")
+    {
         candidates.push(p);
     }
     candidates.push(PathBuf::from("/usr/local/cuda/include"));
     candidates.push(PathBuf::from("/opt/cuda/include"));
-    if let Some(p) = ask(
-        "import nvidia.cuda_runtime as m, os; \
-         print(os.path.join(os.path.dirname(m.__file__), 'include'))",
-    ) {
+    if let Some(p) = ask("import nvidia.cuda_runtime as m, os; \
+         print(os.path.join(os.path.dirname(m.__file__), 'include'))")
+    {
         candidates.push(p);
     }
     for c in candidates {
@@ -144,6 +150,7 @@ fn find_cuda_include() -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "legacy-torch")]
 fn detect_cxx11_abi() -> String {
     // Default to CXX11 ABI enabled (modern torch wheels).
     let default = "1".to_string();
@@ -163,9 +170,4 @@ fn detect_cxx11_abi() -> String {
         }
     }
     default
-}
-
-#[allow(dead_code)]
-fn _path_exists(p: &Path) -> bool {
-    p.exists()
 }

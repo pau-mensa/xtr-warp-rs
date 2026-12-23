@@ -5,105 +5,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tch::{Device, Kind, Tensor};
 
-use crate::utils::types::{
-    IndexMetadata, IndexShard, ShardedIndex, SharedIndexState,
-};
+use crate::utils::types::{IndexMetadata, IndexShard, ShardedIndex, SharedIndexState};
 
-/// Parse a NPY file header, returning (data_offset, shape, tch_kind).
-fn parse_npy_header(path: &Path) -> Result<(u64, Vec<i64>, Kind)> {
-    let data =
-        std::fs::read(path).with_context(|| format!("Failed to read NPY file {:?}", path))?;
+use crate::storage::compacted::{residuals_path, CompactedLayout};
+use crate::storage::npy::{Dtype, NpyHeader};
 
-    // Magic: \x93NUMPY
-    anyhow::ensure!(
-        data.len() >= 10 && &data[..6] == b"\x93NUMPY",
-        "Not a valid NPY file: {:?}",
-        path
-    );
-
-    let major = data[6];
-    let header_len: usize;
-    let header_start: usize;
-
-    if major == 1 {
-        header_len = u16::from_le_bytes([data[8], data[9]]) as usize;
-        header_start = 10;
-    } else if major == 2 {
-        anyhow::ensure!(data.len() >= 12, "NPY v2 header too short");
-        header_len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
-        header_start = 12;
-    } else {
-        anyhow::bail!("Unsupported NPY version {}", major);
-    }
-
-    let data_offset = (header_start + header_len) as u64;
-    let header_str = std::str::from_utf8(&data[header_start..header_start + header_len])
-        .context("NPY header is not valid UTF-8")?;
-
-    // Parse 'descr'
-    let descr = extract_npy_field(header_str, "descr")
-        .ok_or_else(|| anyhow!("Missing 'descr' in NPY header"))?;
-    let kind = match descr.as_str() {
-        "<i4" | "=i4" => Kind::Int,
-        "<i8" | "=i8" => Kind::Int64,
-        "|u1" | "<u1" | ">u1" => Kind::Uint8,
-        "<f4" | "=f4" => Kind::Float,
-        "<f2" | "=f2" => Kind::Half,
-        "<f8" | "=f8" => Kind::Double,
-        other => anyhow::bail!("Unsupported NPY dtype: '{}'", other),
-    };
-
-    // Parse 'fortran_order'
-    let fortran =
-        extract_npy_field(header_str, "fortran_order").unwrap_or_else(|| "False".to_string());
-    anyhow::ensure!(
-        fortran == "False",
-        "Fortran-order NPY files are not supported"
-    );
-
-    // Parse 'shape'
-    let shape_str = extract_npy_field(header_str, "shape")
-        .ok_or_else(|| anyhow!("Missing 'shape' in NPY header"))?;
-    let shape: Vec<i64> = shape_str
-        .trim_matches(|c| c == '(' || c == ')')
-        .split(',')
-        .filter_map(|s| {
-            let s = s.trim();
-            if s.is_empty() {
-                None
-            } else {
-                s.parse().ok()
-            }
-        })
-        .collect();
-
-    anyhow::ensure!(!shape.is_empty(), "Empty shape in NPY header");
-
-    Ok((data_offset, shape, kind))
-}
-
-/// Extract a value for a given key from the NPY header dict string.
-/// The header looks like: {'descr': '<f4', 'fortran_order': False, 'shape': (100, 128), }
-fn extract_npy_field(header: &str, key: &str) -> Option<String> {
-    let pattern = format!("'{}':", key);
-    let idx = header.find(&pattern)?;
-    let rest = &header[idx + pattern.len()..];
-    let rest = rest.trim_start();
-
-    if rest.starts_with('\'') {
-        // String value
-        let end = rest[1..].find('\'')?;
-        Some(rest[1..1 + end].to_string())
-    } else if rest.starts_with('(') {
-        // Tuple value
-        let end = rest.find(')')?;
-        Some(rest[..=end].to_string())
-    } else {
-        // Bare value (e.g. True/False)
-        let end = rest
-            .find(|c: char| c == ',' || c == '}')
-            .unwrap_or(rest.len());
-        Some(rest[..end].trim().to_string())
+fn tensor_kind(dtype: Dtype) -> Kind {
+    match dtype {
+        Dtype::U8 => Kind::Uint8,
+        Dtype::I32 => Kind::Int,
+        Dtype::I64 => Kind::Int64,
+        Dtype::F16 => Kind::Half,
+        Dtype::F32 => Kind::Float,
+        Dtype::F64 => Kind::Double,
     }
 }
 
@@ -151,34 +65,13 @@ impl IndexLoader {
         row_count: i64,
         target_device: Device,
     ) -> Result<Tensor> {
-        use std::io::{Read as _, Seek, SeekFrom};
-
-        let (data_offset, shape, kind) = parse_npy_header(path)?;
-        anyhow::ensure!(!shape.is_empty(), "Empty shape for {:?}", path);
-        anyhow::ensure!(
-            row_start + row_count <= shape[0],
-            "Slice [{}, {}) out of bounds for shape[0]={}",
-            row_start,
-            row_start + row_count,
-            shape[0]
-        );
-
-        let row_stride_bytes: i64 =
-            shape[1..].iter().product::<i64>() * kind_element_size(kind) as i64;
-        let slice_byte_offset = data_offset as i64 + row_start * row_stride_bytes;
-        let slice_byte_len = (row_count * row_stride_bytes) as usize;
-
         let mut file = File::open(path)
             .with_context(|| format!("Failed to open {:?} for slice read", path))?;
-        file.seek(SeekFrom::Start(slice_byte_offset as u64))?;
-        let mut buf = vec![0u8; slice_byte_len];
-        file.read_exact(&mut buf)?;
-
-        // Build the sliced shape: [row_count, shape[1], shape[2], ...]
-        let mut sliced_shape = shape.clone();
+        let header = NpyHeader::read(&mut file).with_context(|| format!("Reading {:?}", path))?;
+        let buf = header.read_rows(&mut file, row_start, row_count)?;
+        let mut sliced_shape = header.shape;
         sliced_shape[0] = row_count;
-
-        let cpu_tensor = Tensor::from_data_size(&buf, &sliced_shape, kind);
+        let cpu_tensor = Tensor::from_data_size(&buf, &sliced_shape, tensor_kind(header.dtype));
         Ok(cpu_tensor.to_device(target_device))
     }
 
@@ -192,34 +85,32 @@ impl IndexLoader {
         row_start: i64,
         row_count: i64,
     ) -> Result<(Tensor, Mmap)> {
-        let (data_offset, shape, kind) = parse_npy_header(path)?;
-        anyhow::ensure!(!shape.is_empty(), "Empty shape for {:?}", path);
-        anyhow::ensure!(
-            row_start + row_count <= shape[0],
-            "Slice [{}, {}) out of bounds for shape[0]={}",
-            row_start,
-            row_start + row_count,
-            shape[0]
-        );
-
-        let row_stride_bytes: i64 =
-            shape[1..].iter().product::<i64>() * kind_element_size(kind) as i64;
-        let slice_byte_offset = data_offset as i64 + row_start * row_stride_bytes;
-
-        let file = File::open(path)
+        let mut file = File::open(path)
             .with_context(|| format!("Failed to open {:?} for mmap slice", path))?;
+        let header = NpyHeader::read(&mut file).with_context(|| format!("Reading {:?}", path))?;
+        let range = header.row_range(row_start, row_count)?;
+        anyhow::ensure!(
+            range.start % header.dtype.element_size() == 0,
+            "Misaligned NPY data in {:?}",
+            path
+        );
         let mmap =
             unsafe { Mmap::map(&file) }.with_context(|| format!("Failed to mmap {:?}", path))?;
-
-        let data_ptr = mmap[slice_byte_offset as usize..].as_ptr();
-
-        let mut sliced_shape = shape.clone();
+        let data = mmap
+            .get(usize::try_from(range.start)?..usize::try_from(range.end)?)
+            .ok_or_else(|| anyhow!("NPY slice extends past the mapping: {:?}", path))?;
+        let mut sliced_shape = header.shape;
         sliced_shape[0] = row_count;
         let strides = compute_c_strides(&sliced_shape);
-
-        let tensor =
-            unsafe { Tensor::from_blob(data_ptr, &sliced_shape, &strides, kind, Device::Cpu) };
-
+        let tensor = unsafe {
+            Tensor::from_blob(
+                data.as_ptr(),
+                &sliced_shape,
+                &strides,
+                tensor_kind(header.dtype),
+                Device::Cpu,
+            )
+        };
         Ok((tensor, mmap))
     }
 
@@ -231,6 +122,7 @@ impl IndexLoader {
         scoring_device: Device,
     ) -> Result<ShardedIndex> {
         let index_path = self.index_path.as_path();
+        let layout = CompactedLayout::open(index_path)?;
 
         // Shared small tensors — always Float32. The per-query ops (topk,
         // index_reduce, etc.) are faster in Float32 even on Blackwell; only
@@ -246,26 +138,8 @@ impl IndexLoader {
             .to_kind(Kind::Float)
             .to_device(scoring_device);
 
-        // Sizes on CPU (small, needed for split computation and selector)
-        let sizes_compacted = Tensor::read_npy(index_path.join("sizes.compacted.npy"))
-            .map_err(|e| anyhow!("sizes: {}", e))?
-            .to_device(Device::Cpu);
-
-        let metadata = IndexMetadata::load(index_path)?;
-
-        // Compute shard boundaries by cumulative embedding count
+        let sizes_compacted = Tensor::from_slice(&layout.sizes);
         let boundaries = compute_shard_boundaries(&sizes_compacted, device_ratios)?;
-
-        // Resolve file paths for codes and residuals
-        let codes_path = index_path.join("codes.compacted.npy");
-        let residuals_path = if index_path.join("residuals.repacked.compacted.npy").exists() {
-            index_path.join("residuals.repacked.compacted.npy")
-        } else {
-            index_path.join("residuals.compacted.npy")
-        };
-
-        // Cumulative sum to translate centroid ranges → embedding row ranges
-        let cumsum = sizes_compacted.cumsum(0, Kind::Int64);
 
         let mut shards = Vec::with_capacity(boundaries.len());
         for (device, start, end) in &boundaries {
@@ -273,17 +147,8 @@ impl IndexLoader {
             let end = *end;
             let num_centroids_shard = (end - start) as i64;
 
-            // Embedding row range for this shard
-            let emb_start = if start == 0 {
-                0i64
-            } else {
-                cumsum.int64_value(&[start as i64 - 1])
-            };
-            let emb_end = if num_centroids_shard == 0 {
-                emb_start
-            } else {
-                cumsum.int64_value(&[end as i64 - 1])
-            };
+            let emb_start = layout.offsets[start];
+            let emb_end = layout.offsets[end];
             let emb_count = emb_end - emb_start;
 
             let shard_sizes = sizes_compacted.narrow(0, start as i64, num_centroids_shard);
@@ -292,29 +157,32 @@ impl IndexLoader {
             let (pids, residuals, mmap_handles) = if emb_count == 0 {
                 (
                     Tensor::zeros(&[0], (Kind::Int64, *device)),
-                    Tensor::zeros(&[0], (Kind::Uint8, *device)),
+                    Tensor::zeros(&[0, layout.packed_dim], (Kind::Uint8, *device)),
                     vec![],
                 )
             } else if use_mmap {
-                let (p, m1) = self.load_tensor_mmap_slice(&codes_path, emb_start, emb_count)?;
-                let (r, m2) = self.load_tensor_mmap_slice(&residuals_path, emb_start, emb_count)?;
+                let (p, m1) =
+                    self.load_tensor_mmap_slice(&layout.codes_path, emb_start, emb_count)?;
+                let (r, m2) =
+                    self.load_tensor_mmap_slice(&layout.residuals_path, emb_start, emb_count)?;
                 (p, r, vec![m1, m2])
             } else {
-                let p = self.load_tensor_npy_slice(&codes_path, emb_start, emb_count, *device)?;
-                let r =
-                    self.load_tensor_npy_slice(&residuals_path, emb_start, emb_count, *device)?;
+                let p =
+                    self.load_tensor_npy_slice(&layout.codes_path, emb_start, emb_count, *device)?;
+                let r = self.load_tensor_npy_slice(
+                    &layout.residuals_path,
+                    emb_start,
+                    emb_count,
+                    *device,
+                )?;
                 (p, r, vec![])
             };
 
-            // Local offsets for this shard (cumsum of shard sizes, starts at 0)
-            let offsets = {
-                let o = Tensor::zeros(&[num_centroids_shard + 1], (Kind::Int64, *device));
-                if num_centroids_shard > 0 {
-                    let cs = shard_sizes.to_device(*device).cumsum(0, Kind::Int64);
-                    o.narrow(0, 1, num_centroids_shard).copy_(&cs);
-                }
-                o
-            };
+            let local_offsets: Vec<i64> = layout.offsets[start..=end]
+                .iter()
+                .map(|offset| offset - emb_start)
+                .collect();
+            let offsets = Tensor::from_slice(&local_offsets).to_device(*device);
 
             // Replicate bucket_weights on this shard's device so the
             // decompressor doesn't pay a cross-device `to_device` per call.
@@ -342,7 +210,7 @@ impl IndexLoader {
                 centroids,
                 bucket_weights,
                 sizes_compacted,
-                metadata,
+                metadata: layout.metadata,
                 scoring_device,
             },
             shards,
@@ -414,42 +282,20 @@ pub fn estimate_index_memory(index_path: &Path) -> Result<std::collections::Hash
     let mut result = std::collections::HashMap::new();
 
     let codes_path = index_path.join("codes.compacted.npy");
-    let residuals_path = if index_path.join("residuals.repacked.compacted.npy").exists() {
-        index_path.join("residuals.repacked.compacted.npy")
-    } else {
-        index_path.join("residuals.compacted.npy")
-    };
+    let residuals_path = residuals_path(index_path);
 
     // Centroids: [num_centroids, dim] at float32 (4 bytes)
     let centroids_bytes = (metadata.num_centroids * metadata.dim * 4) as u64;
     result.insert("centroids".into(), centroids_bytes);
 
-    // Bucket weights: read NPY header for exact size
-    let bw_path = index_path.join("bucket_weights.npy");
-    if bw_path.exists() {
-        let (_, shape, kind) = parse_npy_header(&bw_path)?;
-        let elems: i64 = shape.iter().product();
-        result.insert(
-            "bucket_weights".into(),
-            elems as u64 * kind_element_size(kind) as u64,
-        );
-    }
-
-    // PIDs: [num_embeddings] at i64 (8 bytes)
-    if codes_path.exists() {
-        let (_, shape, kind) = parse_npy_header(&codes_path)?;
-        let elems: i64 = shape.iter().product();
-        result.insert("pids".into(), elems as u64 * kind_element_size(kind) as u64);
-    }
-
-    // Residuals: [num_embeddings, packed_dim]
-    if residuals_path.exists() {
-        let (_, shape, kind) = parse_npy_header(&residuals_path)?;
-        let elems: i64 = shape.iter().product();
-        result.insert(
-            "residuals".into(),
-            elems as u64 * kind_element_size(kind) as u64,
-        );
+    for (name, path) in [
+        ("bucket_weights", index_path.join("bucket_weights.npy")),
+        ("pids", codes_path),
+        ("residuals", residuals_path),
+    ] {
+        if path.exists() {
+            result.insert(name.into(), NpyHeader::open(&path)?.data_len);
+        }
     }
 
     // Sizes + offsets: small
@@ -461,15 +307,4 @@ pub fn estimate_index_memory(index_path: &Path) -> Result<std::collections::Hash
     result.insert("total".into(), total);
 
     Ok(result)
-}
-
-/// Byte size of a single element of the given tch::Kind.
-fn kind_element_size(kind: Kind) -> usize {
-    match kind {
-        Kind::Uint8 | Kind::Int8 | Kind::Bool => 1,
-        Kind::Half | Kind::BFloat16 => 2,
-        Kind::Float | Kind::Int => 4,
-        Kind::Double | Kind::Int64 => 8,
-        _ => 4, // safe fallback
-    }
 }

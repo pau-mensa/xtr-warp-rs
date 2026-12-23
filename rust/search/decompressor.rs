@@ -3,6 +3,7 @@ use rayon::{prelude::*, ThreadPool};
 use std::sync::Arc;
 use tch::{Device, Kind, Tensor};
 
+use crate::backend::cpu::residual::{reverse_code, reverse_lut_codes, score_2bit, score_4bit};
 use crate::utils::types::{DecompressedCentroidsOutput, IndexShard, PassageBitset};
 
 /// Centroid decompressor for efficient residual decompression
@@ -10,7 +11,6 @@ use crate::utils::types::{DecompressedCentroidsOutput, IndexShard, PassageBitset
 pub struct CentroidDecompressor {
     nbits: u8,
     dim: usize,
-    reversed_bit_map: [u8; 256],
     thread_pool: Arc<ThreadPool>,
 }
 
@@ -21,45 +21,17 @@ impl CentroidDecompressor {
             return Err(anyhow!("nbits must be 2 or 4, got {}", nbits));
         }
 
-        let reversed_bit_map = Self::build_reversed_bit_map(nbits);
-
         Ok(Self {
             nbits,
             dim,
-            reversed_bit_map,
             thread_pool,
         })
-    }
-
-    pub fn build_reversed_bit_map(nbits: u8) -> [u8; 256] {
-        let mut reversed = [0u8; 256];
-        let nbits_mask = (1 << nbits) - 1;
-        for byte_val in 0..256u32 {
-            let mut reversed_bits = 0u32;
-            let mut bit_pos = 8;
-            while bit_pos >= nbits {
-                let segment = (byte_val >> (bit_pos - nbits)) & nbits_mask;
-                let mut reversed_segment = 0u32;
-                for k in 0..nbits {
-                    if (segment & (1 << k)) != 0 {
-                        reversed_segment |= 1 << (nbits - 1 - k);
-                    }
-                }
-                reversed_bits |= reversed_segment;
-                if bit_pos > nbits {
-                    reversed_bits <<= nbits;
-                }
-                bit_pos -= nbits;
-            }
-            reversed[byte_val as usize] = (reversed_bits & 0xFF) as u8;
-        }
-        reversed
     }
 
     /// Build quantized int8 lookup table with per-token symmetric scaling.
     ///
     /// The bit reversal is baked into the table so the scoring loop can
-    /// index directly with raw nibble/code values, skipping reversed_bit_map.
+    /// index directly with raw nibble/code values.
     /// See: https://chaochunhsu.github.io/blog/slow-half-of-plaid/
     pub fn build_int8_lut(
         bucket_scores_flat: &[f32],
@@ -69,18 +41,6 @@ impl CentroidDecompressor {
         nbits: u8,
     ) -> (Vec<i8>, Vec<f32>) {
         let stride = dim * num_buckets;
-
-        let code_rev: Vec<u8> = (0..num_buckets)
-            .map(|code| {
-                let mut r = 0u8;
-                for bit in 0..nbits {
-                    if (code as u8) & (1 << bit) != 0 {
-                        r |= 1 << (nbits - 1 - bit);
-                    }
-                }
-                r
-            })
-            .collect();
 
         let mut weights = vec![0i8; num_tokens * stride];
         let mut scales = vec![0.0f32; num_tokens];
@@ -103,7 +63,7 @@ impl CentroidDecompressor {
 
             for d in 0..dim {
                 for raw_code in 0..num_buckets {
-                    let reversed_code = code_rev[raw_code] as usize;
+                    let reversed_code = reverse_code(raw_code, nbits);
                     let f32_val = token_scores[d * num_buckets + reversed_code];
                     let quantized =
                         (f32_val * inv_scale).round().clamp(-127.0, 127.0) as i8;
@@ -215,7 +175,7 @@ impl CentroidDecompressor {
         let vt_bucket_scores =
             (query_f32.unsqueeze(2) * bw_f32.unsqueeze(0)).contiguous();
 
-        let bucket_scores_flat: Vec<f32> = vt_bucket_scores.flatten(0, -1).try_into()?;
+        let mut bucket_scores_flat: Vec<f32> = vt_bucket_scores.flatten(0, -1).try_into()?;
         let centroid_scores_vec: Vec<f32> = centroid_scores.to_kind(Kind::Float).flatten(0, -1).try_into()?;
 
         anyhow::ensure!(
@@ -235,7 +195,6 @@ impl CentroidDecompressor {
         );
 
         let num_buckets = 1usize << (self.nbits as usize);
-        let bucket_dim_shift = self.nbits as usize;
         let bucket_score_stride = self.dim * num_buckets;
         let packed_vals_per_byte = 8usize / self.nbits as usize;
         let residual_bytes_per_embedding = self.dim / packed_vals_per_byte;
@@ -267,6 +226,7 @@ impl CentroidDecompressor {
             );
             (Some(w), Some(s))
         } else {
+            reverse_lut_codes(&mut bucket_scores_flat, self.nbits);
             (None, None)
         };
 
@@ -307,7 +267,6 @@ impl CentroidDecompressor {
                             &bucket_scores_flat,
                             shard,
                             residual_bytes_per_embedding,
-                            bucket_dim_shift,
                             subset_bitset_ref,
                             int8_lut_ref,
                             int8_scales_ref,
@@ -346,7 +305,6 @@ impl CentroidDecompressor {
                     &bucket_scores_flat,
                     shard,
                     residual_bytes_per_embedding,
-                    bucket_dim_shift,
                     subset_bitset.as_ref(),
                     int8_lut.as_deref(),
                     int8_scales.as_deref(),
@@ -604,7 +562,6 @@ impl CentroidDecompressor {
         bucket_scores_flat: &[f32],
         shard: &IndexShard,
         residual_bytes_per_embedding: usize,
-        bucket_dim_shift: usize,
         subset_bitset: Option<&PassageBitset>,
         int8_lut: Option<&[i8]>,
         int8_scales: Option<&[f32]>,
@@ -690,19 +647,9 @@ impl CentroidDecompressor {
                     };
                     raw_sum as f32 * scales[token_idx]
                 } else if self.nbits == 2 {
-                    Self::decompress_residual_2bit(
-                        residual_bytes,
-                        &self.reversed_bit_map,
-                        token_bucket_scores,
-                        bucket_dim_shift,
-                    )
+                    score_2bit(residual_bytes, token_bucket_scores)
                 } else {
-                    Self::decompress_residual_4bit(
-                        residual_bytes,
-                        &self.reversed_bit_map,
-                        token_bucket_scores,
-                        bucket_dim_shift,
-                    )
+                    score_4bit(residual_bytes, token_bucket_scores)
                 }
             };
 
@@ -732,61 +679,6 @@ impl CentroidDecompressor {
 
         let size = dedup_pids.len() as i32;
         (dedup_pids, dedup_scores, size)
-    }
-
-    pub fn decompress_residual_2bit(
-        residual: &[u8],
-        reversed_bit_map: &[u8; 256],
-        bucket_scores: &[f32],
-        bucket_dim_shift: usize,
-    ) -> f32 {
-        let mut score = 0.0f32;
-        for (packed_idx, &packed_val) in residual.iter().enumerate() {
-            let packed_val = reversed_bit_map[packed_val as usize];
-            let unpacked_idx_0 = packed_idx << 2;
-            let unpacked_idx_1 = unpacked_idx_0 + 1;
-            let unpacked_idx_2 = unpacked_idx_0 + 2;
-            let unpacked_idx_3 = unpacked_idx_0 + 3;
-
-            let unpacked_0 = (packed_val >> 6) as usize;
-            let unpacked_1 = ((packed_val >> 4) & 0x03) as usize;
-            let unpacked_2 = ((packed_val >> 2) & 0x03) as usize;
-            let unpacked_3 = (packed_val & 0x03) as usize;
-
-            let idx0 = (unpacked_idx_0 << bucket_dim_shift) | unpacked_0;
-            let idx1 = (unpacked_idx_1 << bucket_dim_shift) | unpacked_1;
-            let idx2 = (unpacked_idx_2 << bucket_dim_shift) | unpacked_2;
-            let idx3 = (unpacked_idx_3 << bucket_dim_shift) | unpacked_3;
-
-            score += bucket_scores[idx0]
-                + bucket_scores[idx1]
-                + bucket_scores[idx2]
-                + bucket_scores[idx3];
-        }
-        score
-    }
-
-    pub fn decompress_residual_4bit(
-        residual: &[u8],
-        reversed_bit_map: &[u8; 256],
-        bucket_scores: &[f32],
-        bucket_dim_shift: usize,
-    ) -> f32 {
-        let mut score = 0.0f32;
-        for (packed_idx, &packed_val) in residual.iter().enumerate() {
-            let packed_val = reversed_bit_map[packed_val as usize];
-            let unpacked_idx_0 = packed_idx << 1;
-            let unpacked_idx_1 = unpacked_idx_0 + 1;
-
-            let unpacked_0 = (packed_val >> 4) as usize;
-            let unpacked_1 = (packed_val & 0x0F) as usize;
-
-            let idx0 = (unpacked_idx_0 << bucket_dim_shift) | unpacked_0;
-            let idx1 = (unpacked_idx_1 << bucket_dim_shift) | unpacked_1;
-
-            score += bucket_scores[idx0] + bucket_scores[idx1];
-        }
-        score
     }
 
     /// Int8 scoring for 4-bit residuals. Bit reversal is pre-baked into the
@@ -835,22 +727,17 @@ mod tests {
         let num_tokens = 1;
         let stride = dim * num_buckets;
 
-        let bucket_scores: Vec<f32> = (0..num_tokens * stride)
+        let mut bucket_scores: Vec<f32> = (0..num_tokens * stride)
             .map(|i| (i as f32 * 0.7123).sin() * 0.5)
             .collect();
 
-        let reversed_bit_map = CentroidDecompressor::build_reversed_bit_map(4);
         let (i8_lut, scales) =
             CentroidDecompressor::build_int8_lut(&bucket_scores, num_tokens, dim, num_buckets, 4);
 
         let residual: Vec<u8> = (0..dim / 2).map(|i| (i * 37 + 13) as u8).collect();
 
-        let f32_score = CentroidDecompressor::decompress_residual_4bit(
-            &residual,
-            &reversed_bit_map,
-            &bucket_scores,
-            4,
-        );
+        reverse_lut_codes(&mut bucket_scores, 4);
+        let f32_score = score_4bit(&residual, &bucket_scores);
 
         let i8_sum = CentroidDecompressor::score_residual_4bit_int8(&residual, &i8_lut);
         let i8_score = i8_sum as f32 * scales[0];
@@ -870,22 +757,17 @@ mod tests {
         let num_tokens = 1;
         let stride = dim * num_buckets;
 
-        let bucket_scores: Vec<f32> = (0..num_tokens * stride)
+        let mut bucket_scores: Vec<f32> = (0..num_tokens * stride)
             .map(|i| (i as f32 * 0.3917).cos() * 0.4)
             .collect();
 
-        let reversed_bit_map = CentroidDecompressor::build_reversed_bit_map(2);
         let (i8_lut, scales) =
             CentroidDecompressor::build_int8_lut(&bucket_scores, num_tokens, dim, num_buckets, 2);
 
         let residual: Vec<u8> = (0..dim / 4).map(|i| (i * 53 + 7) as u8).collect();
 
-        let f32_score = CentroidDecompressor::decompress_residual_2bit(
-            &residual,
-            &reversed_bit_map,
-            &bucket_scores,
-            2,
-        );
+        reverse_lut_codes(&mut bucket_scores, 2);
+        let f32_score = score_2bit(&residual, &bucket_scores);
 
         let i8_sum = CentroidDecompressor::score_residual_2bit_int8(&residual, &i8_lut);
         let i8_score = i8_sum as f32 * scales[0];

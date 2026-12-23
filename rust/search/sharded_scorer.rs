@@ -1443,6 +1443,18 @@ impl ShardedScorer {
 
         let k = self.config.k;
         let n_queries = query.embeddings.size()[0] as usize;
+        if k == 0
+            || query.embeddings.size()[1] == 0
+            || self.index.shared.metadata.num_embeddings == 0
+        {
+            return Ok((1..=n_queries)
+                .map(|query_id| SearchResult {
+                    passage_ids: vec![],
+                    scores: vec![],
+                    query_id,
+                })
+                .collect());
+        }
         let masks = ReadOnlyTensor(query.embeddings.ne(0).any_dim(2, false));
         let shared = &self.index.shared;
         let bar = maybe_progress(show_progress, n_queries as u64, "Searching");

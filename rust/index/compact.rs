@@ -5,6 +5,8 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use tch::{Device, Kind, Tensor};
 
+use crate::storage::npy::{write_header, Dtype};
+use crate::storage::compacted::invalidate_repacked_residuals;
 use crate::utils::maybe_progress;
 use crate::utils::types::CompactStats;
 
@@ -98,6 +100,7 @@ pub fn compact_index(
     }
 
     // Write sizes
+    invalidate_repacked_residuals(index_path)?;
     let sizes_tensor = Tensor::from_slice(&centroid_counts);
     sizes_tensor.write_npy(index_path.join("sizes.compacted.npy"))?;
 
@@ -200,12 +203,12 @@ pub fn compact_index(
     // Sort one bounded partition at a time, then append it to the final NPY
     // files. No corpus-sized tensor is allocated on either CPU or GPU.
     let mut pids_writer = BufWriter::new(File::create(index_path.join("codes.compacted.npy"))?);
-    write_npy_header(&mut pids_writer, "<i8", &[total_filtered as usize])?;
+    write_header(&mut pids_writer, Dtype::I64, &[total_filtered as usize])?;
     let mut residuals_writer =
         BufWriter::new(File::create(index_path.join("residuals.compacted.npy"))?);
-    write_npy_header(
+    write_header(
         &mut residuals_writer,
-        "|u1",
+        Dtype::U8,
         &[total_filtered as usize, residual_dim],
     )?;
 
@@ -253,32 +256,6 @@ pub fn compact_index(
         total_embeddings: total_filtered,
         num_active_passages: active_pids_set.len(),
     })
-}
-
-fn write_npy_header(writer: &mut impl Write, descr: &str, shape: &[usize]) -> Result<()> {
-    let shape_body = shape
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let trailing_comma = if shape.len() == 1 { "," } else { "" };
-    let dictionary = format!(
-        "{{'descr': '{descr}', 'fortran_order': False, 'shape': ({shape_body}{trailing_comma}), }}"
-    );
-    let preamble_len = 10usize;
-    let base_header_len = dictionary.len() + 1;
-    let padding = (64 - (preamble_len + base_header_len) % 64) % 64;
-    let header = format!("{dictionary}{}\n", " ".repeat(padding));
-    let header_len: u16 = header
-        .len()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("NPY header is too large"))?;
-
-    writer.write_all(b"\x93NUMPY")?;
-    writer.write_all(&[1, 0])?;
-    writer.write_all(&header_len.to_le_bytes())?;
-    writer.write_all(header.as_bytes())?;
-    Ok(())
 }
 
 /// Build per-centroid data from a range of chunks.
@@ -462,6 +439,7 @@ pub fn merge_compacted_incremental(
     }
 
     // Write compacted files
+    invalidate_repacked_residuals(index_path)?;
     let new_sizes_tensor = Tensor::from_slice(&new_sizes);
     new_sizes_tensor.write_npy(index_path.join("sizes.compacted.npy"))?;
 
@@ -602,6 +580,7 @@ pub fn remove_and_merge_compacted(
     }
 
     // Write compacted files
+    invalidate_repacked_residuals(index_path)?;
     Tensor::from_slice(&new_sizes).write_npy(index_path.join("sizes.compacted.npy"))?;
     new_pids
         .to_device(Device::Cpu)

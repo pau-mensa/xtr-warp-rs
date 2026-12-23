@@ -5,6 +5,7 @@ import os
 import shutil
 
 import numpy as np
+import pytest
 import torch
 from xtr_warp.search import XTRWarp
 
@@ -210,9 +211,15 @@ def test_repeated_update_survives_compaction(tmp_path):
         indexing_chunk_size=8,
         **CREATE_KWARGS,
     )
+    residuals_path = index_name / "residuals.compacted.npy"
+    repacked_path = index_name / "residuals.repacked.compacted.npy"
+    shutil.copyfile(residuals_path, repacked_path)
     idx.update([0, 9], [torch.randn(7, DIM), torch.randn(10, DIM)], reload=False)
+    assert not repacked_path.exists()
     idx.update([0], [torch.randn(3, DIM)], reload=False)
+    shutil.copyfile(residuals_path, repacked_path)
     assert idx.add([torch.randn(5, DIM)], metadata=[{"doc_id": 32}]) == [32]
+    assert not repacked_path.exists()
 
     def assert_counts(expected):
         pids = np.load(index_name / "codes.compacted.npy")
@@ -227,7 +234,9 @@ def test_repeated_update_survives_compaction(tmp_path):
     assert_counts(expected)
     original_pids = np.load(index_name / "codes.compacted.npy")
     original_residuals = np.load(index_name / "residuals.compacted.npy")
+    shutil.copyfile(residuals_path, repacked_path)
     idx.compact(reload=False)
+    assert not repacked_path.exists()
     assert_counts(expected)
     pids = np.load(index_name / "codes.compacted.npy")
     residuals = np.load(index_name / "residuals.compacted.npy")
@@ -248,6 +257,16 @@ def test_repeated_update_survives_compaction(tmp_path):
     idx.compact()
     assert_counts(expected)
     idx.free()
+
+
+def test_load_rejects_truncated_residuals(tmp_path):
+    index_name = tmp_path / "index"
+    idx, _, _ = _fresh_index(str(index_name), num_docs=32)
+    residuals_path = index_name / "residuals.compacted.npy"
+    with residuals_path.open("r+b") as stream:
+        stream.truncate(residuals_path.stat().st_size - 1)
+    with pytest.raises(RuntimeError, match="payload length"):
+        idx.load("cpu")
 
 
 def test_compact():
