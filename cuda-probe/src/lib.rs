@@ -1,5 +1,6 @@
 //! Minimal Python boundary for the native packed decoder.
 
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -22,6 +23,88 @@ enum DecoderBackend {
 #[pyclass(unsendable)]
 struct PackedDecoder {
     backend: DecoderBackend,
+}
+
+/// A persistent GPU residual table for the isolated scoring experiment.
+#[pyclass(unsendable)]
+struct PackedScorer {
+    runtime: cuda::CudaRuntime,
+    index: cuda::CudaPackedIndex,
+    dim: usize,
+}
+
+#[pymethods]
+impl PackedScorer {
+    #[new]
+    #[pyo3(signature = (packed, nbits, ordinal = 0))]
+    fn new(packed: PyReadonlyArray2<'_, u8>, nbits: u8, ordinal: usize) -> PyResult<Self> {
+        if !matches!(nbits, 2 | 4) {
+            return Err(PyValueError::new_err("nbits must be 2 or 4"));
+        }
+        if !packed.is_c_contiguous() {
+            return Err(PyValueError::new_err("packed must be C-contiguous"));
+        }
+        let dim = packed.shape()[1]
+            .checked_mul(8 / usize::from(nbits))
+            .filter(|&dim| dim > 0)
+            .ok_or_else(|| PyValueError::new_err("Invalid packed row width"))?;
+        let mut runtime = cuda::CudaRuntime::new(ordinal).map_err(runtime_error)?;
+        let index = runtime
+            .upload_packed_index(packed.as_slice()?, dim, nbits)
+            .map_err(runtime_error)?;
+        Ok(Self {
+            runtime,
+            index,
+            dim,
+        })
+    }
+
+    /// Return (scores, cell offsets, device scratch bytes, scoring kernel ms).
+    #[pyo3(signature = (queries, weights, cells, variant = "thread"))]
+    fn score(
+        &mut self,
+        py: Python<'_>,
+        queries: PyReadonlyArray2<'_, f32>,
+        weights: PyReadonlyArray1<'_, f32>,
+        cells: Vec<(usize, usize, usize, f32)>,
+        variant: &str,
+    ) -> PyResult<(Py<PyArray1<f32>>, Py<PyArray1<u64>>, usize, f32)> {
+        if queries.shape()[1] != self.dim || !queries.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "queries must be C-contiguous with the index dimension",
+            ));
+        }
+        let variant = match variant {
+            "thread" => cuda::ScoreKernel::Thread,
+            "warp" => cuda::ScoreKernel::Warp,
+            _ => return Err(PyValueError::new_err("variant must be thread or warp")),
+        };
+        let cells: Vec<_> = cells
+            .into_iter()
+            .map(|(start, count, token, centroid_score)| cuda::SelectedCell {
+                start,
+                count,
+                token,
+                centroid_score,
+            })
+            .collect();
+        let result = self
+            .runtime
+            .score_cells(
+                &self.index,
+                queries.as_slice()?,
+                weights.as_slice()?,
+                &cells,
+                variant,
+            )
+            .map_err(runtime_error)?;
+        Ok((
+            PyArray1::from_vec(py, result.scores).unbind(),
+            PyArray1::from_vec(py, result.offsets).unbind(),
+            result.scratch_bytes,
+            result.kernel_ms,
+        ))
+    }
 }
 
 #[pymethods]
@@ -82,6 +165,7 @@ impl PackedDecoder {
 #[pymodule]
 fn xtr_warp_cuda_probe(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PackedDecoder>()?;
+    module.add_class::<PackedScorer>()?;
     module.add_function(wrap_pyfunction!(cuda_device_count, module)?)?;
     Ok(())
 }

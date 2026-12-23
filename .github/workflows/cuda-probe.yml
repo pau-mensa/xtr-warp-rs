@@ -49,9 +49,10 @@ jobs:
       - name: Test installed wheel without CUDA toolkit or Torch
         run: |
           uv venv "$RUNNER_TEMP/probe"
-          uv pip install --python "$RUNNER_TEMP/probe/bin/python" --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          uv pip install --python "$RUNNER_TEMP/probe/bin/python" "$RUNNER_TEMP"/wheels/*.whl
           cd "$RUNNER_TEMP"
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_probe.py"
+          env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_score.py"
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_driver_errors.py"
       - uses: actions/upload-artifact@v4
         with:

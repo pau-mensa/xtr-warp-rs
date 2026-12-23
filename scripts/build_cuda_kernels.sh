@@ -56,6 +56,6 @@ artifact_dir="$repo/rust/backend/cuda/artifacts"
         "$CUDA_OXIDE_LLC" --version | sed -n '2p'
         nvcc --version
         sed -n '/^\.version /p; /^\.target /p; /^\.address_size /p' "$artifact_dir/packed.ptx"
-        (cd "$repo" && sha256sum cuda-kernels/Cargo.toml cuda-kernels/Cargo.lock cuda-kernels/src/main.rs rust/backend/cuda/artifacts/packed.ptx)
+        (cd "$repo" && sha256sum cuda-kernels/Cargo.toml cuda-kernels/Cargo.lock cuda-kernels/src/*.rs rust/backend/cuda/artifacts/packed.ptx)
     } > "$artifact_dir/build-info.txt"
 )

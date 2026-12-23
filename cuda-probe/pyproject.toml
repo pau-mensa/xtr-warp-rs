@@ -7,7 +7,7 @@ name = "xtr-warp-cuda-probe"
 version = "0.1.0"
 description = "Standalone CUDA migration diagnostic wheel for XTR-WARP"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["numpy>=1.26.4"]
 
 [tool.maturin]
 bindings = "pyo3"

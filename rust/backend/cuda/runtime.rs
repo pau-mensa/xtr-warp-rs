@@ -1,3 +1,4 @@
+use super::residual::ScoringKernels;
 use anyhow::{ensure, Context as _, Result};
 use cuda_core::{launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function};
 use std::ffi::c_void;
@@ -16,11 +17,12 @@ pub fn cuda_device_count() -> Result<usize> {
 /// Context and streams owned by one device runtime. The function handles keep
 /// their compiled module alive until the runtime and all work have completed.
 pub struct CudaRuntime {
-    context: Arc<CudaContext>,
-    compute_stream: Arc<CudaStream>,
-    copy_stream: Arc<CudaStream>,
+    pub(super) context: Arc<CudaContext>,
+    pub(super) compute_stream: Arc<CudaStream>,
+    pub(super) copy_stream: Arc<CudaStream>,
     decode_2bit: Function,
     decode_4bit: Function,
+    pub(super) scoring: ScoringKernels,
 }
 
 impl CudaRuntime {
@@ -38,6 +40,7 @@ impl CudaRuntime {
         let decode_4bit = module
             .load_function("xtr_decode_4bit")
             .context("Resolving 4-bit decode kernel")?;
+        let scoring = ScoringKernels::load(&module).context("Resolving packed scoring kernels")?;
         let compute_stream = context.new_stream()?;
         let copy_stream = context.new_stream()?;
         Ok(Self {
@@ -46,6 +49,7 @@ impl CudaRuntime {
             copy_stream,
             decode_2bit,
             decode_4bit,
+            scoring,
         })
     }
 

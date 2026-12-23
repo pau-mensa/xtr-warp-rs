@@ -2,6 +2,8 @@
 
 use cuda_device::{kernel, thread};
 
+mod residual;
+
 #[inline(always)]
 fn reverse_2bit(code: u8) -> u8 {
     ((code & 1) << 1) | ((code >> 1) & 1)
