@@ -69,6 +69,12 @@ impl CudaRuntime {
         self.context.ordinal()
     }
 
+    /// Borrow the native consumption stream handle for an interop producer.
+    /// The borrowed handle remains valid while the runtime lives.
+    pub fn compute_stream_handle(&self) -> usize {
+        self.compute_stream.cu_stream() as usize
+    }
+
     /// Expand the packed bytes to bucket IDs. The input and result are owned
     /// through the event-ordered device-to-host copy before returning.
     pub fn decode_packed_bytes(&mut self, packed: &[u8], nbits: u8) -> Result<Vec<u8>> {

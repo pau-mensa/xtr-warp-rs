@@ -9,6 +9,8 @@ use xtr_warp_rs::backend::cpu::residual;
 #[cfg(feature = "cuda")]
 use xtr_warp_rs::backend::cuda;
 mod cpu;
+#[cfg(feature = "cuda")]
+mod dlpack;
 
 fn runtime_error(error: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{error:#}"))
@@ -82,27 +84,52 @@ impl DenseScorer {
     fn score(
         &mut self,
         py: Python<'_>,
-        queries: PyReadonlyArray2<'_, f32>,
+        queries: &Bound<'_, PyAny>,
         variant: &str,
         repeats: u32,
     ) -> PyResult<(Py<PyArray2<f32>>, f32)> {
-        if queries.shape()[1] != self.dim || !queries.is_c_contiguous() {
-            return Err(PyValueError::new_err(
-                "queries must be C-contiguous with the centroid dimension",
-            ));
-        }
         let variant = match variant {
             "16x32" => cuda::DenseKernel::Tile16x32,
             "32x64" => cuda::DenseKernel::Tile32x64,
             _ => return Err(PyValueError::new_err("variant must be 16x32 or 32x64")),
         };
-        let result = self
-            .runtime
-            .score_centroids(&self.index, queries.as_slice()?, variant, repeats)
-            .map_err(runtime_error)?;
-        let scores =
-            numpy::ndarray::Array2::from_shape_vec((queries.shape()[0], self.count), result.scores)
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        let (rows, result) = if let Ok(array) = queries.extract::<PyReadonlyArray2<'_, f32>>() {
+            if array.shape()[1] != self.dim || !array.is_c_contiguous() {
+                return Err(PyValueError::new_err(
+                    "queries must be C-contiguous with the centroid dimension",
+                ));
+            }
+            (
+                array.shape()[0],
+                self.runtime
+                    .score_centroids(&self.index, array.as_slice()?, variant, repeats),
+            )
+        } else {
+            let input = dlpack::CudaQueries::from_producer(
+                queries,
+                self.runtime.ordinal(),
+                self.runtime.compute_stream_handle(),
+                self.dim,
+            )?;
+            let rows = input.rows;
+            // SAFETY: the capsule is consumed exactly once, validates the FP32
+            // device layout, and retains its manager until CUDA completion.
+            // The producer has been given our consumption stream.
+            let result = unsafe {
+                self.runtime.score_centroids_from_device(
+                    &self.index,
+                    input.ptr,
+                    rows,
+                    variant,
+                    repeats,
+                    input,
+                )
+            };
+            (rows, result)
+        };
+        let result = result.map_err(runtime_error)?;
+        let scores = numpy::ndarray::Array2::from_shape_vec((rows, self.count), result.scores)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         Ok((
             PyArray2::from_owned_array(py, scores).unbind(),
             result.kernel_ms,

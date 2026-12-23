@@ -11,6 +11,23 @@ import numpy as np
 from xtr_warp_cuda_probe import CpuSearcher
 
 
+class CpuDLPackSource:
+    """Present a NumPy buffer through the DLPack protocol only."""
+
+    def __init__(self, array):
+        self.array = array
+        self.calls = 0
+
+    def __dlpack_device__(self):
+        """Report the underlying CPU device."""
+        return self.array.__dlpack_device__()
+
+    def __dlpack__(self, **kwargs: object):
+        """Forward the consumer's protocol arguments."""
+        self.calls += 1
+        return self.array.__dlpack__(**kwargs)
+
+
 class CpuSearchTests(unittest.TestCase):
     """Exercise native retrieval against explicit decoded embeddings."""
 
@@ -147,6 +164,11 @@ class CpuSearchTests(unittest.TestCase):
                     )
                     searcher = CpuSearcher(path)
                     panels = CpuSearcher(path, centroid_layout="panels")
+                    source = CpuDLPackSource(queries)
+                    self.assertEqual(
+                        searcher.search(source, 9), searcher.search(queries, 9)
+                    )
+                    self.assertEqual(source.calls, 1)
                     for int8 in (False, True):
                         for target in (4, 100):
                             for budget in (1, 9):

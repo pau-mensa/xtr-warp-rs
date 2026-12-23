@@ -19,7 +19,7 @@ maturin build --manifest-path cuda-probe/Cargo.toml --release --locked --no-defa
 ```
 
 `CpuSearcher` reads an existing compacted index into owned native buffers.
-It accepts contiguous FP32 NumPy arrays of shape `[tokens, dim]` or
+It accepts contiguous FP32 NumPy arrays and CPU DLPack producers of shape `[tokens, dim]` or
 `[batch, padded_tokens, dim]` and returns one list of (PID, score) pairs
 per query. Explicit hyperparameters use the Rust defaults when omitted.
 
@@ -46,13 +46,29 @@ print(decoder.device)
 
 `PackedScorer` uploads a contiguous NumPy packed-residual table once and retains it on the GPU. Its `score(queries, weights, cells, variant="thread")` method accepts contiguous FP32 query rows and codec weights plus selected cells represented by `(start, count, token, centroid_score)` tuples. It returns flat scores, cell offsets, device scratch bytes and CUDA event time for the scoring kernel. D=128 supports both thread and warp variants; the thread variant also supports generic packed dimensions.
 
+`DenseScorer` retains a FP32 centroid table on CUDA. Its `score(queries)`
+method accepts host NumPy rows or contiguous FP32 CUDA DLPack producers on
+the requested full device ordinal. The CUDA path uses the producer's
+device allocation directly and sends the native compute stream to the
+producer. The managed capsule remains owned through the ordered result copy,
+and is released after completion. Incompatible devices, dtypes and
+strides produce errors.
+
 Run the installed-wheel tests from a directory outside the source checkout. Set `XTR_CUDA_PROBE_REQUIRE_GPU=1` to require an actual GPU launch rather than allow CPU fallback. On Linux, the additional driver-error tests simulate absent and older drivers and missing symbols in isolated subprocesses.
 
 ```bash
 XTR_CUDA_PROBE_REQUIRE_GPU=1 /tmp/xtr-probe-env/bin/python /path/to/xtr-warp-rs/cuda-probe/tests/test_probe.py
 XTR_CUDA_PROBE_REQUIRE_GPU=1 /tmp/xtr-probe-env/bin/python /path/to/xtr-warp-rs/cuda-probe/tests/test_score.py
+XTR_CUDA_PROBE_REQUIRE_GPU=1 /tmp/xtr-probe-env/bin/python /path/to/xtr-warp-rs/cuda-probe/tests/test_dense.py
+/tmp/xtr-probe-env/bin/python /path/to/xtr-warp-rs/cuda-probe/tests/test_cpu_search.py
 /tmp/xtr-probe-env/bin/python /path/to/xtr-warp-rs/cuda-probe/tests/test_driver_errors.py
 cargo test --release --no-default-features --features cuda -- --include-ignored
 ```
+
+In an environment where CUDA Torch and the probe wheel are both installed,
+`XTR_CUDA_PROBE_REQUIRE_GPU=1 python cuda-probe/tests/test_dlpack.py`
+checks producer-stream ordering, temporary producer lifetimes, legacy and
+versioned capsules, byte offsets and exactly-once deletion on success and
+validation errors.
 
 The probe is a migration test package. The main Python package continues to use its existing API through the legacy backend until its search and indexing entry points are migrated.

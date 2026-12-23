@@ -42,7 +42,7 @@ impl CpuSearcher {
     fn search(
         &mut self,
         py: Python<'_>,
-        queries: PyReadonlyArrayDyn<'_, f32>,
+        queries: &Bound<'_, PyAny>,
         top_k: usize,
         nprobe: usize,
         bound: usize,
@@ -53,6 +53,19 @@ impl CpuSearcher {
         int8: bool,
         subsets: Option<Vec<Vec<i64>>>,
     ) -> PyResult<Vec<Vec<(i64, f32)>>> {
+        let dlpack_array;
+        let queries = match queries.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+            Ok(array) => array,
+            Err(_) => {
+                // NumPy owns CPU DLPack consumption, including its capsule
+                // deleter. The native search copies the values before
+                // releasing the GIL, exactly as with a NumPy input.
+                dlpack_array = py
+                    .import("numpy")?
+                    .call_method1("from_dlpack", (queries,))?;
+                dlpack_array.extract::<PyReadonlyArrayDyn<'_, f32>>()?
+            },
+        };
         let (batch, tokens, dim) = match queries.shape() {
             &[tokens, dim] => (1, tokens, dim),
             &[batch, tokens, dim] => (batch, tokens, dim),

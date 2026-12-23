@@ -2,7 +2,7 @@
 
 use super::CudaRuntime;
 use anyhow::{ensure, Context, Result};
-use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Function, Module, Stream};
+use cuda_core::{launch_kernel_on_stream, sys, DeviceBuffer, Function, IntoResult, Module, Stream};
 use std::{ffi::c_void, sync::Arc};
 
 const BLOCK_SIZE: u32 = 256;
@@ -121,13 +121,130 @@ impl CudaRuntime {
         variant: DenseKernel,
         repeats: u32,
     ) -> Result<DenseScores> {
+        self.validate_centroid_request(index, repeats)?;
+        ensure!(queries.len() % index.dim == 0, "Invalid query row layout");
+        let rows = queries.len() / index.dim;
+        if rows == 0 || index.count == 0 {
+            // SAFETY: An empty input or centroid table produces no launch.
+            return unsafe { self.score_device_rows(index, 0, rows, variant, repeats, ()) };
+        }
+        let queries = DeviceBuffer::from_host(&self.compute_stream, queries)?;
+        // SAFETY: The buffer is owned, correctly sized and uploaded on the
+        // same stream used to launch the kernel.
+        unsafe {
+            self.score_device_rows(
+                index,
+                queries.cu_deviceptr(),
+                rows,
+                variant,
+                repeats,
+                queries,
+            )
+        }
+    }
+
+    /// Score producer-owned contiguous FP32 CUDA rows without host staging.
+    ///
+    /// # Safety
+    /// `queries` addresses rows*index.dim FP32 elements on this device.
+    /// `owner` must keep all foreign memory alive and immutable until the
+    /// consumption stream finishes reading it. The producer must have ordered
+    /// its writes against this runtime's compute stream before calling.
+    pub unsafe fn score_centroids_from_device<O>(
+        &mut self,
+        index: &CudaCentroidIndex,
+        queries: u64,
+        rows: usize,
+        variant: DenseKernel,
+        repeats: u32,
+        owner: O,
+    ) -> Result<DenseScores> {
+        self.validate_centroid_request(index, repeats)?;
+        if rows > 0 && index.count > 0 {
+            let bytes = rows
+                .checked_mul(index.dim)
+                .and_then(|n| n.checked_mul(size_of::<f32>()))
+                .context("Foreign query size overflow")?;
+            self.validate_foreign_query(queries, bytes)?;
+        }
+        // SAFETY: This method's caller supplies ownership and stream ordering.
+        unsafe { self.score_device_rows(index, queries, rows, variant, repeats, owner) }
+    }
+
+    fn validate_centroid_request(&self, index: &CudaCentroidIndex, repeats: u32) -> Result<()> {
         ensure!(
             index.centroids.storage().context().as_ref() == self.context.as_ref(),
             "Centroid index belongs to a different CUDA context"
         );
-        ensure!(queries.len() % index.dim == 0, "Invalid query row layout");
         ensure!(repeats > 0, "Dense score repeat count must be positive");
-        let rows = queries.len() / index.dim;
+        Ok(())
+    }
+
+    fn validate_foreign_query(&self, ptr: u64, bytes: usize) -> Result<()> {
+        ensure!(
+            ptr != 0 && ptr % align_of::<f32>() as u64 == 0,
+            "Invalid FP32 CUDA pointer"
+        );
+        self.context.bind_to_thread()?;
+        let mut attributes = [
+            sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+            sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+            sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_DEVICE_POINTER,
+            sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+            sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_RANGE_SIZE,
+        ];
+        let mut ordinal = -1i32;
+        let mut memory_type = 0u32;
+        let mut device_ptr = 0u64;
+        let mut range_start = 0u64;
+        let mut range_size = 0usize;
+        let mut values = [
+            std::ptr::from_mut(&mut ordinal).cast::<c_void>(),
+            std::ptr::from_mut(&mut memory_type).cast(),
+            std::ptr::from_mut(&mut device_ptr).cast(),
+            std::ptr::from_mut(&mut range_start).cast(),
+            std::ptr::from_mut(&mut range_size).cast(),
+        ];
+        // SAFETY: each attribute has a writable output of the driver ABI type.
+        unsafe {
+            sys::cuPointerGetAttributes(
+                attributes.len() as u32,
+                attributes.as_mut_ptr(),
+                values.as_mut_ptr(),
+                ptr,
+            )
+        }
+        .result()
+        .context("Validating foreign CUDA query pointer")?;
+        ensure!(
+            ordinal == i32::try_from(self.ordinal())?
+                && memory_type == sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE
+                && device_ptr == ptr,
+            "Foreign query pointer is not accessible device memory on cuda:{}",
+            self.ordinal()
+        );
+        let end = ptr
+            .checked_add(u64::try_from(bytes)?)
+            .context("Foreign query address overflow")?;
+        let range_end = range_start
+            .checked_add(u64::try_from(range_size)?)
+            .context("CUDA allocation address overflow")?;
+        ensure!(
+            ptr >= range_start && end <= range_end,
+            "Foreign query extends past CUDA allocation"
+        );
+        Ok(())
+    }
+
+    unsafe fn score_device_rows<O>(
+        &mut self,
+        index: &CudaCentroidIndex,
+        queries: u64,
+        rows: usize,
+        variant: DenseKernel,
+        repeats: u32,
+        owner: O,
+    ) -> Result<DenseScores> {
         if rows == 0 || index.count == 0 {
             return Ok(DenseScores {
                 scores: Vec::new(),
@@ -141,7 +258,6 @@ impl CudaRuntime {
         let output_len = rows
             .checked_mul(index.count)
             .context("Dense score size overflow")?;
-        let queries = DeviceBuffer::from_host(&self.compute_stream, queries)?;
         let output = DeviceBuffer::<f32>::zeroed(&self.compute_stream, output_len)?;
         let function = self.dense.get(variant);
         let result = (|| -> Result<DenseScores> {
@@ -156,7 +272,7 @@ impl CudaRuntime {
                         function,
                         &self.compute_stream,
                         grid,
-                        queries.cu_deviceptr(),
+                        queries,
                         index.centroids.cu_deviceptr(),
                         output.cu_deviceptr(),
                         m,
@@ -176,7 +292,7 @@ impl CudaRuntime {
         if result.is_err() && self.compute_stream.synchronize().is_err() {
             std::mem::forget((
                 index.centroids.storage().clone(),
-                queries,
+                owner,
                 output,
                 function.clone(),
                 self.compute_stream.clone(),
