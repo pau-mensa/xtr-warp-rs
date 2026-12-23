@@ -1,10 +1,14 @@
 //! Minimal Python boundary for the native packed decoder.
 
+#[cfg(feature = "cuda")]
 use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use xtr_warp_rs::backend::{cpu::residual, cuda};
+use xtr_warp_rs::backend::cpu::residual;
+#[cfg(feature = "cuda")]
+use xtr_warp_rs::backend::cuda;
+mod cpu;
 
 fn runtime_error(error: anyhow::Error) -> PyErr {
     PyRuntimeError::new_err(format!("{error:#}"))
@@ -12,11 +16,15 @@ fn runtime_error(error: anyhow::Error) -> PyErr {
 
 #[pyfunction]
 fn cuda_device_count() -> PyResult<usize> {
-    cuda::cuda_device_count().map_err(runtime_error)
+    #[cfg(feature = "cuda")]
+    return cuda::cuda_device_count().map_err(runtime_error);
+    #[cfg(not(feature = "cuda"))]
+    Ok(0)
 }
 
 enum DecoderBackend {
     Cpu,
+    #[cfg(feature = "cuda")]
     Cuda(cuda::CudaRuntime),
 }
 
@@ -26,6 +34,7 @@ struct PackedDecoder {
 }
 
 /// A persistent GPU residual table for the isolated scoring experiment.
+#[cfg(feature = "cuda")]
 #[pyclass(unsendable)]
 struct PackedScorer {
     runtime: cuda::CudaRuntime,
@@ -34,6 +43,7 @@ struct PackedScorer {
 }
 
 /// Persistent centroid table for FP32 CUDA dense scoring.
+#[cfg(feature = "cuda")]
 #[pyclass(unsendable)]
 struct DenseScorer {
     runtime: cuda::CudaRuntime,
@@ -42,6 +52,7 @@ struct DenseScorer {
     count: usize,
 }
 
+#[cfg(feature = "cuda")]
 #[pymethods]
 impl DenseScorer {
     #[new]
@@ -99,6 +110,7 @@ impl DenseScorer {
     }
 }
 
+#[cfg(feature = "cuda")]
 #[pymethods]
 impl PackedScorer {
     #[new]
@@ -180,10 +192,13 @@ impl PackedDecoder {
     fn new(device: &str) -> PyResult<Self> {
         let backend = match device {
             "cpu" => DecoderBackend::Cpu,
+            #[cfg(feature = "cuda")]
             "auto" => (0..cuda::cuda_device_count().unwrap_or(0))
                 .find_map(|ordinal| cuda::CudaRuntime::new(ordinal).ok())
                 .map(DecoderBackend::Cuda)
                 .unwrap_or(DecoderBackend::Cpu),
+            #[cfg(not(feature = "cuda"))]
+            "auto" => DecoderBackend::Cpu,
             _ => {
                 let ordinal = if device == "cuda" {
                     0
@@ -195,7 +210,16 @@ impl PackedDecoder {
                             PyValueError::new_err("device must be cpu, auto, cuda, or cuda:N")
                         })?
                 };
-                DecoderBackend::Cuda(cuda::CudaRuntime::new(ordinal).map_err(runtime_error)?)
+                #[cfg(feature = "cuda")]
+                {
+                    DecoderBackend::Cuda(cuda::CudaRuntime::new(ordinal).map_err(runtime_error)?)
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "cuda:{ordinal} requested from a CPU-only build"
+                    )));
+                }
             },
         };
         Ok(Self { backend })
@@ -205,6 +229,7 @@ impl PackedDecoder {
     fn device(&self) -> String {
         match &self.backend {
             DecoderBackend::Cpu => "cpu".into(),
+            #[cfg(feature = "cuda")]
             DecoderBackend::Cuda(runtime) => format!("cuda:{}", runtime.ordinal()),
         }
     }
@@ -221,6 +246,7 @@ impl PackedDecoder {
         }
         let decoded = match &mut self.backend {
             DecoderBackend::Cpu => residual::decode_packed_bytes(packed.as_bytes(), nbits),
+            #[cfg(feature = "cuda")]
             DecoderBackend::Cuda(runtime) => runtime.decode_packed_bytes(packed.as_bytes(), nbits),
         }
         .map_err(runtime_error)?;
@@ -231,8 +257,12 @@ impl PackedDecoder {
 #[pymodule]
 fn xtr_warp_cuda_probe(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PackedDecoder>()?;
-    module.add_class::<PackedScorer>()?;
-    module.add_class::<DenseScorer>()?;
+    module.add_class::<cpu::CpuSearcher>()?;
+    #[cfg(feature = "cuda")]
+    {
+        module.add_class::<PackedScorer>()?;
+        module.add_class::<DenseScorer>()?;
+    }
     module.add_function(wrap_pyfunction!(cuda_device_count, module)?)?;
     Ok(())
 }

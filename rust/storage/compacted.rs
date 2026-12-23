@@ -118,7 +118,7 @@ pub fn invalidate_repacked_residuals(index_path: &Path) -> Result<()> {
     }
 }
 
-fn read_integer_vector(path: &Path) -> Result<Vec<i64>> {
+pub(crate) fn read_integer_vector(path: &Path) -> Result<Vec<i64>> {
     let mut file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     let header = NpyHeader::read(&mut file)?;
     ensure!(

@@ -12,8 +12,12 @@ publish = false
 name = "xtr_warp_cuda_probe"
 crate-type = ["cdylib"]
 
+[features]
+default = ["cuda"]
+cuda = ["xtr_warp_rs/cuda"]
+
 [dependencies]
 anyhow = "1"
 numpy = "0.24"
 pyo3 = { version = "0.24.2", features = ["extension-module"] }
-xtr_warp_rs = { path = "..", default-features = false, features = ["cuda"] }
+xtr_warp_rs = { path = "..", default-features = false }

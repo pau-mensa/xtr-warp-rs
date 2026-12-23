@@ -13,6 +13,24 @@ on:
       - 'build.rs'
 
 jobs:
+  cpu-only-wheel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.11'
+          activate-environment: true
+      - name: Build and test a wheel without CUDA or Torch
+        run: |
+          uv pip install maturin==1.10.2
+          maturin build --manifest-path cuda-probe/Cargo.toml --release --locked --no-default-features --strip --out "$RUNNER_TEMP/cpu-wheels"
+          uv venv "$RUNNER_TEMP/probe-cpu"
+          uv pip install --python "$RUNNER_TEMP/probe-cpu/bin/python" "$RUNNER_TEMP"/cpu-wheels/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/probe-cpu/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_probe.py"
+          "$RUNNER_TEMP/probe-cpu/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_cpu_search.py"
   build-and-test-wheel:
     runs-on: ubuntu-24.04
     steps:
@@ -54,6 +72,7 @@ jobs:
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_probe.py"
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_score.py"
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_dense.py"
+          env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_cpu_search.py"
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_driver_errors.py"
       - uses: actions/upload-artifact@v4
         with:

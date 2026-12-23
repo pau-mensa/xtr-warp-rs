@@ -15,7 +15,7 @@ cuda = ["dep:cuda-core"]
 legacy-torch = [
     "dep:tch", "dep:torch-sys", "dep:pyo3", "dep:pyo3-tch", "dep:cc",
     "dep:itertools", "dep:libc", "dep:indicatif", "dep:rand", "dep:chrono",
-    "dep:memmap2", "dep:rayon", "dep:winapi",
+    "dep:memmap2", "dep:winapi",
 ]
 
 [dependencies]
@@ -32,7 +32,8 @@ pyo3-tch = { version = "0.20.0", optional = true }
 rand = { version = "0.9.1", optional = true }
 chrono = { version = "0.4", optional = true }
 memmap2 = { version = "0.9.10", optional = true }
-rayon = { version = "1.11.0", optional = true }
+rayon = "1.11.0"
+half = "2.7.1"
 
 # Test dependencies
 [dev-dependencies]
