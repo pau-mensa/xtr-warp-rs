@@ -199,3 +199,162 @@ pub unsafe fn xtr_score_4bit_d128_warp(
         score_warp_d128::<4>(residuals, shared, output, tile);
     }
 }
+
+// The legacy adapter supplies per-cell ranges and their exclusive output
+// offsets directly. Map a block to its cell using the cumulative tile counts;
+// zero-sized cells are skipped by the upper-bound search.
+#[inline(always)]
+unsafe fn range_tile(
+    begins: *const i64,
+    counts: *const i64,
+    offsets: *const i64,
+    tile_ends: *const i64,
+    centroid_scores: *const f32,
+    tokens: *const i64,
+    num_cells: u32,
+    nprobe: u32,
+) -> Option<ScoreTile> {
+    let block = thread::blockIdx_x() as u64;
+    if block >= unsafe { *tile_ends.add(num_cells as usize - 1) } as u64 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = num_cells as usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if unsafe { *tile_ends.add(mid) } as u64 <= block {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let cell = lo;
+    let first_block = if cell == 0 {
+        0
+    } else {
+        (unsafe { *tile_ends.add(cell - 1) }) as u64
+    };
+    let within = (block - first_block) * 256;
+    let remaining = unsafe { *counts.add(cell) } as u64 - within;
+    let token = if tokens.is_null() {
+        cell as u32 / nprobe
+    } else {
+        (unsafe { *tokens.add(cell) }) as u32
+    };
+    Some(ScoreTile {
+        source_row: unsafe { *begins.add(cell) } as u64 + within,
+        output_row: unsafe { *offsets.add(cell) } as u64 + within,
+        count: remaining.min(256) as u32,
+        token,
+        centroid_score: unsafe { *centroid_scores.add(cell) },
+        padding: 0,
+    })
+}
+
+#[inline(always)]
+unsafe fn copy_range_pids(pids: *const u8, output: *mut i64, tile: ScoreTile, pid_width: u32) {
+    let tid = thread::threadIdx_x() as usize;
+    if tid < tile.count as usize {
+        let row = tile.source_row as usize + tid;
+        let pid = if pid_width == 4 {
+            (unsafe { *pids.cast::<i32>().add(row) }) as i64
+        } else {
+            unsafe { *pids.cast::<i64>().add(row) }
+        };
+        unsafe { *output.add(tile.output_row as usize + tid) = pid };
+    }
+}
+
+macro_rules! range_kernel_d128 {
+    ($name:ident, $bits:literal, $packed_dim:literal, $lut_len:literal) => {
+        #[kernel]
+        pub unsafe fn $name(
+            residuals: *const u8,
+            pids: *const u8,
+            luts: *const f32,
+            begins: *const i64,
+            counts: *const i64,
+            offsets: *const i64,
+            tile_ends: *const i64,
+            centroid_scores: *const f32,
+            tokens: *const i64,
+            output_scores: *mut f32,
+            output_pids: *mut i64,
+            num_cells: u32,
+            nprobe: u32,
+            _packed_width: u32,
+            pid_width: u32,
+        ) {
+            let Some(tile) = (unsafe {
+                range_tile(
+                    begins,
+                    counts,
+                    offsets,
+                    tile_ends,
+                    centroid_scores,
+                    tokens,
+                    num_cells,
+                    nprobe,
+                )
+            }) else {
+                return;
+            };
+            static mut LUT: SharedArray<f32, $lut_len> = SharedArray::UNINIT;
+            let shared = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LUT) };
+            unsafe {
+                stage_lut(luts, shared, tile.token, $lut_len);
+                score_thread::<$bits>(residuals, shared, output_scores, tile, $packed_dim);
+                copy_range_pids(pids, output_pids, tile, pid_width);
+            }
+        }
+    };
+}
+
+macro_rules! range_kernel_generic {
+    ($name:ident, $bits:literal, $lut_stride:literal) => {
+        #[kernel]
+        pub unsafe fn $name(
+            residuals: *const u8,
+            pids: *const u8,
+            luts: *const f32,
+            begins: *const i64,
+            counts: *const i64,
+            offsets: *const i64,
+            tile_ends: *const i64,
+            centroid_scores: *const f32,
+            tokens: *const i64,
+            output_scores: *mut f32,
+            output_pids: *mut i64,
+            num_cells: u32,
+            nprobe: u32,
+            packed_dim: u32,
+            pid_width: u32,
+        ) {
+            let Some(tile) = (unsafe {
+                range_tile(
+                    begins,
+                    counts,
+                    offsets,
+                    tile_ends,
+                    centroid_scores,
+                    tokens,
+                    num_cells,
+                    nprobe,
+                )
+            }) else {
+                return;
+            };
+            let dim = packed_dim as usize;
+            let lut = unsafe { luts.add(tile.token as usize * dim * $lut_stride) };
+            unsafe {
+                score_thread::<$bits>(residuals, lut, output_scores, tile, dim);
+                copy_range_pids(pids, output_pids, tile, pid_width);
+            }
+        }
+    };
+}
+
+range_kernel_d128!(xtr_score_ranges_2bit_d128, 2, 32, 512);
+range_kernel_d128!(xtr_score_ranges_4bit_d128, 4, 64, 2048);
+range_kernel_generic!(xtr_score_ranges_2bit_generic, 2, 16);
+range_kernel_generic!(xtr_score_ranges_4bit_generic, 4, 32);

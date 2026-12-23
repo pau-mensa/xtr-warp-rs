@@ -16,6 +16,8 @@ unsafe extern "C" {
     fn xtr_cuda_set_current_stream(stream_ptr: *mut c_void);
     fn xtr_cuda_stream_synchronize(stream_ptr: *mut c_void);
     fn xtr_cuda_stream_destroy(stream_ptr: *mut c_void);
+    #[cfg(feature = "cuda")]
+    fn xtr_cuda_stream_native_handle(stream_ptr: *mut c_void) -> *mut c_void;
 }
 
 /// Owned CUDAStream handle. Backed by a heap-allocated `c10::cuda::CUDAStream`
@@ -56,6 +58,11 @@ impl CudaStream {
     /// Block host until all enqueued work on this stream completes.
     pub fn synchronize(&self) {
         unsafe { xtr_cuda_stream_synchronize(self.ptr) };
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn native_handle(&self) -> *mut c_void {
+        unsafe { xtr_cuda_stream_native_handle(self.ptr) }
     }
 
     /// Internal accessor for the raw pointer. Used by [`StreamGuard`].

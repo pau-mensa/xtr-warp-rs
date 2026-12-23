@@ -1,6 +1,6 @@
 use super::residual::ScoringKernels;
 use anyhow::{ensure, Context as _, Result};
-use cuda_core::{launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function};
+use cuda_core::{launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function, Module};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -12,6 +12,20 @@ pub fn cuda_device_count() -> Result<usize> {
     Ok(usize::try_from(
         CudaContext::device_count().context("Querying CUDA devices")?,
     )?)
+}
+
+pub(super) fn load_packed_module(ordinal: usize) -> Result<(Arc<CudaContext>, Arc<Module>)> {
+    let context =
+        CudaContext::new(ordinal).with_context(|| format!("Initializing CUDA device {ordinal}"))?;
+    let (major, minor) = context.compute_capability()?;
+    ensure!(
+        major >= 8,
+        "CUDA device {ordinal} has compute capability {major}.{minor}; sm_80 or newer is required"
+    );
+    let module = context
+        .load_module_from_image(PACKED_KERNELS)
+        .context("Loading embedded packed-residual PTX")?;
+    Ok((context, module))
 }
 
 /// Context and streams owned by one device runtime. The function handles keep
@@ -27,13 +41,7 @@ pub struct CudaRuntime {
 
 impl CudaRuntime {
     pub fn new(ordinal: usize) -> Result<Self> {
-        let context = CudaContext::new(ordinal)
-            .with_context(|| format!("Initializing CUDA device {ordinal}"))?;
-        let (major, minor) = context.compute_capability()?;
-        ensure!(major >= 8, "CUDA device {ordinal} has compute capability {major}.{minor}; sm_80 or newer is required");
-        let module = context
-            .load_module_from_image(PACKED_KERNELS)
-            .context("Loading embedded packed-residual PTX")?;
+        let (context, module) = load_packed_module(ordinal)?;
         let decode_2bit = module
             .load_function("xtr_decode_2bit")
             .context("Resolving 2-bit decode kernel")?;

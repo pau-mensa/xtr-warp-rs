@@ -451,11 +451,12 @@ impl ShardedScorer {
         let decompressors: Vec<CentroidDecompressor> = index
             .shards
             .iter()
-            .map(|_shard| {
-                CentroidDecompressor::new(
+            .map(|shard| {
+                CentroidDecompressor::new_for_device(
                     shared.metadata.nbits,
                     shared.metadata.dim,
                     Arc::clone(&thread_pool),
+                    shard.device,
                 )
             })
             .collect::<Result<Vec<_>>>()?;

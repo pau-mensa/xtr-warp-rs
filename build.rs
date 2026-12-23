@@ -2,7 +2,9 @@
 use std::{env, path::PathBuf, process::Command};
 
 #[cfg(not(feature = "legacy-torch"))]
-fn main() {}
+fn main() {
+    println!("cargo:rustc-check-cfg=cfg(xtr_has_cuda_shim)");
+}
 
 #[cfg(feature = "legacy-torch")]
 fn main() {

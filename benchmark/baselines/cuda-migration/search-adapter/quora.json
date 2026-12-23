@@ -1,0 +1,141 @@
+{
+  "dataset": "quora",
+  "query_shape": [
+    10000,
+    32,
+    96
+  ],
+  "torch": "2.11.0+cu130",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "options": {
+    "top_k": 10,
+    "batch_size": 32,
+    "num_threads": 1,
+    "show_progress": false,
+    "bound": 1638,
+    "nprobe": 4,
+    "t_prime": 15900,
+    "max_candidates": 15900,
+    "centroid_score_threshold": 0.5
+  },
+  "warmup_queries": 1024,
+  "sha256": {
+    "embeddings/quora/queries_embeddings_quora.pt": "ebd74785c97a3c5dbd855871fa52db2222f6a5e2b5b8d4eadb368e32acef54ef",
+    "/home/pau/development/xtr-warp-rs/python/xtr_warp/xtr_warp_rs.cpython-311-x86_64-linux-gnu.so": "2cacd89417887e3ff532c63712683bd3b772c81a178c9b92d31e43d59265d7da",
+    ".indices/quora/metadata.json": "bf28d91ac1a076fccdfd587c920eb24fd3cf8c2bbd3c807c6cfe667afa59aa89",
+    ".indices/quora/codes.compacted.npy": "ce41756e177a08bb2c8eaf431ab6bfcca3870b4199af8578a5e2d0b15ed51871",
+    ".indices/quora/offsets.compacted.npy": "d8869ba17d65b2a84255eec7db20057b8d10fa6bfeab59ea2ce6515a781346ee",
+    ".indices/quora/residuals.compacted.npy": "eaaaa58f5e554a5364c2dbdc012e7304f559736219ea310e4f1e713e1a605531",
+    ".indices/quora/sizes.compacted.npy": "95f7c5c9e6f134ee927b084e4d7623f513dc02d1f95d2b2a655f2319decde2d6",
+    ".indices/quora/centroids.npy": "e59cbbf13df721e950a5c7f0974ce372e01ac93cf340a667a0f3a87300f84ff7",
+    ".indices/quora/bucket_weights.npy": "7ca686a277c6a33235e29604d445007d8c9155e864b39ca48af91ee0e5e93a22"
+  },
+  "runs": {
+    "legacy": [
+      {
+        "seconds": 9.856273970000075,
+        "qps": 1014.5821869843909,
+        "resident_allocated_bytes": 670406144,
+        "peak_allocated_bytes": 1124978688,
+        "peak_scratch_bytes": 454572544,
+        "recall": 0.9323337027902873,
+        "ndcg": 0.8512629971850155
+      },
+      {
+        "seconds": 9.199726593999912,
+        "qps": 1086.9888249203002,
+        "resident_allocated_bytes": 739563008,
+        "peak_allocated_bytes": 1194135552,
+        "peak_scratch_bytes": 454572544,
+        "recall": 0.9323337027902873,
+        "ndcg": 0.8512629971850155,
+        "repeat_comparison": {
+          "changed_pid_sets": 0,
+          "changed_orders": 0,
+          "tied_cutoff_changes": 0,
+          "max_shared_score_error": 6.103515625e-05
+        }
+      },
+      {
+        "seconds": 9.277228793000063,
+        "qps": 1077.908093367848,
+        "resident_allocated_bytes": 808719872,
+        "peak_allocated_bytes": 1194135552,
+        "peak_scratch_bytes": 385415680,
+        "recall": 0.9323337027902873,
+        "ndcg": 0.8512629971850155,
+        "repeat_comparison": {
+          "changed_pid_sets": 0,
+          "changed_orders": 0,
+          "tied_cutoff_changes": 0,
+          "max_shared_score_error": 6.103515625e-05
+        }
+      }
+    ],
+    "native": [
+      {
+        "seconds": 8.45335030199999,
+        "qps": 1182.9629250823884,
+        "resident_allocated_bytes": 739563008,
+        "peak_allocated_bytes": 916175360,
+        "peak_scratch_bytes": 176612352,
+        "recall": 0.9323337027902873,
+        "ndcg": 0.8512856266235687
+      },
+      {
+        "seconds": 8.150956811000015,
+        "qps": 1226.8498327097789,
+        "resident_allocated_bytes": 739563008,
+        "peak_allocated_bytes": 915661312,
+        "peak_scratch_bytes": 176098304,
+        "recall": 0.9323337027902873,
+        "ndcg": 0.8512856266235687,
+        "repeat_comparison": {
+          "changed_pid_sets": 0,
+          "changed_orders": 0,
+          "tied_cutoff_changes": 0,
+          "max_shared_score_error": 6.103515625e-05
+        }
+      },
+      {
+        "seconds": 7.847313229999941,
+        "qps": 1274.3215043042287,
+        "resident_allocated_bytes": 808719872,
+        "peak_allocated_bytes": 985332224,
+        "peak_scratch_bytes": 176612352,
+        "recall": 0.9323337027902873,
+        "ndcg": 0.8512856266235687,
+        "repeat_comparison": {
+          "changed_pid_sets": 0,
+          "changed_orders": 0,
+          "tied_cutoff_changes": 0,
+          "max_shared_score_error": 6.103515625e-05
+        }
+      }
+    ]
+  },
+  "pair_comparisons": [
+    {
+      "changed_pid_sets": 2,
+      "changed_orders": 16,
+      "tied_cutoff_changes": 1,
+      "max_shared_score_error": 0.0001220703125
+    },
+    {
+      "changed_pid_sets": 2,
+      "changed_orders": 16,
+      "tied_cutoff_changes": 1,
+      "max_shared_score_error": 0.0001220703125
+    },
+    {
+      "changed_pid_sets": 2,
+      "changed_orders": 16,
+      "tied_cutoff_changes": 1,
+      "max_shared_score_error": 0.0001220703125
+    }
+  ],
+  "median_qps": {
+    "legacy": 1077.908093367848,
+    "native": 1226.8498327097789
+  }
+}

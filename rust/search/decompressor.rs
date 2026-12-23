@@ -12,19 +12,47 @@ pub struct CentroidDecompressor {
     nbits: u8,
     dim: usize,
     thread_pool: Arc<ThreadPool>,
+    #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+    native: Option<Arc<crate::backend::cuda::legacy::NativeRangeScorer>>,
 }
 
 impl CentroidDecompressor {
     /// Create a new centroid decompressor
     pub fn new(nbits: u8, dim: usize, thread_pool: Arc<ThreadPool>) -> Result<Self> {
+        Self::new_for_device(nbits, dim, thread_pool, Device::Cpu)
+    }
+
+    pub(crate) fn new_for_device(
+        nbits: u8,
+        dim: usize,
+        thread_pool: Arc<ThreadPool>,
+        device: Device,
+    ) -> Result<Self> {
         if nbits != 2 && nbits != 4 {
             return Err(anyhow!("nbits must be 2 or 4, got {}", nbits));
         }
 
+        let native_requested = device.is_cuda()
+            && std::env::var("XTR_WARP_NATIVE_CUDA").as_deref() == Ok("1");
+        #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+        anyhow::ensure!(
+            !native_requested,
+            "XTR_WARP_NATIVE_CUDA=1 requires a CUDA-enabled build with the Torch stream shim"
+        );
+
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        let native = match device {
+            Device::Cuda(ordinal) if native_requested => Some(Arc::new(
+                crate::backend::cuda::legacy::NativeRangeScorer::new(ordinal, nbits, dim)?,
+            )),
+            _ => None,
+        };
         Ok(Self {
             nbits,
             dim,
             thread_pool,
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            native,
         })
     }
 
@@ -380,6 +408,31 @@ impl CentroidDecompressor {
                 scores: Tensor::zeros(&[0], (Kind::Float, device)),
                 offsets,
             });
+        }
+
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        if subset.is_none() {
+            if let Some(native) = &self.native {
+                let (passage_ids, scores) = native.score_ranges(
+                    shard,
+                    begins,
+                    &capacities_i64,
+                    &offsets,
+                    centroid_scores,
+                    bucket_weights,
+                    query_embeddings,
+                    nprobe,
+                    per_cell_tokens,
+                    total_capacity,
+                )?;
+                return Ok(DecompressedCentroidsOutput {
+                    capacities: capacities.shallow_clone(),
+                    sizes,
+                    passage_ids,
+                    scores,
+                    offsets,
+                });
+            }
         }
 
         let start_offsets = &end_offsets - &capacities_i64;

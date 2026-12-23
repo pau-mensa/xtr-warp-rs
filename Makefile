@@ -12,7 +12,7 @@ TORCH_ENV = \
 	LIBTORCH_BYPASS_VERSION_CHECK=1 \
 	LIBTORCH=$$($(PYTHON) -c "import torch,os;print(os.path.dirname(torch.__file__))")
 
-.PHONY: help install-gpu install clean build test test-rust test-core test-all
+.PHONY: help install-gpu install clean build build-cuda test test-rust test-core test-all
 
 help:	## Show all Makefile targets.
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[33m%-30s\033[0m %s\n", $$1, $$2}'
@@ -41,6 +41,10 @@ clean:	## Clean build artifacts
 build:	## Build the project
 	@test -x $(PYTHON) || { echo "No venv found — run 'make install' first"; exit 1; }
 	$(TORCH_ENV) CXXFLAGS="-w" $(MATURIN) develop --release
+
+build-cuda:	## Build the temporary native CUDA scoring adapter with Torch
+	@test -x $(PYTHON) || { echo "No venv found — run 'make install-gpu' first"; exit 1; }
+	$(TORCH_ENV) CXXFLAGS="-w" $(MATURIN) develop --release --features cuda
 
 test:	## Run tests (excludes sharding tests)
 	@test -x $(PYTEST) || { echo "No venv found — run 'make install' first"; exit 1; }

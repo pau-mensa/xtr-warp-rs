@@ -42,6 +42,12 @@ void xtr_cuda_stream_synchronize(void* stream_ptr) {
     s->synchronize();
 }
 
+// Borrow the underlying CUDA runtime stream for a driver API launch.
+void* xtr_cuda_stream_native_handle(void* stream_ptr) {
+    auto* s = static_cast<c10::cuda::CUDAStream*>(stream_ptr);
+    return reinterpret_cast<void*>(s->stream());
+}
+
 void xtr_cuda_stream_destroy(void* stream_ptr) {
     delete static_cast<c10::cuda::CUDAStream*>(stream_ptr);
 }

@@ -7,6 +7,8 @@
 .address_size 64
 
 	// .globl	xtr_decode_2bit         // -- Begin function xtr_decode_2bit
+.visible .shared .align 4 .b8 __shared_mem_ffbca7fed6e543fa_7e1a13632d3a6551[8192];
+.visible .shared .align 4 .b8 __shared_mem_ffbca7fed6e543fa_07da439ed971aae7[2048];
 .visible .shared .align 4 .b8 __shared_mem_ffbca7fed6e543fa_0fcb3b5054fdd3c1[8192];
 .visible .shared .align 4 .b8 __shared_mem_ffbca7fed6e543fa_14d0fd364adb3b4e[8192];
 .visible .shared .align 4 .b8 __shared_mem_ffbca7fed6e543fa_dd3c1d2ba47b2a3f[2048];
@@ -842,6 +844,926 @@ $L__BB7_7:                              // %bb15.i
 	@%p4 bra 	$L__BB7_4;
 	bra.uni 	$L__BB7_7;
 $L__BB7_8:                              // %_RINvNtCslXhsWiYc0uk_21xtr_warp_cuda_kernels8residual12score_threadKh4_EB4_.exit
+	ret;
+                                        // -- End function
+}
+	// .globl	xtr_score_ranges_2bit_d128 // -- Begin function xtr_score_ranges_2bit_d128
+.visible .entry xtr_score_ranges_2bit_d128(
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_0,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_1,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_2,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_3,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_4,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_5,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_6,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_7,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_8,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_9,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_d128_param_10,
+	.param .u32 xtr_score_ranges_2bit_d128_param_11,
+	.param .u32 xtr_score_ranges_2bit_d128_param_12,
+	.param .u32 xtr_score_ranges_2bit_d128_param_13,
+	.param .u32 xtr_score_ranges_2bit_d128_param_14
+)                                       // @xtr_score_ranges_2bit_d128
+{
+	.reg .pred 	%p<13>;
+	.reg .b16 	%rs<8>;
+	.reg .b32 	%r<34>;
+	.reg .b64 	%rd<83>;
+
+// %bb.0:                               // %entry
+	ld.param.b32 	%r4, [xtr_score_ranges_2bit_d128_param_11];
+	ld.param.b64 	%rd23, [xtr_score_ranges_2bit_d128_param_0];
+	ld.param.b64 	%rd24, [xtr_score_ranges_2bit_d128_param_6];
+	cvta.to.global.u64 	%rd1, %rd24;
+	ld.param.b64 	%rd25, [xtr_score_ranges_2bit_d128_param_1];
+	ld.param.b64 	%rd26, [xtr_score_ranges_2bit_d128_param_4];
+	cvta.to.global.u64 	%rd2, %rd26;
+	ld.param.b64 	%rd27, [xtr_score_ranges_2bit_d128_param_2];
+	ld.param.b64 	%rd28, [xtr_score_ranges_2bit_d128_param_8];
+	cvta.to.global.u64 	%rd3, %rd28;
+	ld.param.b64 	%rd29, [xtr_score_ranges_2bit_d128_param_3];
+	cvta.to.global.u64 	%rd4, %rd29;
+	ld.param.b64 	%rd30, [xtr_score_ranges_2bit_d128_param_5];
+	cvta.to.global.u64 	%rd5, %rd30;
+	ld.param.b64 	%rd31, [xtr_score_ranges_2bit_d128_param_7];
+	cvta.to.global.u64 	%rd6, %rd31;
+	cvta.to.global.u64 	%rd7, %rd27;
+	cvta.to.global.u64 	%rd8, %rd23;
+	ld.param.b64 	%rd32, [xtr_score_ranges_2bit_d128_param_9];
+	cvta.to.global.u64 	%rd9, %rd32;
+	cvta.to.global.u64 	%rd10, %rd25;
+	ld.param.b64 	%rd33, [xtr_score_ranges_2bit_d128_param_10];
+	cvta.to.global.u64 	%rd11, %rd33;
+	mov.u32 	%r7, %ctaid.x;
+	cvt.u64.u32 	%rd12, %r7;
+	mul.wide.u32 	%rd34, %r4, 8;
+	add.s64 	%rd35, %rd1, %rd34;
+	ld.global.b64 	%rd36, [%rd35+-8];
+	setp.le.u64 	%p1, %rd36, %rd12;
+	@%p1 bra 	$L__BB8_23;
+	bra.uni 	$L__BB8_1;
+$L__BB8_1:                              // %bb4.i.preheader
+	setp.eq.b32 	%p2, %r4, 0;
+	mov.b64 	%rd79, 0;
+	mov.b64 	%rd78, %rd79;
+	@%p2 bra 	$L__BB8_4;
+	bra.uni 	$L__BB8_2;
+$L__BB8_2:                              // %bb5.i.preheader
+	cvt.u64.u32 	%rd77, %r4;
+	mov.b64 	%rd78, 0;
+$L__BB8_3:                              // %bb5.i
+                                        // =>This Inner Loop Header: Depth=1
+	sub.s64 	%rd37, %rd77, %rd78;
+	shr.u64 	%rd38, %rd37, 1;
+	add.s64 	%rd39, %rd38, %rd78;
+	shl.b64 	%rd40, %rd39, 3;
+	add.s64 	%rd41, %rd1, %rd40;
+	ld.global.b64 	%rd42, [%rd41];
+	setp.gt.u64 	%p3, %rd42, %rd12;
+	add.s64 	%rd43, %rd39, 1;
+	selp.b64 	%rd77, %rd39, %rd77, %p3;
+	selp.b64 	%rd78, %rd78, %rd43, %p3;
+	setp.lt.u64 	%p4, %rd78, %rd77;
+	@%p4 bra 	$L__BB8_3;
+	bra.uni 	$L__BB8_4;
+$L__BB8_4:                              // %bb9.i
+	setp.eq.b64 	%p5, %rd78, 0;
+	shl.b64 	%rd44, %rd78, 3;
+	@%p5 bra 	$L__BB8_6;
+	bra.uni 	$L__BB8_5;
+$L__BB8_5:                              // %bb11.i
+	add.s64 	%rd13, %rd1, %rd44;
+	ld.global.b64 	%rd79, [%rd13+-8];
+$L__BB8_6:                              // %bb12.i
+	add.s64 	%rd46, %rd2, %rd44;
+	ld.global.b64 	%rd47, [%rd46];
+	mov.b64 	%rd48, 0;
+	cvta.to.global.u64 	%rd49, %rd48;
+	setp.ne.b64 	%p6, %rd3, %rd49;
+	@%p6 bra 	$L__BB8_9;
+	bra.uni 	$L__BB8_7;
+$L__BB8_7:                              // %bb13.i19
+	ld.param.b32 	%r5, [xtr_score_ranges_2bit_d128_param_12];
+	setp.eq.b32 	%p7, %r5, 0;
+	@%p7 bra 	$L__BB8_12;
+	bra.uni 	$L__BB8_8;
+$L__BB8_8:                              // %bb15.i
+	cvt.u32.u64 	%r8, %rd78;
+	div.u32 	%r31, %r8, %r5;
+	bra.uni 	$L__BB8_10;
+$L__BB8_9:                              // %bb16.i
+	add.s64 	%rd50, %rd3, %rd44;
+	ld.global.b32 	%r31, [%rd50];
+$L__BB8_10:                             // %bb17.i
+	sub.s64 	%rd45, %rd12, %rd79;
+	shl.b64 	%rd14, %rd45, 8;
+	sub.s64 	%rd15, %rd47, %rd14;
+	add.s64 	%rd51, %rd4, %rd44;
+	ld.global.b64 	%rd52, [%rd51];
+	add.s64 	%rd53, %rd5, %rd44;
+	ld.global.b64 	%rd54, [%rd53];
+	min.u64 	%rd55, %rd15, 256;
+	cvt.u32.u64 	%r1, %rd55;
+	shl.b64 	%rd56, %rd78, 2;
+	add.s64 	%rd57, %rd6, %rd56;
+	mov.u32 	%r3, %tid.x;
+	setp.gt.u32 	%p8, %r3, 511;
+	@%p8 bra 	$L__BB8_14;
+	bra.uni 	$L__BB8_11;
+$L__BB8_11:                             // %bb3.i.preheader
+	mul.wide.u32 	%rd58, %r31, 2048;
+	add.s64 	%rd18, %rd7, %rd58;
+	cvt.u64.u32 	%rd80, %r3;
+	mov.b32 	%r12, __shared_mem_ffbca7fed6e543fa_07da439ed971aae7;
+	mov.u32 	%r14, %ntid.x;
+	bra.uni 	$L__BB8_13;
+$L__BB8_12:                             // %bb20.i
+	trap; exit;
+$L__BB8_13:                             // %bb3.i
+                                        // =>This Inner Loop Header: Depth=1
+	shl.b64 	%rd59, %rd80, 2;
+	add.s64 	%rd60, %rd18, %rd59;
+	ld.global.b32 	%r9, [%rd60];
+	cvt.u32.u64 	%r10, %rd80;
+	shl.b32 	%r11, %r10, 2;
+	add.s32 	%r13, %r12, %r11;
+	st.shared.b32 	[%r13], %r9;
+	cvt.u64.u32 	%rd61, %r14;
+	add.s64 	%rd80, %rd80, %rd61;
+	setp.lt.u64 	%p9, %rd80, 512;
+	@%p9 bra 	$L__BB8_13;
+	bra.uni 	$L__BB8_14;
+$L__BB8_14:                             // %xtr_warp_cuda_kernels__residual__stage_lut.exit
+	add.s64 	%rd16, %rd52, %rd14;
+	add.s64 	%rd17, %rd54, %rd14;
+	ld.global.b32 	%r2, [%rd57];
+	bar.sync 	0;
+	cvt.u64.u32 	%rd19, %r3;
+	setp.ge.u32 	%p10, %r3, %r1;
+	@%p10 bra 	$L__BB8_18;
+	bra.uni 	$L__BB8_15;
+$L__BB8_15:                             // %bb2.i7
+	mov.b32 	%r32, __shared_mem_ffbca7fed6e543fa_07da439ed971aae7;
+	add.s64 	%rd62, %rd16, %rd19;
+	shl.b64 	%rd63, %rd62, 5;
+	add.s64 	%rd20, %rd8, %rd63;
+	mov.b32 	%r33, 0f00000000;
+	mov.b64 	%rd81, 0;
+	bra.uni 	$L__BB8_17;
+$L__BB8_16:                             // %bb6.i
+	shl.b64 	%rd65, %rd17, 2;
+	add.s64 	%rd66, %rd9, %rd65;
+	shl.b64 	%rd67, %rd19, 2;
+	add.s64 	%rd68, %rd66, %rd67;
+	add.rn.f32 	%r30, %r2, %r33;
+	st.global.b32 	[%rd68], %r30;
+	bra.uni 	$L__BB8_18;
+$L__BB8_17:                             // %bb13.i
+                                        // =>This Inner Loop Header: Depth=1
+	add.s64 	%rd21, %rd81, 1;
+	add.s64 	%rd64, %rd20, %rd81;
+	ld.global.b8 	%rs1, [%rd64];
+	shr.u16 	%rs2, %rs1, 6;
+	mul.wide.u16 	%r15, %rs2, 4;
+	add.s32 	%r16, %r32, %r15;
+	ld.shared.b32 	%r17, [%r16];
+	shr.u16 	%rs3, %rs1, 4;
+	and.b16 	%rs4, %rs3, 3;
+	mul.wide.u16 	%r18, %rs4, 4;
+	add.s32 	%r19, %r32, %r18;
+	ld.shared.b32 	%r20, [%r19+16];
+	add.rn.f32 	%r21, %r17, %r20;
+	shr.u16 	%rs5, %rs1, 2;
+	and.b16 	%rs6, %rs5, 3;
+	mul.wide.u16 	%r22, %rs6, 4;
+	add.s32 	%r23, %r32, %r22;
+	ld.shared.b32 	%r24, [%r23+32];
+	add.rn.f32 	%r25, %r21, %r24;
+	and.b16 	%rs7, %rs1, 3;
+	mul.wide.u16 	%r26, %rs7, 4;
+	add.s32 	%r27, %r32, %r26;
+	ld.shared.b32 	%r28, [%r27+48];
+	add.rn.f32 	%r29, %r25, %r28;
+	add.rn.f32 	%r33, %r33, %r29;
+	add.s32 	%r32, %r32, 64;
+	setp.eq.b64 	%p11, %rd21, 32;
+	mov.b64 	%rd81, %rd21;
+	@%p11 bra 	$L__BB8_16;
+	bra.uni 	$L__BB8_17;
+$L__BB8_18:                             // %_RINvNtCslXhsWiYc0uk_21xtr_warp_cuda_kernels8residual12score_threadKh2_EB4_.exit
+	@%p10 bra 	$L__BB8_23;
+	bra.uni 	$L__BB8_19;
+$L__BB8_19:                             // %bb2.i24
+	ld.param.b32 	%r6, [xtr_score_ranges_2bit_d128_param_14];
+	add.s64 	%rd22, %rd16, %rd19;
+	setp.ne.b32 	%p12, %r6, 4;
+	@%p12 bra 	$L__BB8_21;
+	bra.uni 	$L__BB8_20;
+$L__BB8_20:                             // %bb3.i28
+	shl.b64 	%rd71, %rd22, 2;
+	add.s64 	%rd72, %rd10, %rd71;
+	ld.global.s32 	%rd82, [%rd72];
+	bra.uni 	$L__BB8_22;
+$L__BB8_21:                             // %bb4.i25
+	shl.b64 	%rd69, %rd22, 3;
+	add.s64 	%rd70, %rd10, %rd69;
+	ld.global.b64 	%rd82, [%rd70];
+$L__BB8_22:                             // %bb5.i27
+	shl.b64 	%rd73, %rd17, 3;
+	add.s64 	%rd74, %rd11, %rd73;
+	shl.b64 	%rd75, %rd19, 3;
+	add.s64 	%rd76, %rd74, %rd75;
+	st.global.b64 	[%rd76], %rd82;
+$L__BB8_23:                             // %bb9
+	ret;
+                                        // -- End function
+}
+	// .globl	xtr_score_ranges_2bit_generic // -- Begin function xtr_score_ranges_2bit_generic
+.visible .entry xtr_score_ranges_2bit_generic(
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_0,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_1,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_2,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_3,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_4,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_5,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_6,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_7,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_8,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_9,
+	.param .u64 .ptr .align 1 xtr_score_ranges_2bit_generic_param_10,
+	.param .u32 xtr_score_ranges_2bit_generic_param_11,
+	.param .u32 xtr_score_ranges_2bit_generic_param_12,
+	.param .u32 xtr_score_ranges_2bit_generic_param_13,
+	.param .u32 xtr_score_ranges_2bit_generic_param_14
+)                                       // @xtr_score_ranges_2bit_generic
+{
+	.reg .pred 	%p<12>;
+	.reg .b16 	%rs<8>;
+	.reg .b32 	%r<24>;
+	.reg .b64 	%rd<85>;
+
+// %bb.0:                               // %entry
+	ld.param.b32 	%r3, [xtr_score_ranges_2bit_generic_param_11];
+	ld.param.b64 	%rd20, [xtr_score_ranges_2bit_generic_param_0];
+	ld.param.b64 	%rd21, [xtr_score_ranges_2bit_generic_param_6];
+	cvta.to.global.u64 	%rd1, %rd21;
+	ld.param.b64 	%rd22, [xtr_score_ranges_2bit_generic_param_1];
+	ld.param.b64 	%rd23, [xtr_score_ranges_2bit_generic_param_4];
+	cvta.to.global.u64 	%rd2, %rd23;
+	ld.param.b64 	%rd24, [xtr_score_ranges_2bit_generic_param_2];
+	ld.param.b64 	%rd25, [xtr_score_ranges_2bit_generic_param_8];
+	cvta.to.global.u64 	%rd3, %rd25;
+	ld.param.b64 	%rd26, [xtr_score_ranges_2bit_generic_param_3];
+	cvta.to.global.u64 	%rd4, %rd26;
+	ld.param.b64 	%rd27, [xtr_score_ranges_2bit_generic_param_5];
+	cvta.to.global.u64 	%rd5, %rd27;
+	ld.param.b64 	%rd28, [xtr_score_ranges_2bit_generic_param_7];
+	cvta.to.global.u64 	%rd6, %rd28;
+	cvta.to.global.u64 	%rd7, %rd24;
+	cvta.to.global.u64 	%rd8, %rd20;
+	ld.param.b64 	%rd29, [xtr_score_ranges_2bit_generic_param_9];
+	cvta.to.global.u64 	%rd9, %rd29;
+	cvta.to.global.u64 	%rd10, %rd22;
+	ld.param.b64 	%rd30, [xtr_score_ranges_2bit_generic_param_10];
+	cvta.to.global.u64 	%rd11, %rd30;
+	mov.u32 	%r7, %ctaid.x;
+	cvt.u64.u32 	%rd12, %r7;
+	mul.wide.u32 	%rd31, %r3, 8;
+	add.s64 	%rd32, %rd1, %rd31;
+	ld.global.b64 	%rd33, [%rd32+-8];
+	setp.le.u64 	%p1, %rd33, %rd12;
+	@%p1 bra 	$L__BB9_21;
+	bra.uni 	$L__BB9_1;
+$L__BB9_1:                              // %bb4.i.preheader
+	setp.eq.b32 	%p2, %r3, 0;
+	mov.b64 	%rd80, 0;
+	mov.b64 	%rd79, %rd80;
+	@%p2 bra 	$L__BB9_4;
+	bra.uni 	$L__BB9_2;
+$L__BB9_2:                              // %bb5.i.preheader
+	cvt.u64.u32 	%rd78, %r3;
+	mov.b64 	%rd79, 0;
+$L__BB9_3:                              // %bb5.i
+                                        // =>This Inner Loop Header: Depth=1
+	sub.s64 	%rd34, %rd78, %rd79;
+	shr.u64 	%rd35, %rd34, 1;
+	add.s64 	%rd36, %rd35, %rd79;
+	shl.b64 	%rd37, %rd36, 3;
+	add.s64 	%rd38, %rd1, %rd37;
+	ld.global.b64 	%rd39, [%rd38];
+	setp.gt.u64 	%p3, %rd39, %rd12;
+	add.s64 	%rd40, %rd36, 1;
+	selp.b64 	%rd78, %rd36, %rd78, %p3;
+	selp.b64 	%rd79, %rd79, %rd40, %p3;
+	setp.lt.u64 	%p4, %rd79, %rd78;
+	@%p4 bra 	$L__BB9_3;
+	bra.uni 	$L__BB9_4;
+$L__BB9_4:                              // %bb9.i
+	setp.eq.b64 	%p5, %rd79, 0;
+	shl.b64 	%rd41, %rd79, 3;
+	@%p5 bra 	$L__BB9_6;
+	bra.uni 	$L__BB9_5;
+$L__BB9_5:                              // %bb11.i
+	add.s64 	%rd13, %rd1, %rd41;
+	ld.global.b64 	%rd80, [%rd13+-8];
+$L__BB9_6:                              // %bb12.i
+	add.s64 	%rd43, %rd2, %rd41;
+	ld.global.b64 	%rd44, [%rd43];
+	mov.b64 	%rd45, 0;
+	cvta.to.global.u64 	%rd46, %rd45;
+	setp.ne.b64 	%p6, %rd3, %rd46;
+	@%p6 bra 	$L__BB9_9;
+	bra.uni 	$L__BB9_7;
+$L__BB9_7:                              // %bb13.i12
+	ld.param.b32 	%r4, [xtr_score_ranges_2bit_generic_param_12];
+	setp.eq.b32 	%p7, %r4, 0;
+	@%p7 bra 	$L__BB9_11;
+	bra.uni 	$L__BB9_8;
+$L__BB9_8:                              // %bb15.i
+	cvt.u32.u64 	%r8, %rd79;
+	div.u32 	%r22, %r8, %r4;
+	bra.uni 	$L__BB9_10;
+$L__BB9_9:                              // %bb16.i
+	add.s64 	%rd47, %rd3, %rd41;
+	ld.global.b32 	%r22, [%rd47];
+$L__BB9_10:                             // %bb17.i
+	sub.s64 	%rd42, %rd12, %rd80;
+	shl.b64 	%rd14, %rd42, 8;
+	sub.s64 	%rd15, %rd44, %rd14;
+	add.s64 	%rd48, %rd4, %rd41;
+	ld.global.b64 	%rd49, [%rd48];
+	add.s64 	%rd16, %rd49, %rd14;
+	add.s64 	%rd50, %rd5, %rd41;
+	ld.global.b64 	%rd51, [%rd50];
+	add.s64 	%rd17, %rd51, %rd14;
+	min.u64 	%rd52, %rd15, 256;
+	cvt.u32.u64 	%r1, %rd52;
+	mov.u32 	%r9, %tid.x;
+	cvt.u64.u32 	%rd18, %r9;
+	setp.lt.u32 	%p8, %r9, %r1;
+	@%p8 bra 	$L__BB9_12;
+	bra.uni 	$L__BB9_16;
+$L__BB9_11:                             // %bb20.i
+	trap; exit;
+$L__BB9_12:                             // %bb2.i
+	ld.param.b32 	%r5, [xtr_score_ranges_2bit_generic_param_13];
+	shl.b64 	%rd53, %rd79, 2;
+	add.s64 	%rd54, %rd6, %rd53;
+	ld.global.b32 	%r2, [%rd54];
+	setp.eq.b32 	%p9, %r5, 0;
+	mov.b32 	%r23, 0f00000000;
+	@%p9 bra 	$L__BB9_14;
+	bra.uni 	$L__BB9_13;
+$L__BB9_13:                             // %bb13.i.preheader
+	cvt.u64.u32 	%rd81, %r5;
+	mul.wide.u32 	%rd55, %r5, %r22;
+	shl.b64 	%rd56, %rd55, 6;
+	add.s64 	%rd82, %rd7, %rd56;
+	add.s64 	%rd57, %rd16, %rd18;
+	mad.lo.s64 	%rd83, %rd57, %rd81, %rd8;
+	mov.b32 	%r23, 0f00000000;
+	bra.uni 	$L__BB9_15;
+$L__BB9_14:                             // %bb6.i
+	shl.b64 	%rd66, %rd17, 2;
+	add.s64 	%rd67, %rd9, %rd66;
+	shl.b64 	%rd68, %rd18, 2;
+	add.s64 	%rd69, %rd67, %rd68;
+	add.rn.f32 	%r21, %r2, %r23;
+	st.global.b32 	[%rd69], %r21;
+	bra.uni 	$L__BB9_16;
+$L__BB9_15:                             // %bb13.i
+                                        // =>This Inner Loop Header: Depth=1
+	ld.global.b8 	%rs1, [%rd83];
+	shr.u16 	%rs2, %rs1, 6;
+	cvt.u32.u16 	%r10, %rs2;
+	mul.wide.u32 	%rd58, %r10, 4;
+	add.s64 	%rd59, %rd82, %rd58;
+	ld.global.b32 	%r11, [%rd59];
+	shr.u16 	%rs3, %rs1, 4;
+	and.b16 	%rs4, %rs3, 3;
+	cvt.u32.u16 	%r12, %rs4;
+	mul.wide.u32 	%rd60, %r12, 4;
+	add.s64 	%rd61, %rd82, %rd60;
+	ld.global.b32 	%r13, [%rd61+16];
+	add.rn.f32 	%r14, %r11, %r13;
+	shr.u16 	%rs5, %rs1, 2;
+	and.b16 	%rs6, %rs5, 3;
+	cvt.u32.u16 	%r15, %rs6;
+	mul.wide.u32 	%rd62, %r15, 4;
+	add.s64 	%rd63, %rd82, %rd62;
+	ld.global.b32 	%r16, [%rd63+32];
+	add.rn.f32 	%r17, %r14, %r16;
+	and.b16 	%rs7, %rs1, 3;
+	cvt.u32.u16 	%r18, %rs7;
+	mul.wide.u32 	%rd64, %r18, 4;
+	add.s64 	%rd65, %rd82, %rd64;
+	ld.global.b32 	%r19, [%rd65+48];
+	add.rn.f32 	%r20, %r17, %r19;
+	add.rn.f32 	%r23, %r23, %r20;
+	add.s64 	%rd83, %rd83, 1;
+	add.s64 	%rd82, %rd82, 64;
+	add.s64 	%rd81, %rd81, -1;
+	setp.eq.b64 	%p10, %rd81, 0;
+	@%p10 bra 	$L__BB9_14;
+	bra.uni 	$L__BB9_15;
+$L__BB9_16:                             // %_RINvNtCslXhsWiYc0uk_21xtr_warp_cuda_kernels8residual12score_threadKh2_EB4_.exit
+	@!%p8 bra 	$L__BB9_21;
+	bra.uni 	$L__BB9_17;
+$L__BB9_17:                             // %bb2.i17
+	ld.param.b32 	%r6, [xtr_score_ranges_2bit_generic_param_14];
+	add.s64 	%rd19, %rd16, %rd18;
+	setp.ne.b32 	%p11, %r6, 4;
+	@%p11 bra 	$L__BB9_19;
+	bra.uni 	$L__BB9_18;
+$L__BB9_18:                             // %bb3.i21
+	shl.b64 	%rd72, %rd19, 2;
+	add.s64 	%rd73, %rd10, %rd72;
+	ld.global.s32 	%rd84, [%rd73];
+	bra.uni 	$L__BB9_20;
+$L__BB9_19:                             // %bb4.i18
+	shl.b64 	%rd70, %rd19, 3;
+	add.s64 	%rd71, %rd10, %rd70;
+	ld.global.b64 	%rd84, [%rd71];
+$L__BB9_20:                             // %bb5.i20
+	shl.b64 	%rd74, %rd17, 3;
+	add.s64 	%rd75, %rd11, %rd74;
+	shl.b64 	%rd76, %rd18, 3;
+	add.s64 	%rd77, %rd75, %rd76;
+	st.global.b64 	[%rd77], %rd84;
+$L__BB9_21:                             // %bb7
+	ret;
+                                        // -- End function
+}
+	// .globl	xtr_score_ranges_4bit_d128 // -- Begin function xtr_score_ranges_4bit_d128
+.visible .entry xtr_score_ranges_4bit_d128(
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_0,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_1,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_2,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_3,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_4,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_5,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_6,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_7,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_8,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_9,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_d128_param_10,
+	.param .u32 xtr_score_ranges_4bit_d128_param_11,
+	.param .u32 xtr_score_ranges_4bit_d128_param_12,
+	.param .u32 xtr_score_ranges_4bit_d128_param_13,
+	.param .u32 xtr_score_ranges_4bit_d128_param_14
+)                                       // @xtr_score_ranges_4bit_d128
+{
+	.reg .pred 	%p<12>;
+	.reg .b16 	%rs<7>;
+	.reg .b32 	%r<33>;
+	.reg .b64 	%rd<82>;
+
+// %bb.0:                               // %entry
+	ld.param.b32 	%r3, [xtr_score_ranges_4bit_d128_param_11];
+	ld.param.b64 	%rd24, [xtr_score_ranges_4bit_d128_param_0];
+	ld.param.b64 	%rd25, [xtr_score_ranges_4bit_d128_param_6];
+	cvta.to.global.u64 	%rd1, %rd25;
+	ld.param.b64 	%rd26, [xtr_score_ranges_4bit_d128_param_1];
+	ld.param.b64 	%rd27, [xtr_score_ranges_4bit_d128_param_4];
+	cvta.to.global.u64 	%rd2, %rd27;
+	ld.param.b64 	%rd28, [xtr_score_ranges_4bit_d128_param_2];
+	ld.param.b64 	%rd29, [xtr_score_ranges_4bit_d128_param_8];
+	cvta.to.global.u64 	%rd3, %rd29;
+	ld.param.b64 	%rd30, [xtr_score_ranges_4bit_d128_param_3];
+	cvta.to.global.u64 	%rd4, %rd30;
+	ld.param.b64 	%rd31, [xtr_score_ranges_4bit_d128_param_5];
+	cvta.to.global.u64 	%rd5, %rd31;
+	ld.param.b64 	%rd32, [xtr_score_ranges_4bit_d128_param_7];
+	cvta.to.global.u64 	%rd6, %rd32;
+	cvta.to.global.u64 	%rd7, %rd28;
+	cvta.to.global.u64 	%rd8, %rd24;
+	ld.param.b64 	%rd33, [xtr_score_ranges_4bit_d128_param_9];
+	cvta.to.global.u64 	%rd9, %rd33;
+	cvta.to.global.u64 	%rd10, %rd26;
+	ld.param.b64 	%rd34, [xtr_score_ranges_4bit_d128_param_10];
+	cvta.to.global.u64 	%rd11, %rd34;
+	mov.u32 	%r6, %ctaid.x;
+	cvt.u64.u32 	%rd12, %r6;
+	mul.wide.u32 	%rd35, %r3, 8;
+	add.s64 	%rd36, %rd1, %rd35;
+	ld.global.b64 	%rd37, [%rd36+-8];
+	setp.le.u64 	%p1, %rd37, %rd12;
+	@%p1 bra 	$L__BB10_22;
+	bra.uni 	$L__BB10_1;
+$L__BB10_1:                             // %bb4.i.preheader
+	setp.eq.b32 	%p2, %r3, 0;
+	mov.b64 	%rd78, 0;
+	mov.b64 	%rd77, %rd78;
+	@%p2 bra 	$L__BB10_4;
+	bra.uni 	$L__BB10_2;
+$L__BB10_2:                             // %bb5.i.preheader
+	cvt.u64.u32 	%rd76, %r3;
+	mov.b64 	%rd77, 0;
+$L__BB10_3:                             // %bb5.i
+                                        // =>This Inner Loop Header: Depth=1
+	sub.s64 	%rd38, %rd76, %rd77;
+	shr.u64 	%rd39, %rd38, 1;
+	add.s64 	%rd40, %rd39, %rd77;
+	shl.b64 	%rd41, %rd40, 3;
+	add.s64 	%rd42, %rd1, %rd41;
+	ld.global.b64 	%rd43, [%rd42];
+	setp.gt.u64 	%p3, %rd43, %rd12;
+	add.s64 	%rd44, %rd40, 1;
+	selp.b64 	%rd76, %rd40, %rd76, %p3;
+	selp.b64 	%rd77, %rd77, %rd44, %p3;
+	setp.lt.u64 	%p4, %rd77, %rd76;
+	@%p4 bra 	$L__BB10_3;
+	bra.uni 	$L__BB10_4;
+$L__BB10_4:                             // %bb9.i
+	setp.eq.b64 	%p5, %rd77, 0;
+	shl.b64 	%rd45, %rd77, 3;
+	@%p5 bra 	$L__BB10_6;
+	bra.uni 	$L__BB10_5;
+$L__BB10_5:                             // %bb11.i
+	add.s64 	%rd13, %rd1, %rd45;
+	ld.global.b64 	%rd78, [%rd13+-8];
+$L__BB10_6:                             // %bb12.i
+	add.s64 	%rd47, %rd2, %rd45;
+	ld.global.b64 	%rd48, [%rd47];
+	mov.b64 	%rd49, 0;
+	cvta.to.global.u64 	%rd50, %rd49;
+	setp.ne.b64 	%p6, %rd3, %rd50;
+	@%p6 bra 	$L__BB10_9;
+	bra.uni 	$L__BB10_7;
+$L__BB10_7:                             // %bb13.i
+	ld.param.b32 	%r4, [xtr_score_ranges_4bit_d128_param_12];
+	setp.eq.b32 	%p7, %r4, 0;
+	@%p7 bra 	$L__BB10_11;
+	bra.uni 	$L__BB10_8;
+$L__BB10_8:                             // %bb15.i26
+	cvt.u32.u64 	%r7, %rd77;
+	div.u32 	%r30, %r7, %r4;
+	bra.uni 	$L__BB10_10;
+$L__BB10_9:                             // %bb16.i
+	add.s64 	%rd51, %rd3, %rd45;
+	ld.global.b32 	%r30, [%rd51];
+$L__BB10_10:                            // %bb17.i
+	ld.param.b32 	%r5, [xtr_score_ranges_4bit_d128_param_14];
+	sub.s64 	%rd46, %rd12, %rd78;
+	shl.b64 	%rd14, %rd46, 8;
+	sub.s64 	%rd15, %rd48, %rd14;
+	add.s64 	%rd52, %rd4, %rd45;
+	ld.global.b64 	%rd16, [%rd52];
+	add.s64 	%rd53, %rd5, %rd45;
+	ld.global.b64 	%rd17, [%rd53];
+	shl.b64 	%rd54, %rd77, 2;
+	add.s64 	%rd55, %rd6, %rd54;
+	ld.global.b32 	%r1, [%rd55];
+	mul.wide.u32 	%rd56, %r30, 8192;
+	add.s64 	%rd18, %rd7, %rd56;
+	mov.u32 	%r8, %tid.x;
+	cvt.u64.u32 	%rd79, %r8;
+	mov.b32 	%r31, __shared_mem_ffbca7fed6e543fa_7e1a13632d3a6551;
+	mov.u32 	%r13, %ntid.x;
+	bra.uni 	$L__BB10_12;
+$L__BB10_11:                            // %bb20.i
+	trap; exit;
+$L__BB10_12:                            // %bb3.i
+                                        // =>This Inner Loop Header: Depth=1
+	shl.b64 	%rd57, %rd79, 2;
+	add.s64 	%rd58, %rd18, %rd57;
+	ld.global.b32 	%r9, [%rd58];
+	cvt.u32.u64 	%r10, %rd79;
+	shl.b32 	%r11, %r10, 2;
+	add.s32 	%r12, %r31, %r11;
+	st.shared.b32 	[%r12], %r9;
+	cvt.u64.u32 	%rd59, %r13;
+	add.s64 	%rd79, %rd79, %rd59;
+	setp.lt.u64 	%p8, %rd79, 2048;
+	@%p8 bra 	$L__BB10_12;
+	bra.uni 	$L__BB10_13;
+$L__BB10_13:                            // %xtr_warp_cuda_kernels__residual__stage_lut.exit
+	add.s64 	%rd19, %rd16, %rd14;
+	add.s64 	%rd20, %rd17, %rd14;
+	min.u64 	%rd60, %rd15, 256;
+	cvt.u32.u64 	%r2, %rd60;
+	bar.sync 	0;
+	cvt.u64.u32 	%rd21, %r8;
+	setp.ge.u32 	%p9, %r8, %r2;
+	@%p9 bra 	$L__BB10_17;
+	bra.uni 	$L__BB10_14;
+$L__BB10_14:                            // %bb2.i7
+	add.s64 	%rd61, %rd19, %rd21;
+	shl.b64 	%rd62, %rd61, 6;
+	add.s64 	%rd22, %rd8, %rd62;
+	mov.b32 	%r32, 0f00000000;
+	mov.b64 	%rd80, 0;
+	bra.uni 	$L__BB10_16;
+$L__BB10_15:                            // %bb6.i
+	shl.b64 	%rd64, %rd20, 2;
+	add.s64 	%rd65, %rd9, %rd64;
+	shl.b64 	%rd66, %rd21, 2;
+	add.s64 	%rd67, %rd65, %rd66;
+	add.rn.f32 	%r29, %r1, %r32;
+	st.global.b32 	[%rd67], %r29;
+	bra.uni 	$L__BB10_17;
+$L__BB10_16:                            // %bb15.i
+                                        // =>This Inner Loop Header: Depth=1
+	add.s64 	%rd63, %rd22, %rd80;
+	ld.global.b8 	%rs1, [%rd63];
+	shr.u16 	%rs2, %rs1, 4;
+	mul.wide.u16 	%r14, %rs2, 4;
+	add.s32 	%r15, %r31, %r14;
+	ld.shared.b32 	%r16, [%r15];
+	and.b16 	%rs3, %rs1, 15;
+	mul.wide.u16 	%r17, %rs3, 4;
+	add.s32 	%r18, %r31, %r17;
+	ld.shared.b32 	%r19, [%r18+64];
+	add.rn.f32 	%r20, %r16, %r19;
+	add.rn.f32 	%r21, %r32, %r20;
+	add.s64 	%rd80, %rd80, 2;
+	ld.global.b8 	%rs4, [%rd63+1];
+	shr.u16 	%rs5, %rs4, 4;
+	mul.wide.u16 	%r22, %rs5, 4;
+	add.s32 	%r23, %r31, %r22;
+	ld.shared.b32 	%r24, [%r23+128];
+	and.b16 	%rs6, %rs4, 15;
+	mul.wide.u16 	%r25, %rs6, 4;
+	add.s32 	%r26, %r31, %r25;
+	ld.shared.b32 	%r27, [%r26+192];
+	add.rn.f32 	%r28, %r24, %r27;
+	add.rn.f32 	%r32, %r21, %r28;
+	add.s32 	%r31, %r31, 256;
+	setp.eq.b64 	%p10, %rd80, 64;
+	@%p10 bra 	$L__BB10_15;
+	bra.uni 	$L__BB10_16;
+$L__BB10_17:                            // %_RINvNtCslXhsWiYc0uk_21xtr_warp_cuda_kernels8residual12score_threadKh4_EB4_.exit
+	@%p9 bra 	$L__BB10_22;
+	bra.uni 	$L__BB10_18;
+$L__BB10_18:                            // %bb2.i31
+	add.s64 	%rd23, %rd19, %rd21;
+	setp.ne.b32 	%p11, %r5, 4;
+	@%p11 bra 	$L__BB10_20;
+	bra.uni 	$L__BB10_19;
+$L__BB10_19:                            // %bb3.i35
+	shl.b64 	%rd70, %rd23, 2;
+	add.s64 	%rd71, %rd10, %rd70;
+	ld.global.s32 	%rd81, [%rd71];
+	bra.uni 	$L__BB10_21;
+$L__BB10_20:                            // %bb4.i32
+	shl.b64 	%rd68, %rd23, 3;
+	add.s64 	%rd69, %rd10, %rd68;
+	ld.global.b64 	%rd81, [%rd69];
+$L__BB10_21:                            // %bb5.i34
+	shl.b64 	%rd72, %rd20, 3;
+	add.s64 	%rd73, %rd11, %rd72;
+	shl.b64 	%rd74, %rd21, 3;
+	add.s64 	%rd75, %rd73, %rd74;
+	st.global.b64 	[%rd75], %rd81;
+$L__BB10_22:                            // %bb9
+	ret;
+                                        // -- End function
+}
+	// .globl	xtr_score_ranges_4bit_generic // -- Begin function xtr_score_ranges_4bit_generic
+.visible .entry xtr_score_ranges_4bit_generic(
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_0,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_1,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_2,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_3,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_4,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_5,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_6,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_7,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_8,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_9,
+	.param .u64 .ptr .align 1 xtr_score_ranges_4bit_generic_param_10,
+	.param .u32 xtr_score_ranges_4bit_generic_param_11,
+	.param .u32 xtr_score_ranges_4bit_generic_param_12,
+	.param .u32 xtr_score_ranges_4bit_generic_param_13,
+	.param .u32 xtr_score_ranges_4bit_generic_param_14
+)                                       // @xtr_score_ranges_4bit_generic
+{
+	.reg .pred 	%p<14>;
+	.reg .b16 	%rs<10>;
+	.reg .b32 	%r<29>;
+	.reg .b64 	%rd<98>;
+
+// %bb.0:                               // %entry
+	ld.param.b32 	%r3, [xtr_score_ranges_4bit_generic_param_11];
+	ld.param.b64 	%rd26, [xtr_score_ranges_4bit_generic_param_0];
+	ld.param.b64 	%rd27, [xtr_score_ranges_4bit_generic_param_6];
+	cvta.to.global.u64 	%rd1, %rd27;
+	ld.param.b64 	%rd28, [xtr_score_ranges_4bit_generic_param_1];
+	ld.param.b64 	%rd29, [xtr_score_ranges_4bit_generic_param_4];
+	cvta.to.global.u64 	%rd2, %rd29;
+	ld.param.b64 	%rd30, [xtr_score_ranges_4bit_generic_param_2];
+	ld.param.b64 	%rd31, [xtr_score_ranges_4bit_generic_param_8];
+	cvta.to.global.u64 	%rd3, %rd31;
+	ld.param.b64 	%rd32, [xtr_score_ranges_4bit_generic_param_3];
+	cvta.to.global.u64 	%rd4, %rd32;
+	ld.param.b64 	%rd33, [xtr_score_ranges_4bit_generic_param_5];
+	cvta.to.global.u64 	%rd5, %rd33;
+	ld.param.b64 	%rd34, [xtr_score_ranges_4bit_generic_param_7];
+	cvta.to.global.u64 	%rd6, %rd34;
+	cvta.to.global.u64 	%rd7, %rd30;
+	cvta.to.global.u64 	%rd8, %rd26;
+	ld.param.b64 	%rd35, [xtr_score_ranges_4bit_generic_param_9];
+	cvta.to.global.u64 	%rd9, %rd35;
+	cvta.to.global.u64 	%rd10, %rd28;
+	ld.param.b64 	%rd36, [xtr_score_ranges_4bit_generic_param_10];
+	cvta.to.global.u64 	%rd11, %rd36;
+	mov.u32 	%r7, %ctaid.x;
+	cvt.u64.u32 	%rd12, %r7;
+	mul.wide.u32 	%rd37, %r3, 8;
+	add.s64 	%rd38, %rd1, %rd37;
+	ld.global.b64 	%rd39, [%rd38+-8];
+	setp.le.u64 	%p1, %rd39, %rd12;
+	@%p1 bra 	$L__BB11_24;
+	bra.uni 	$L__BB11_1;
+$L__BB11_1:                             // %bb4.i.preheader
+	setp.eq.b32 	%p2, %r3, 0;
+	mov.b64 	%rd94, 0;
+	mov.b64 	%rd93, %rd94;
+	@%p2 bra 	$L__BB11_4;
+	bra.uni 	$L__BB11_2;
+$L__BB11_2:                             // %bb5.i.preheader
+	cvt.u64.u32 	%rd92, %r3;
+	mov.b64 	%rd93, 0;
+$L__BB11_3:                             // %bb5.i
+                                        // =>This Inner Loop Header: Depth=1
+	sub.s64 	%rd40, %rd92, %rd93;
+	shr.u64 	%rd41, %rd40, 1;
+	add.s64 	%rd42, %rd41, %rd93;
+	shl.b64 	%rd43, %rd42, 3;
+	add.s64 	%rd44, %rd1, %rd43;
+	ld.global.b64 	%rd45, [%rd44];
+	setp.gt.u64 	%p3, %rd45, %rd12;
+	add.s64 	%rd46, %rd42, 1;
+	selp.b64 	%rd92, %rd42, %rd92, %p3;
+	selp.b64 	%rd93, %rd93, %rd46, %p3;
+	setp.lt.u64 	%p4, %rd93, %rd92;
+	@%p4 bra 	$L__BB11_3;
+	bra.uni 	$L__BB11_4;
+$L__BB11_4:                             // %bb9.i
+	setp.eq.b64 	%p5, %rd93, 0;
+	shl.b64 	%rd47, %rd93, 3;
+	@%p5 bra 	$L__BB11_6;
+	bra.uni 	$L__BB11_5;
+$L__BB11_5:                             // %bb11.i
+	add.s64 	%rd13, %rd1, %rd47;
+	ld.global.b64 	%rd94, [%rd13+-8];
+$L__BB11_6:                             // %bb12.i
+	add.s64 	%rd49, %rd2, %rd47;
+	ld.global.b64 	%rd50, [%rd49];
+	mov.b64 	%rd51, 0;
+	cvta.to.global.u64 	%rd52, %rd51;
+	setp.ne.b64 	%p6, %rd3, %rd52;
+	@%p6 bra 	$L__BB11_9;
+	bra.uni 	$L__BB11_7;
+$L__BB11_7:                             // %bb13.i
+	ld.param.b32 	%r4, [xtr_score_ranges_4bit_generic_param_12];
+	setp.eq.b32 	%p7, %r4, 0;
+	@%p7 bra 	$L__BB11_11;
+	bra.uni 	$L__BB11_8;
+$L__BB11_8:                             // %bb15.i19
+	cvt.u32.u64 	%r8, %rd93;
+	div.u32 	%r27, %r8, %r4;
+	bra.uni 	$L__BB11_10;
+$L__BB11_9:                             // %bb16.i
+	add.s64 	%rd53, %rd3, %rd47;
+	ld.global.b32 	%r27, [%rd53];
+$L__BB11_10:                            // %bb17.i
+	sub.s64 	%rd48, %rd12, %rd94;
+	shl.b64 	%rd14, %rd48, 8;
+	sub.s64 	%rd15, %rd50, %rd14;
+	add.s64 	%rd54, %rd4, %rd47;
+	ld.global.b64 	%rd55, [%rd54];
+	add.s64 	%rd16, %rd55, %rd14;
+	add.s64 	%rd56, %rd5, %rd47;
+	ld.global.b64 	%rd57, [%rd56];
+	add.s64 	%rd17, %rd57, %rd14;
+	min.u64 	%rd58, %rd15, 256;
+	cvt.u32.u64 	%r1, %rd58;
+	mov.u32 	%r9, %tid.x;
+	cvt.u64.u32 	%rd21, %r9;
+	setp.lt.u32 	%p8, %r9, %r1;
+	@%p8 bra 	$L__BB11_12;
+	bra.uni 	$L__BB11_19;
+$L__BB11_11:                            // %bb20.i
+	trap; exit;
+$L__BB11_12:                            // %bb2.i
+	ld.param.b32 	%r5, [xtr_score_ranges_4bit_generic_param_13];
+	shl.b64 	%rd59, %rd93, 2;
+	add.s64 	%rd60, %rd6, %rd59;
+	ld.global.b32 	%r2, [%rd60];
+	setp.eq.b32 	%p9, %r5, 0;
+	mov.b32 	%r28, 0f00000000;
+	@%p9 bra 	$L__BB11_17;
+	bra.uni 	$L__BB11_13;
+$L__BB11_13:                            // %bb15.i.preheader
+	cvt.u64.u32 	%rd18, %r5;
+	mul.wide.u32 	%rd61, %r5, %r27;
+	shl.b64 	%rd19, %rd61, 7;
+	add.s64 	%rd62, %rd16, %rd21;
+	mad.lo.s64 	%rd22, %rd62, %rd18, %rd8;
+	setp.eq.b32 	%p10, %r5, 1;
+	mov.b32 	%r28, 0f00000000;
+	mov.b64 	%rd96, 0;
+	@%p10 bra 	$L__BB11_16;
+	bra.uni 	$L__BB11_14;
+$L__BB11_14:                            // %bb15.i.preheader.new
+	and.b64 	%rd23, %rd18, 1;
+	and.b64 	%rd24, %rd18, 4294967294;
+	add.s64 	%rd63, %rd19, %rd7;
+	add.s64 	%rd95, %rd63, 192;
+	mov.b32 	%r28, 0f00000000;
+	mov.b64 	%rd96, 0;
+	bra.uni 	$L__BB11_18;
+$L__BB11_15:                            // %bb6.i.loopexit.unr-lcssa
+	setp.eq.b64 	%p12, %rd23, 0;
+	@%p12 bra 	$L__BB11_17;
+	bra.uni 	$L__BB11_16;
+$L__BB11_16:                            // %bb15.i.epil.preheader
+	add.s64 	%rd20, %rd7, %rd19;
+	shl.b64 	%rd73, %rd96, 7;
+	add.s64 	%rd74, %rd20, %rd73;
+	add.s64 	%rd75, %rd22, %rd96;
+	ld.global.b8 	%rs7, [%rd75];
+	shr.u16 	%rs8, %rs7, 4;
+	cvt.u32.u16 	%r21, %rs8;
+	mul.wide.u32 	%rd76, %r21, 4;
+	add.s64 	%rd77, %rd74, %rd76;
+	ld.global.b32 	%r22, [%rd77];
+	and.b16 	%rs9, %rs7, 15;
+	cvt.u32.u16 	%r23, %rs9;
+	mul.wide.u32 	%rd78, %r23, 4;
+	add.s64 	%rd79, %rd74, %rd78;
+	ld.global.b32 	%r24, [%rd79+64];
+	add.rn.f32 	%r25, %r22, %r24;
+	add.rn.f32 	%r28, %r28, %r25;
+$L__BB11_17:                            // %bb6.i
+	shl.b64 	%rd80, %rd17, 2;
+	add.s64 	%rd81, %rd9, %rd80;
+	shl.b64 	%rd82, %rd21, 2;
+	add.s64 	%rd83, %rd81, %rd82;
+	add.rn.f32 	%r26, %r2, %r28;
+	st.global.b32 	[%rd83], %r26;
+	bra.uni 	$L__BB11_19;
+$L__BB11_18:                            // %bb15.i
+                                        // =>This Inner Loop Header: Depth=1
+	add.s64 	%rd64, %rd22, %rd96;
+	ld.global.b8 	%rs1, [%rd64];
+	shr.u16 	%rs2, %rs1, 4;
+	cvt.u32.u16 	%r10, %rs2;
+	mul.wide.u32 	%rd65, %r10, 4;
+	add.s64 	%rd66, %rd95, %rd65;
+	ld.global.b32 	%r11, [%rd66+-192];
+	and.b16 	%rs3, %rs1, 15;
+	cvt.u32.u16 	%r12, %rs3;
+	mul.wide.u32 	%rd67, %r12, 4;
+	add.s64 	%rd68, %rd95, %rd67;
+	ld.global.b32 	%r13, [%rd68+-128];
+	add.rn.f32 	%r14, %r11, %r13;
+	add.rn.f32 	%r15, %r28, %r14;
+	add.s64 	%rd96, %rd96, 2;
+	ld.global.b8 	%rs4, [%rd64+1];
+	shr.u16 	%rs5, %rs4, 4;
+	cvt.u32.u16 	%r16, %rs5;
+	mul.wide.u32 	%rd69, %r16, 4;
+	add.s64 	%rd70, %rd95, %rd69;
+	ld.global.b32 	%r17, [%rd70+-64];
+	and.b16 	%rs6, %rs4, 15;
+	cvt.u32.u16 	%r18, %rs6;
+	mul.wide.u32 	%rd71, %r18, 4;
+	add.s64 	%rd72, %rd95, %rd71;
+	ld.global.b32 	%r19, [%rd72];
+	add.rn.f32 	%r20, %r17, %r19;
+	add.rn.f32 	%r28, %r15, %r20;
+	add.s64 	%rd95, %rd95, 256;
+	setp.eq.b64 	%p11, %rd24, %rd96;
+	@%p11 bra 	$L__BB11_15;
+	bra.uni 	$L__BB11_18;
+$L__BB11_19:                            // %_RINvNtCslXhsWiYc0uk_21xtr_warp_cuda_kernels8residual12score_threadKh4_EB4_.exit
+	@!%p8 bra 	$L__BB11_24;
+	bra.uni 	$L__BB11_20;
+$L__BB11_20:                            // %bb2.i24
+	ld.param.b32 	%r6, [xtr_score_ranges_4bit_generic_param_14];
+	add.s64 	%rd25, %rd16, %rd21;
+	setp.ne.b32 	%p13, %r6, 4;
+	@%p13 bra 	$L__BB11_22;
+	bra.uni 	$L__BB11_21;
+$L__BB11_21:                            // %bb3.i28
+	shl.b64 	%rd86, %rd25, 2;
+	add.s64 	%rd87, %rd10, %rd86;
+	ld.global.s32 	%rd97, [%rd87];
+	bra.uni 	$L__BB11_23;
+$L__BB11_22:                            // %bb4.i25
+	shl.b64 	%rd84, %rd25, 3;
+	add.s64 	%rd85, %rd10, %rd84;
+	ld.global.b64 	%rd97, [%rd85];
+$L__BB11_23:                            // %bb5.i27
+	shl.b64 	%rd88, %rd17, 3;
+	add.s64 	%rd89, %rd11, %rd88;
+	shl.b64 	%rd90, %rd21, 3;
+	add.s64 	%rd91, %rd89, %rd90;
+	st.global.b64 	[%rd91], %rd97;
+$L__BB11_24:                            // %bb7
 	ret;
                                         // -- End function
 }
