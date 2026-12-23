@@ -9,6 +9,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  native-core:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Torch-free Rust tests
+        run: cargo test --release --no-default-features
+
   test:
     strategy:
       fail-fast: false
@@ -133,4 +144,4 @@ jobs:
 
       - name: Run Python tests
         run: |
-          pytest tests/test.py tests/test_index_management.py tests/test_filtering.py
+          pytest tests/test.py tests/test_index_management.py tests/test_filtering.py tests/test_scalable_create.py

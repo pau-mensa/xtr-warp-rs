@@ -62,6 +62,7 @@ python-source = "python"
 module-name = "xtr_warp.xtr_warp_rs"
 
 [tool.pytest.ini_options]
+python_files = ["test.py", "test_*.py", "*_test.py"]
 filterwarnings = [
   "ignore::DeprecationWarning",
   "ignore::RuntimeWarning",
