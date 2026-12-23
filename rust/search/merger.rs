@@ -64,12 +64,39 @@ impl ReduceSumMseCombiner {
 #[derive(Clone)]
 pub struct ResultMerger {
     config: MergerConfig,
+    #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+    native: Option<std::sync::Arc<crate::backend::cuda::legacy_merger::NativePidMerger>>,
 }
 
 impl ResultMerger {
     /// Creates a new result merger with the given configuration
     pub fn new(config: MergerConfig) -> Self {
-        ResultMerger { config }
+        ResultMerger {
+            config,
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            native: None,
+        }
+    }
+
+    pub(crate) fn new_for_device(config: MergerConfig) -> Result<Self> {
+        let native_requested = config.device.is_cuda()
+            && std::env::var("XTR_WARP_NATIVE_MERGER").as_deref() == Ok("1");
+        #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+        anyhow::ensure!(
+            !native_requested,
+            "XTR_WARP_NATIVE_MERGER=1 requires a CUDA-enabled build with the Torch stream shim"
+        );
+        #[allow(unused_mut)]
+        let mut merger = Self::new(config);
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        if let Device::Cuda(ordinal) = merger.config.device {
+            if native_requested {
+                merger.native = Some(std::sync::Arc::new(
+                    crate::backend::cuda::legacy_merger::NativePidMerger::new(ordinal)?,
+                ));
+            }
+        }
+        Ok(merger)
     }
 
     /// Merges two candidate strides with specific combiner logic
@@ -272,7 +299,7 @@ impl ResultMerger {
     ) -> Result<(Vec<PassageId>, Vec<Score>)> {
         // use cuda if possible
         if self.config.device.is_cuda() {
-            if let Ok((top_pids_t, top_scores_t)) = self.merge_candidate_scores_cuda(
+            match self.merge_candidate_scores_cuda(
                 candidate_sizes,
                 candidate_pids,
                 candidate_scores,
@@ -280,12 +307,20 @@ impl ResultMerger {
                 nprobe,
                 k,
             ) {
-                let top_scores: Vec<f32> = top_scores_t
-                    .to_kind(Kind::Float)
-                    .to_device(Device::Cpu)
-                    .try_into()?;
-                let top_pids: Vec<i64> = top_pids_t.to_device(Device::Cpu).try_into()?;
-                return Ok((top_pids, top_scores));
+                Ok((top_pids_t, top_scores_t)) => {
+                    let top_scores: Vec<f32> = top_scores_t
+                        .to_kind(Kind::Float)
+                        .to_device(Device::Cpu)
+                        .try_into()?;
+                    let top_pids: Vec<i64> = top_pids_t.to_device(Device::Cpu).try_into()?;
+                    return Ok((top_pids, top_scores));
+                }
+                Err(_error) => {
+                    #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+                    if self.native.is_some() {
+                        return Err(_error);
+                    }
+                }
             }
         }
 
@@ -416,6 +451,18 @@ impl ResultMerger {
             let empty_pids = Tensor::zeros(&[0], (Kind::Int64, device));
             let empty_scores = Tensor::zeros(&[0], (Kind::Float, device));
             return Ok((empty_pids, empty_scores));
+        }
+
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        if let Some(native) = &self.native {
+            return native.merge(
+                candidate_sizes,
+                candidate_pids,
+                candidate_scores,
+                mse_estimates,
+                nprobe,
+                k.max(max_candidates.min(n as usize)),
+            );
         }
 
         let sizes = candidate_sizes.shallow_clone();

@@ -11,6 +11,13 @@ use tch::{Device, Kind, Tensor};
 
 const TILE_ROWS: u32 = 256;
 
+pub(super) fn borrow_current_stream(context: &Arc<CudaContext>) -> Result<Arc<Stream>> {
+    // PyTorch uses the device primary context and retains its default and pool
+    // streams. Driver launches on the current stream preserve Torch ordering.
+    let torch_stream = CudaStream::current(i32::try_from(context.ordinal())?);
+    Ok(unsafe { Stream::borrow_raw(torch_stream.native_handle(), context) })
+}
+
 pub(crate) struct NativeRangeScorer {
     context: Arc<CudaContext>,
     function: Function,
@@ -156,11 +163,7 @@ impl NativeRangeScorer {
         let output_pids = Tensor::empty([total], (Kind::Int64, device));
         let output_scores = Tensor::empty([total], (Kind::Float, device));
 
-        // PyTorch uses the device primary context and retains its default and
-        // pool streams. Submit to its current stream, preserving producer and
-        // consumer ordering even in the existing multi-stream search lanes.
-        let torch_stream = CudaStream::current(i32::try_from(self.context.ordinal())?);
-        let stream = unsafe { Stream::borrow_raw(torch_stream.native_handle(), &self.context) };
+        let stream = borrow_current_stream(&self.context)?;
         let mut pointers = [
             residuals.data_ptr(),
             pids.data_ptr(),

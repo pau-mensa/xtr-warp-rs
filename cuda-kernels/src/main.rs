@@ -2,6 +2,7 @@
 
 use cuda_device::{kernel, thread};
 
+mod merger;
 mod residual;
 
 #[inline(always)]

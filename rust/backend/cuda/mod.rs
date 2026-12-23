@@ -4,6 +4,8 @@ mod residual;
 mod runtime;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy;
+#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
+pub(crate) mod legacy_merger;
 
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
 pub use runtime::{cuda_device_count, CudaRuntime};

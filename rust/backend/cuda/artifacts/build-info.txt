@@ -11,6 +11,7 @@ Build cuda_13.0.r13.0/compiler.36424714_0
 .address_size 64
 39bc4f3a2f18abb2c9a9df9feaf7eafb03f78523a07d0f4edadca2a98c001bcd  cuda-kernels/Cargo.toml
 43046bba95a4c32c292a67e2526d2e4e9956b28c1cdff0a6b14b14416f666596  cuda-kernels/Cargo.lock
-622de20ee06a43220ff64a100ae916676cb07b92c566ce6dccf3ca21159d3720  cuda-kernels/src/main.rs
+a08637ac25e5763a58d73a223ff251f184a2f1afffb392288cb882571b5c2ad9  cuda-kernels/src/main.rs
+5af2c7f8b861363e68510b73a8c75d69dde124cc2587e9dbf417c2eb62b0b89d  cuda-kernels/src/merger.rs
 3c3b2768d66e617cb22a5615b932a8b16de851bd71617ce81c0b2ec67d8f98a1  cuda-kernels/src/residual.rs
-dfe299c567cc2d08dc4fe1417c9836704865e4daae4b7d0db6604c241a5ab445  rust/backend/cuda/artifacts/packed.ptx
+6fe1a78b70a1d193dd89b93d31ad29b5a0386e093c82e5d36a9c797126a9d059  rust/backend/cuda/artifacts/packed.ptx

@@ -1,4 +1,4 @@
-"""Compare the temporary Rust range scorer to Torch in the full search path.
+"""Compare temporary Rust search stages to Torch in the full search path.
 
 Install the extension with `make build-cuda` before running from the repo root.
 """
@@ -15,6 +15,15 @@ from cuda_migration_baseline import compare, load_qrels, quality, sha256
 from xtr_warp import XTRWarp, xtr_warp_rs
 
 
+def set_mode(name, compare_merger):
+    os.environ["XTR_WARP_NATIVE_CUDA"] = (
+        "1" if compare_merger or name == "native" else "0"
+    )
+    os.environ["XTR_WARP_NATIVE_MERGER"] = (
+        "1" if compare_merger and name == "native" else "0"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=["quora", "lotte_lifestyle_dev_search"])
@@ -24,6 +33,11 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--profile-mode", choices=["legacy", "native"])
     parser.add_argument("--profile-queries", type=int, default=32)
+    parser.add_argument(
+        "--compare-merger",
+        action="store_true",
+        help="use native scoring in both modes and compare the merger",
+    )
     args = parser.parse_args()
     if min(args.rounds, args.top_k, args.batch_size, args.profile_queries) <= 0:
         parser.error("rounds, top-k, batch-size and profile-queries must be positive")
@@ -57,9 +71,9 @@ def main():
         centroid_score_threshold=threshold,
     )
     warmup = 1024 if args.dataset == "quora" else 64
-    modes = {"legacy": "0", "native": "1"}
+    modes = ("legacy", "native")
     if args.profile_mode is not None:
-        os.environ["XTR_WARP_NATIVE_CUDA"] = modes[args.profile_mode]
+        set_mode(args.profile_mode, args.compare_merger)
         idx.search(queries[:warmup], **options)
         torch.cuda.synchronize()
         torch.cuda.profiler.start()
@@ -70,8 +84,8 @@ def main():
             torch.cuda.profiler.stop()
             idx.free()
         return
-    for enabled in modes.values():
-        os.environ["XTR_WARP_NATIVE_CUDA"] = enabled
+    for mode in modes:
+        set_mode(mode, args.compare_merger)
         idx.search(queries[:warmup], **options)
     torch.cuda.synchronize()
 
@@ -82,7 +96,7 @@ def main():
         pair = {}
         order = list(modes) if round_idx % 2 == 0 else list(reversed(modes))
         for name in order:
-            os.environ["XTR_WARP_NATIVE_CUDA"] = modes[name]
+            set_mode(name, args.compare_merger)
             torch.cuda.synchronize()
             resident_bytes = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
@@ -118,6 +132,7 @@ def main():
         query_shape=list(queries.shape),
         torch=torch.__version__,
         gpu=torch.cuda.get_device_name(),
+        comparison="merger" if args.compare_merger else "scorer",
         options=options,
         warmup_queries=warmup,
         sha256={str(path): sha256(path) for path in input_files},

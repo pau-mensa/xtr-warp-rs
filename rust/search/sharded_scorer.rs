@@ -471,7 +471,7 @@ impl ShardedScorer {
             num_threads: config.num_threads.unwrap_or(1),
             device: scoring_device,
         };
-        let merger = ResultMerger::new(merger_config);
+        let merger = ResultMerger::new_for_device(merger_config)?;
 
         let sizes_on_scoring_device = shared.sizes_compacted.to_device(scoring_device);
 
