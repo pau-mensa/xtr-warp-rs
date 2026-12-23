@@ -1,6 +1,6 @@
 //! Temporary adapter from the Torch selector to the native packed scorer.
 
-use super::runtime::load_packed_module;
+use super::legacy_runtime::NativeDeviceRuntime;
 use crate::utils::{cuda_stream::CudaStream, types::IndexShard};
 use anyhow::{ensure, Context, Result};
 use cuda_core::{
@@ -28,7 +28,7 @@ pub(crate) struct NativeRangeScorer {
 }
 
 impl NativeRangeScorer {
-    pub(crate) fn new(ordinal: usize, nbits: u8, dim: usize) -> Result<Self> {
+    pub(crate) fn new(runtime: &NativeDeviceRuntime, nbits: u8, dim: usize) -> Result<Self> {
         ensure!(matches!(nbits, 2 | 4), "Invalid residual width");
         let values_per_byte = 8 / nbits as usize;
         ensure!(
@@ -36,17 +36,15 @@ impl NativeRangeScorer {
             "Invalid packed embedding dimension"
         );
         let packed_dim = u32::try_from(dim / values_per_byte)?;
-        let (context, module) = load_packed_module(ordinal)?;
         let suffix = if dim == 128 { "d128" } else { "generic" };
         let name = format!("xtr_score_ranges_{nbits}bit_{suffix}");
-        let function = module
-            .load_function(&name)
+        let function = runtime
+            .function(&name)
             .context("Resolving range scoring kernel")?;
-        let max_grid = context.launch_limits()?.max_grid_dim().0;
         Ok(Self {
-            context,
+            context: runtime.context.clone(),
             function,
-            max_grid,
+            max_grid: runtime.max_grid.0,
             packed_dim,
             dim,
             nbits,
@@ -267,7 +265,8 @@ mod tests {
                 .view([3, dim as i64])
                 .to_device(device);
             let weights_gpu = Tensor::from_slice(&weights).to_device(device);
-            let native = NativeRangeScorer::new(0, nbits, dim)?;
+            let runtime = NativeDeviceRuntime::new(0)?;
+            let native = NativeRangeScorer::new(&runtime, nbits, dim)?;
             for kind in [Kind::Int, Kind::Int64] {
                 let base = if kind == Kind::Int64 { 1i64 << 33 } else { 0 };
                 let ids: Vec<i64> = (0..800).map(|i| base + i / 3).collect();

@@ -7,8 +7,15 @@ use memmap2::Mmap;
 use pyo3::prelude::*;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tch::{Device, Tensor};
+
+#[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+pub(crate) use crate::backend::cuda::legacy_runtime::NativeCudaDevices;
+
+#[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+#[derive(Default)]
+pub(crate) struct NativeCudaDevices;
 
 /// Represents a passage/document ID in the index
 pub type PassageId = i64;
@@ -253,6 +260,38 @@ pub struct SharedIndexState {
 pub struct ShardedIndex {
     pub shared: SharedIndexState,
     pub shards: Vec<IndexShard>,
+    pub(crate) sizes_on_scoring_device: Tensor,
+    worker_pool: Mutex<Option<Arc<rayon::ThreadPool>>>,
+    /// Created lazily only for devices using the experimental native stages.
+    pub(crate) native_cuda: NativeCudaDevices,
+}
+
+impl ShardedIndex {
+    pub fn new(shared: SharedIndexState, shards: Vec<IndexShard>) -> Self {
+        let sizes_on_scoring_device = shared.sizes_compacted.to_device(shared.scoring_device);
+        Self {
+            shared,
+            shards,
+            sizes_on_scoring_device,
+            worker_pool: Mutex::new(None),
+            native_cuda: Default::default(),
+        }
+    }
+
+    pub(crate) fn worker_pool(&self, threads: usize) -> anyhow::Result<Arc<rayon::ThreadPool>> {
+        let mut cached = self.worker_pool.lock()
+            .map_err(|_| anyhow::anyhow!("Search worker pool lock poisoned"))?;
+        if let Some(pool) = cached.as_ref() {
+            if pool.current_num_threads() == threads {
+                return Ok(pool.clone());
+            }
+        }
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build()?,
+        );
+        *cached = Some(pool.clone());
+        Ok(pool)
+    }
 }
 
 // SAFETY: see struct docs — read-only after load.

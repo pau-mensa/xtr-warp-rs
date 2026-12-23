@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tch::{Device, Kind, Tensor};
 
 use crate::backend::cpu::residual::{reverse_code, reverse_lut_codes, score_2bit, score_4bit};
-use crate::utils::types::{DecompressedCentroidsOutput, IndexShard, PassageBitset};
+use crate::utils::types::{DecompressedCentroidsOutput, IndexShard, NativeCudaDevices, PassageBitset};
 
 /// Centroid decompressor for efficient residual decompression
 #[derive(Clone)]
@@ -30,7 +30,13 @@ impl CentroidDecompressor {
 
     /// Create a new centroid decompressor
     pub fn new(nbits: u8, dim: usize, thread_pool: Arc<ThreadPool>) -> Result<Self> {
-        Self::new_for_device(nbits, dim, thread_pool, Device::Cpu)
+        Self::new_for_device(
+            nbits,
+            dim,
+            thread_pool,
+            Device::Cpu,
+            &NativeCudaDevices::default(),
+        )
     }
 
     pub(crate) fn new_for_device(
@@ -38,6 +44,7 @@ impl CentroidDecompressor {
         dim: usize,
         thread_pool: Arc<ThreadPool>,
         device: Device,
+        _devices: &NativeCudaDevices,
     ) -> Result<Self> {
         if nbits != 2 && nbits != 4 {
             return Err(anyhow!("nbits must be 2 or 4, got {}", nbits));
@@ -54,7 +61,11 @@ impl CentroidDecompressor {
         #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
         let native = match device {
             Device::Cuda(ordinal) if native_requested => Some(Arc::new(
-                crate::backend::cuda::legacy::NativeRangeScorer::new(ordinal, nbits, dim)?,
+                crate::backend::cuda::legacy::NativeRangeScorer::new(
+                    _devices.get(ordinal)?.as_ref(),
+                    nbits,
+                    dim,
+                )?,
             )),
             _ => None,
         };

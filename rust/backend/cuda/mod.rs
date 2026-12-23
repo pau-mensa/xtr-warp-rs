@@ -10,6 +10,8 @@ pub(crate) mod legacy_dense;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy_merger;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
+pub(crate) mod legacy_runtime;
+#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy_selector;
 
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};

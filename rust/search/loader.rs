@@ -205,8 +205,8 @@ impl IndexLoader {
             });
         }
 
-        Ok(ShardedIndex {
-            shared: SharedIndexState {
+        Ok(ShardedIndex::new(
+            SharedIndexState {
                 centroids,
                 bucket_weights,
                 sizes_compacted,
@@ -214,7 +214,7 @@ impl IndexLoader {
                 scoring_device,
             },
             shards,
-        })
+        ))
     }
 }
 

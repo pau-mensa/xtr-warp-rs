@@ -2,7 +2,7 @@
 
 use super::CudaRuntime;
 use anyhow::{ensure, Context, Result};
-use cuda_core::{launch_kernel_on_stream, CudaContext, DeviceBuffer, Function, Module, Stream};
+use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Function, Module, Stream};
 use std::{ffi::c_void, sync::Arc};
 
 const BLOCK_SIZE: u32 = 256;
@@ -14,13 +14,19 @@ pub enum DenseKernel {
 }
 
 impl DenseKernel {
-    pub(crate) fn grid(self, m: u32, n: u32, context: &CudaContext) -> Result<(u32, u32, u32)> {
+    pub(super) fn function_name(self) -> &'static str {
+        match self {
+            Self::Tile16x32 => "xtr_dense_f32_16x32",
+            Self::Tile32x64 => "xtr_dense_f32_32x64",
+        }
+    }
+
+    pub(crate) fn grid(self, m: u32, n: u32, limits: (u32, u32, u32)) -> Result<(u32, u32, u32)> {
         let (tile_m, tile_n) = match self {
             Self::Tile16x32 => (16, 32),
             Self::Tile32x64 => (32, 64),
         };
         let grid = (n.div_ceil(tile_n), m.div_ceil(tile_m), 1);
-        let limits = context.launch_limits()?.max_grid_dim();
         ensure!(
             m > 0 && n > 0 && grid.0 <= limits.0 && grid.1 <= limits.1,
             "Dense score matrix exceeds CUDA launch limits"
@@ -37,8 +43,8 @@ pub(super) struct DenseKernels {
 impl DenseKernels {
     pub(super) fn load(module: &Arc<Module>) -> Result<Self> {
         Ok(Self {
-            small: module.load_function("xtr_dense_f32_16x32")?,
-            large: module.load_function("xtr_dense_f32_32x64")?,
+            small: module.load_function(DenseKernel::Tile16x32.function_name())?,
+            large: module.load_function(DenseKernel::Tile32x64.function_name())?,
         })
     }
 
@@ -131,7 +137,7 @@ impl CudaRuntime {
         let m = u32::try_from(rows).context("Query row count exceeds dense kernel ABI")?;
         let n = u32::try_from(index.count)?;
         let dim = u32::try_from(index.dim)?;
-        let grid = variant.grid(m, n, &self.context)?;
+        let grid = variant.grid(m, n, self.context.launch_limits()?.max_grid_dim())?;
         let output_len = rows
             .checked_mul(index.count)
             .context("Dense score size overflow")?;

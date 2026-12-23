@@ -1,6 +1,6 @@
 //! One-sort PID reduction using the existing Torch sort and top-k.
 
-use super::{legacy::borrow_current_stream, runtime::load_packed_module};
+use super::{legacy::borrow_current_stream, legacy_runtime::NativeDeviceRuntime};
 use anyhow::{ensure, Context, Result};
 use cuda_core::{
     completion::retain_until_complete, launch_kernel_on_stream, CudaContext, Function,
@@ -17,14 +17,12 @@ pub(crate) struct NativePidMerger {
 }
 
 impl NativePidMerger {
-    pub(crate) fn new(ordinal: usize) -> Result<Self> {
-        let (context, module) = load_packed_module(ordinal)?;
-        let reduce = module.load_function("xtr_reduce_pid_runs")?;
-        let max_grid = context.launch_limits()?.max_grid_dim().0;
+    pub(crate) fn new(runtime: &NativeDeviceRuntime) -> Result<Self> {
+        let reduce = runtime.function("xtr_reduce_pid_runs")?;
         Ok(Self {
-            context,
+            context: runtime.context.clone(),
             reduce,
-            max_grid,
+            max_grid: runtime.max_grid.0,
         })
     }
 
@@ -162,7 +160,8 @@ mod tests {
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU and CUDA Torch"]
     fn pid_runs_match_reference_and_break_ties_by_pid() -> Result<()> {
         let device = Device::Cuda(0);
-        let native = NativePidMerger::new(0)?;
+        let runtime = NativeDeviceRuntime::new(0)?;
+        let native = NativePidMerger::new(&runtime)?;
         let (large_a, large_b) = (i64::MAX - 4, i64::MAX - 3);
         let nprobe = 2;
         let tokens = 70;

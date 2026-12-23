@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use indicatif::ProgressBar;
-use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
+use rayon::{prelude::*, ThreadPool};
 use std::sync::Arc;
 use tch::{Device, IndexOp, Kind, Tensor};
 
@@ -440,7 +440,7 @@ pub struct ShardedScorer {
     /// `unique_consecutive` syncs don't serialize the whole batch on
     /// the default stream.
     #[cfg(xtr_has_cuda_shim)]
-    cuda_streams: Option<StreamPool>,
+    cuda_streams: Option<Arc<StreamPool>>,
     /// Per-shard stream pools, populated only when there are 2+ CUDA
     /// shards. Each CUDA shard's slot holds a pool on that shard's
     /// device so Phase 2 can fan its decompresses across multiple
@@ -448,7 +448,7 @@ pub struct ShardedScorer {
     /// `None` (the latter keeps using `cuda_streams` from the
     /// existing fast path). Indexed by shard position.
     #[cfg(xtr_has_cuda_shim)]
-    shard_streams: Vec<Option<StreamPool>>,
+    shard_streams: Vec<Option<Arc<StreamPool>>>,
 }
 
 // SAFETY: ShardedScorer's tensor fields (sizes_on_scoring_device) are
@@ -481,7 +481,10 @@ impl ShardedScorer {
         #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
         let native_gemm = match scoring_device {
             Device::Cuda(ordinal) if native_gemm_requested => Some(
-                crate::backend::cuda::legacy_dense::NativeDenseGemm::new(ordinal, &gemm_mode)?,
+                crate::backend::cuda::legacy_dense::NativeDenseGemm::new(
+                    index.native_cuda.get(ordinal)?.as_ref(),
+                    &gemm_mode,
+                )?,
             ),
             _ => None,
         };
@@ -491,13 +494,14 @@ impl ShardedScorer {
             shared.metadata.num_embeddings as usize,
             shared.metadata.num_centroids,
             scoring_device,
+            &index.native_cuda,
         )?;
 
         let num_threads = config
             .num_threads
             .unwrap_or_else(rayon::current_num_threads)
             .max(1);
-        let thread_pool = Arc::new(ThreadPoolBuilder::new().num_threads(num_threads).build()?);
+        let thread_pool = index.worker_pool(num_threads)?;
 
         // One decompressor per shard, each configured for the shard's device
         let decompressors: Vec<CentroidDecompressor> = index
@@ -509,6 +513,7 @@ impl ShardedScorer {
                     shared.metadata.dim,
                     Arc::clone(&thread_pool),
                     shard.device,
+                    &index.native_cuda,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -523,22 +528,37 @@ impl ShardedScorer {
             num_threads: config.num_threads.unwrap_or(1),
             device: scoring_device,
         };
-        let merger = ResultMerger::new_for_device(merger_config)?;
+        let merger = ResultMerger::new_for_device(merger_config, &index.native_cuda)?;
 
-        let sizes_on_scoring_device = shared.sizes_compacted.to_device(scoring_device);
+        let sizes_on_scoring_device = index.sizes_on_scoring_device.shallow_clone();
 
         #[cfg(xtr_has_cuda_shim)]
         let stream_pool_size = config.cuda_streams.unwrap_or(DEFAULT_MERGER_STREAMS);
         #[cfg(xtr_has_cuda_shim)]
-        let cuda_streams = match scoring_device {
-            Device::Cuda(ix) => {
-                let pool = StreamPool::for_device(ix as i32, stream_pool_size);
-                if pool.is_empty() {
-                    None
-                } else {
-                    Some(pool)
+        let reuse_native = native_gemm_requested
+            || centroid_selector.native_enabled()
+            || decompressors.iter().any(CentroidDecompressor::native_enabled)
+            || merger.native_enabled();
+        #[cfg(xtr_has_cuda_shim)]
+        let make_pool = |ix: usize, _for_shard: bool| -> Result<Option<Arc<StreamPool>>> {
+            #[cfg(feature = "cuda")]
+            if reuse_native {
+                if let Some(runtime) = index.native_cuda.existing(ix)? {
+                    return if _for_shard {
+                        runtime.shard_pool(stream_pool_size)
+                    } else {
+                        runtime.scoring_pool(stream_pool_size)
+                    };
                 }
-            },
+            }
+            #[cfg(not(feature = "cuda"))]
+            let _ = reuse_native;
+            let pool = Arc::new(StreamPool::for_device(ix as i32, stream_pool_size));
+            Ok((!pool.is_empty()).then_some(pool))
+        };
+        #[cfg(xtr_has_cuda_shim)]
+        let cuda_streams = match scoring_device {
+            Device::Cuda(ix) => make_pool(ix, false)?,
             _ => None,
         };
 
@@ -548,24 +568,17 @@ impl ShardedScorer {
         // Each pool is bound to its shard's device so kernels
         // launched on it land on the right GPU.
         #[cfg(xtr_has_cuda_shim)]
-        let shard_streams: Vec<Option<StreamPool>> = {
+        let shard_streams: Vec<Option<Arc<StreamPool>>> = {
             let cuda_count = index.shards.iter().filter(|s| s.device.is_cuda()).count();
             if cuda_count >= 2 {
                 index
                     .shards
                     .iter()
                     .map(|shard| match shard.device {
-                        Device::Cuda(ix) => {
-                            let pool = StreamPool::for_device(ix as i32, stream_pool_size);
-                            if pool.is_empty() {
-                                None
-                            } else {
-                                Some(pool)
-                            }
-                        },
-                        _ => None,
+                        Device::Cuda(ix) => make_pool(ix, true),
+                        _ => Ok(None),
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?
             } else {
                 Vec::new()
             }
@@ -840,7 +853,7 @@ impl ShardedScorer {
                         .par_iter()
                         .map(|&si| -> Result<(usize, Vec<(usize, ShardOut)>)> {
                             let _force_capture = &bq_ro;
-                            let pool = self.shard_streams[si].as_ref();
+                            let pool = self.shard_streams[si].as_deref();
                             let items = self.phase_2_one_cuda_shard(
                                 si, pool, per_query, &bq_ro.0, subsets, c, batch_len,
                             )?;
@@ -864,7 +877,7 @@ impl ShardedScorer {
             #[cfg(xtr_has_cuda_shim)]
             let items = self.phase_2_one_cuda_shard(
                 si,
-                self.cuda_streams.as_ref(),
+                self.cuda_streams.as_deref(),
                 per_query,
                 batch_queries,
                 subsets,

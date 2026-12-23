@@ -1,9 +1,7 @@
 //! Torch tensor adapter for the portable native FP32 centroid GEMM.
 
 use super::{
-    dense::{launch_dense, DenseKernels},
-    legacy::borrow_current_stream,
-    runtime::load_packed_module,
+    dense::launch_dense, legacy::borrow_current_stream, legacy_runtime::NativeDeviceRuntime,
     DenseKernel,
 };
 use anyhow::{ensure, Context, Result};
@@ -15,21 +13,22 @@ pub(crate) struct NativeDenseGemm {
     context: Arc<CudaContext>,
     function: Function,
     variant: DenseKernel,
+    max_grid: (u32, u32, u32),
 }
 
 impl NativeDenseGemm {
-    pub(crate) fn new(ordinal: usize, mode: &str) -> Result<Self> {
+    pub(crate) fn new(runtime: &NativeDeviceRuntime, mode: &str) -> Result<Self> {
         let variant = match mode {
             "16x32" => DenseKernel::Tile16x32,
             "1" | "32x64" => DenseKernel::Tile32x64,
             _ => anyhow::bail!("Unknown native GEMM tile {mode}"),
         };
-        let (context, module) = load_packed_module(ordinal)?;
-        let function = DenseKernels::load(&module)?.get(variant).clone();
+        let function = runtime.function(variant.function_name())?;
         Ok(Self {
-            context,
+            context: runtime.context.clone(),
             function,
             variant,
+            max_grid: runtime.max_grid,
         })
     }
 
@@ -58,7 +57,7 @@ impl NativeDenseGemm {
         let m = u32::try_from(rows).context("Query rows exceed dense kernel ABI")?;
         let n = u32::try_from(count)?;
         let dim = u32::try_from(dim)?;
-        let grid = self.variant.grid(m, n, &self.context)?;
+        let grid = self.variant.grid(m, n, self.max_grid)?;
         let queries = queries.to_kind(Kind::Float).contiguous();
         let centroids = centroids.to_kind(Kind::Float).contiguous();
         let output = Tensor::empty(&shape, (Kind::Float, device));

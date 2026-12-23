@@ -108,7 +108,8 @@ def test_native_microbatch_matches_per_query(tmp_path, monkeypatch):
     )
     idx.load("cuda", dtype=torch.float32)
     try:
-        for streams in [0, 4]:
+        for streams, threads in [(0, 1), (4, 2), (4, 2), (0, 1)]:
+            options["num_threads"] = threads
             monkeypatch.setenv("XTR_WARP_NATIVE_BATCH", "0")
             expected = idx.search(queries, cuda_streams=streams, **options)
             monkeypatch.setenv("XTR_WARP_NATIVE_BATCH", "1")

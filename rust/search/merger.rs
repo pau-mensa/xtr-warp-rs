@@ -1,7 +1,7 @@
 use anyhow::Result;
 use tch::{no_grad, Device, Kind, Tensor};
 
-use crate::utils::types::{PassageId, Score};
+use crate::utils::types::{NativeCudaDevices, PassageId, Score};
 
 /// Configuration for the merger
 #[derive(Debug, Clone)]
@@ -69,6 +69,18 @@ pub struct ResultMerger {
 }
 
 impl ResultMerger {
+    #[cfg(xtr_has_cuda_shim)]
+    pub(crate) fn native_enabled(&self) -> bool {
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        {
+            self.native.is_some()
+        }
+        #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+        {
+            false
+        }
+    }
+
     /// Creates a new result merger with the given configuration
     pub fn new(config: MergerConfig) -> Self {
         ResultMerger {
@@ -78,7 +90,7 @@ impl ResultMerger {
         }
     }
 
-    pub(crate) fn new_for_device(config: MergerConfig) -> Result<Self> {
+    pub(crate) fn new_for_device(config: MergerConfig, _devices: &NativeCudaDevices) -> Result<Self> {
         let native_requested = config.device.is_cuda()
             && std::env::var("XTR_WARP_NATIVE_MERGER").as_deref() == Ok("1");
         #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
@@ -92,7 +104,9 @@ impl ResultMerger {
         if let Device::Cuda(ordinal) = merger.config.device {
             if native_requested {
                 merger.native = Some(std::sync::Arc::new(
-                    crate::backend::cuda::legacy_merger::NativePidMerger::new(ordinal)?,
+                    crate::backend::cuda::legacy_merger::NativePidMerger::new(
+                        _devices.get(ordinal)?.as_ref(),
+                    )?,
                 ));
             }
         }

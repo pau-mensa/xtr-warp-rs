@@ -1,7 +1,7 @@
 use anyhow::Result;
 use tch::{no_grad, Device, Kind, Tensor};
 
-use crate::utils::types::{parse_device, SearchConfig, SelectedCentroids, TPrimePolicy};
+use crate::utils::types::{parse_device, NativeCudaDevices, SearchConfig, SelectedCentroids, TPrimePolicy};
 
 /// WARP centroid selection for efficient top-k retrieval
 #[derive(Clone)]
@@ -61,6 +61,7 @@ impl CentroidSelector {
         num_embeddings: usize,
         num_centroids: usize,
         scoring_device: Device,
+        _devices: &NativeCudaDevices,
     ) -> Result<Self> {
         let mode = std::env::var("XTR_WARP_NATIVE_SELECTOR").unwrap_or_default();
         let native_requested = scoring_device.is_cuda()
@@ -76,7 +77,10 @@ impl CentroidSelector {
         if let Device::Cuda(ordinal) = scoring_device {
             if native_requested {
                 selector.native = Some(std::sync::Arc::new(
-                    crate::backend::cuda::legacy_selector::NativeCentroidSelector::new(ordinal, &mode)?,
+                    crate::backend::cuda::legacy_selector::NativeCentroidSelector::new(
+                        _devices.get(ordinal)?.as_ref(),
+                        &mode,
+                    )?,
                 ));
             }
         }

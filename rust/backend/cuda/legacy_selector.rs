@@ -1,6 +1,6 @@
 //! Device MSE estimation and probe emission from the current Torch top-k.
 
-use super::{legacy::borrow_current_stream, runtime::load_packed_module};
+use super::{legacy::borrow_current_stream, legacy_runtime::NativeDeviceRuntime};
 use crate::utils::types::SelectedCentroids;
 use anyhow::{ensure, Context, Result};
 use cuda_core::{
@@ -25,26 +25,24 @@ pub(crate) struct NativeCentroidSelector {
 }
 
 impl NativeCentroidSelector {
-    pub(crate) fn new(ordinal: usize, mode: &str) -> Result<Self> {
-        let (context, module) = load_packed_module(ordinal)?;
+    pub(crate) fn new(runtime: &NativeDeviceRuntime, mode: &str) -> Result<Self> {
         let ranked = match mode {
             "1" => None,
             "ranked" | "prefix" => Some(RankedSelection {
-                keys: module.load_function("xtr_centroid_rank_keys")?,
+                keys: runtime.function("xtr_centroid_rank_keys")?,
                 adaptive: mode == "prefix",
             }),
             _ => anyhow::bail!("Unknown native selector mode {mode}"),
         };
-        let select = module.load_function(if ranked.is_some() {
+        let select = runtime.function(if ranked.is_some() {
             "xtr_select_prefix"
         } else {
             "xtr_select_centroids"
         })?;
-        let max_grid = context.launch_limits()?.max_grid_dim().0;
         Ok(Self {
-            context,
+            context: runtime.context.clone(),
             select,
-            max_grid,
+            max_grid: runtime.max_grid.0,
             ranked,
         })
     }
@@ -320,7 +318,8 @@ mod tests {
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU and CUDA Torch"]
     fn selector_matches_inclusive_mse_and_validity_reference() -> Result<()> {
         let device = Device::Cuda(0);
-        let native = NativeCentroidSelector::new(0, "1")?;
+        let runtime = NativeDeviceRuntime::new(0)?;
+        let native = NativeCentroidSelector::new(&runtime, "1")?;
         let scores = [
             0.8f32,
             0.7,
@@ -430,8 +429,9 @@ mod tests {
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU and CUDA Torch"]
     fn prefix_fallback_matches_stable_full_bound() -> Result<()> {
         let device = Device::Cuda(0);
-        let full = NativeCentroidSelector::new(0, "ranked")?;
-        let adaptive = NativeCentroidSelector::new(0, "prefix")?;
+        let runtime = NativeDeviceRuntime::new(0)?;
+        let full = NativeCentroidSelector::new(&runtime, "ranked")?;
+        let adaptive = NativeCentroidSelector::new(&runtime, "prefix")?;
         let centroids = 513usize;
         let counts: Vec<i64> = (0..centroids)
             .map(|i| if i % 7 == 0 { 0 } else { (i % 5 + 1) as i64 })
