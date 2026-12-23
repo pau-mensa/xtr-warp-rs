@@ -1,6 +1,6 @@
-# Native CUDA diagnostic wheel
+# Native backend diagnostic wheel
 
-This independent PyO3 wheel exercises the CUDA Rust decoder, fused scorer and CPU decode fallback without installing the production Python package. It uses the actual `xtr_warp_rs` Rust CUDA backend with default features disabled. The wheel uses NumPy for its scoring boundary, embeds the compiled PTX and dynamically loads the CUDA driver when requested.
+This independent PyO3 wheel exercises the native CPU searcher, CUDA decoder, fused scorer and centroid scoring without installing the production Python package. It uses the `xtr_warp_rs` Rust library with the legacy Torch feature disabled. The CUDA build embeds compiled PTX and dynamically loads the CUDA driver when requested.
 
 Build from the repository root with CUDA Toolkit 13.0+ headers and libclang installed. The device artifact is generated as described in [cuda-kernels](../cuda-kernels/README.md).
 
@@ -11,6 +11,30 @@ uv pip install --python /tmp/xtr-probe-env/bin/python /tmp/xtr-probe-wheels/*.wh
 ```
 
 A wheel install needs neither the CUDA Toolkit nor Torch. For an explicit CUDA request, driver initialization, unsupported devices and module load failures surface as Python errors. The auto setting uses a compatible CUDA device if one can be initialized and otherwise selects CPU. A decoder retains its native runtime across calls.
+
+A CPU-only wheel can also be built on a host without CUDA development tools.
+
+```bash
+maturin build --manifest-path cuda-probe/Cargo.toml --release --locked --no-default-features --strip --out /tmp/xtr-probe-cpu-wheels
+```
+
+`CpuSearcher` reads an existing compacted index into owned native buffers.
+It accepts contiguous FP32 NumPy arrays of shape `[tokens, dim]` or
+`[batch, padded_tokens, dim]` and returns one list of (PID, score) pairs
+per query. Explicit hyperparameters use the Rust defaults when omitted.
+
+```python
+import numpy as np
+from xtr_warp_cuda_probe import CpuSearcher
+
+searcher = CpuSearcher(".indices/quora")
+queries = np.zeros((2, 32, searcher.dim), dtype=np.float32)
+results = searcher.search(queries, top_k=10, num_threads=4)
+```
+
+For the CPU centroid experiment, pass `centroid_layout="panels"` at load
+time. It prepares 64-centroid FP32 panels, uses AVX-512F when supported, and
+has a portable fallback. The contiguous row layout is the default.
 
 ```python
 from xtr_warp_cuda_probe import PackedDecoder

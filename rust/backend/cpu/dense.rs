@@ -1,7 +1,125 @@
-//! Dot products against the original contiguous FP32 centroid rows.
+//! CPU centroid dots over contiguous rows or prepared centroid panels.
 
-pub(super) fn dot_products(query: &[f32], centroids: &[f32], scores: &mut Vec<f32>) {
-    scores.clear();
+use anyhow::{ensure, Context, Result};
+
+const PANEL_COLUMNS: usize = 64;
+pub(super) const QUERY_TILE: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CentroidLayout {
+    #[default]
+    Rows,
+    Panels,
+}
+
+pub(super) struct CentroidTable {
+    values: Vec<f32>,
+    dim: usize,
+    stride: usize,
+    layout: CentroidLayout,
+}
+
+impl CentroidTable {
+    pub(super) fn new(values: Vec<f32>, dim: usize, layout: CentroidLayout) -> Result<Self> {
+        ensure!(
+            dim > 0 && values.len() % dim == 0,
+            "Invalid centroid layout"
+        );
+        let count = values.len() / dim;
+        if layout == CentroidLayout::Rows {
+            return Ok(Self {
+                values,
+                dim,
+                stride: count,
+                layout,
+            });
+        }
+        let panels = count.div_ceil(PANEL_COLUMNS);
+        let stride = panels
+            .checked_mul(PANEL_COLUMNS)
+            .context("Centroid panel overflow")?;
+        let mut packed = vec![
+            0.0;
+            stride
+                .checked_mul(dim)
+                .context("Centroid panel size overflow")?
+        ];
+        for (id, row) in values.chunks_exact(dim).enumerate() {
+            let panel = id / PANEL_COLUMNS;
+            let lane = id % PANEL_COLUMNS;
+            for (d, &value) in row.iter().enumerate() {
+                packed[(panel * dim + d) * PANEL_COLUMNS + lane] = value;
+            }
+        }
+        // Only the chosen layout stays resident after load.
+        Ok(Self {
+            values: packed,
+            dim,
+            stride,
+            layout,
+        })
+    }
+
+    pub(super) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// Score up to QUERY_TILE rows into a row-major buffer. In panel mode
+    /// each result row is padded to the panel width. Selection slices the
+    /// actual centroid count before considering any score.
+    pub(super) fn score_tile(&self, queries: &[f32], scores: &mut Vec<f32>) {
+        scores.clear();
+        let rows = queries.len() / self.dim;
+        if rows == 0 || self.stride == 0 {
+            return;
+        }
+        if self.layout == CentroidLayout::Rows {
+            for query in queries.chunks_exact(self.dim) {
+                if query.iter().any(|&v| v != 0.0) {
+                    append_dots(query, &self.values, scores);
+                } else {
+                    scores.resize(scores.len() + self.stride, 0.0);
+                }
+            }
+            return;
+        }
+        scores.resize(rows * self.stride, 0.0);
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: the CPU supports AVX-512F. Both panel and output rows
+            // are multiples of 64, and queries contain exactly rows*dim values.
+            unsafe {
+                match rows {
+                    1 => x86::panel_dots::<1>(queries, &self.values, self.dim, scores),
+                    2 => x86::panel_dots::<2>(queries, &self.values, self.dim, scores),
+                    3 => x86::panel_dots::<3>(queries, &self.values, self.dim, scores),
+                    4 => x86::panel_dots::<4>(queries, &self.values, self.dim, scores),
+                    _ => unreachable!("Validated query tile width"),
+                }
+            }
+            return;
+        }
+        // Portable fallback for explicit panel layout on other processors.
+        for (query, output) in queries
+            .chunks_exact(self.dim)
+            .zip(scores.chunks_exact_mut(self.stride))
+        {
+            for (panel, result) in self
+                .values
+                .chunks_exact(self.dim * PANEL_COLUMNS)
+                .zip(output.chunks_exact_mut(PANEL_COLUMNS))
+            {
+                for (&q, weights) in query.iter().zip(panel.chunks_exact(PANEL_COLUMNS)) {
+                    for (score, &weight) in result.iter_mut().zip(weights) {
+                        *score = q.mul_add(weight, *score);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn append_dots(query: &[f32], centroids: &[f32], scores: &mut Vec<f32>) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         // SAFETY: Runtime feature detection above, rows match query width.
@@ -39,6 +157,43 @@ mod x86 {
             lanes.into_iter().sum::<f32>() + super::scalar(&query[vector_end..], &row[vector_end..])
         }));
     }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn panel_dots<const ROWS: usize>(
+        queries: &[f32],
+        panels: &[f32],
+        dim: usize,
+        scores: &mut [f32],
+    ) {
+        const COLS: usize = super::PANEL_COLUMNS;
+        const LANES: usize = 16;
+        let stride = panels.len() / dim;
+        for (panel_idx, panel) in panels.chunks_exact(dim * COLS).enumerate() {
+            let mut accum = [[_mm512_setzero_ps(); COLS / LANES]; ROWS];
+            for d in 0..dim {
+                // One 64-centroid vector panel is reused across query rows.
+                let weights = std::array::from_fn::<_, { COLS / LANES }, _>(|v| {
+                    _mm512_loadu_ps(panel.as_ptr().add(d * COLS + v * LANES))
+                });
+                for row in 0..ROWS {
+                    let q = _mm512_set1_ps(*queries.get_unchecked(row * dim + d));
+                    for v in 0..COLS / LANES {
+                        accum[row][v] = _mm512_fmadd_ps(q, weights[v], accum[row][v]);
+                    }
+                }
+            }
+            for row in 0..ROWS {
+                for v in 0..COLS / LANES {
+                    _mm512_storeu_ps(
+                        scores
+                            .as_mut_ptr()
+                            .add(row * stride + panel_idx * COLS + v * LANES),
+                        accum[row][v],
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -51,11 +206,45 @@ mod tests {
             let q: Vec<_> = (0..dim).map(|d| (d as f32 * 0.3).sin()).collect();
             let c: Vec<_> = (0..dim * 65).map(|d| (d as f32 * 0.1).cos()).collect();
             let mut scores = Vec::new();
-            dot_products(&q, &c, &mut scores);
+            append_dots(&q, &c, &mut scores);
             assert_eq!(scores.len(), 65);
             for (row, score) in c.chunks_exact(dim).zip(scores) {
                 assert!((scalar(&q, row) - score).abs() < 2e-5);
             }
         }
+    }
+
+    #[test]
+    fn panel_tiles_match_fp32_fma_with_odd_centroid_counts() -> Result<()> {
+        for dim in [12, 96, 128] {
+            for count in [1, 63, 64, 65, 129] {
+                let centroids: Vec<_> = (0..dim * count)
+                    .map(|d| -(1.0 + (d as f32 * 0.1).cos()))
+                    .collect();
+                let table = CentroidTable::new(centroids.clone(), dim, CentroidLayout::Panels)?;
+                for rows in 1..=QUERY_TILE {
+                    let queries: Vec<_> = (0..rows * dim)
+                        .map(|d| 0.1 + (d as f32 * 0.125).sin().abs())
+                        .collect();
+                    let mut scores = Vec::new();
+                    table.score_tile(&queries, &mut scores);
+                    for (q, output) in queries
+                        .chunks_exact(dim)
+                        .zip(scores.chunks_exact(table.stride()))
+                    {
+                        for (c, &score) in centroids.chunks_exact(dim).zip(output) {
+                            let expected = q
+                                .iter()
+                                .zip(c)
+                                .fold(0.0f32, |acc, (&q, &c)| q.mul_add(c, acc));
+                            assert_eq!(expected, score);
+                            assert!(score < 0.0);
+                        }
+                        assert!(output[count..].iter().all(|&score| score == 0.0));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

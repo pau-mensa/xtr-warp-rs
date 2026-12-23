@@ -24,6 +24,9 @@ def main():  # noqa: C901, PLR0915
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--conditions", default="")
+    parser.add_argument(
+        "--compare-layouts", action="store_true", help="Compare native rows and panels"
+    )
     args = parser.parse_args()
     if min(args.queries, args.rounds, *args.threads) <= 0:
         parser.error("queries, rounds and thread counts must be positive")
@@ -46,6 +49,14 @@ def main():  # noqa: C901, PLR0915
     start = time.perf_counter()
     native = probe.CpuSearcher(index_path)
     native_load = time.perf_counter() - start
+    panel_searcher = None
+    panel_load = None
+    modes = ("legacy", "native")
+    if args.compare_layouts:
+        start = time.perf_counter()
+        panel_searcher = probe.CpuSearcher(index_path, centroid_layout="panels")
+        panel_load = time.perf_counter() - start
+        modes = ("native", "panels")
     bound, nprobe, threshold, budget, t_prime = legacy.optimize_hyperparams(10, queries)
     options = {
         "top_k": 10,
@@ -71,11 +82,11 @@ def main():  # noqa: C901, PLR0915
                         num_threads=threads,
                         **options,
                     )
-                return native.search(
+                searcher = panel_searcher if name == "panels" else native
+                return searcher.search(
                     numpy_queries[:count], int8=int8, num_threads=threads, **options
                 )
 
-            modes = ("legacy", "native")
             for mode in modes:
                 search(mode, min(4, len(queries)))
             group = {"num_threads": threads, "int8": int8, "rounds": []}
@@ -96,7 +107,7 @@ def main():  # noqa: C901, PLR0915
                         **quality(results, qrels, options["top_k"]),
                         repeat=compare(first[mode], results),
                     )
-                metrics["comparison"] = compare(pair["legacy"], pair["native"])
+                metrics["comparison"] = compare(pair[modes[0]], pair[modes[1]])
                 group["rounds"].append(metrics)
                 print(threads, int8, round_idx, metrics, flush=True)
             group["median_qps"] = {
@@ -124,6 +135,7 @@ def main():  # noqa: C901, PLR0915
         "torch_num_threads": torch.get_num_threads(),
         "legacy_load_seconds": legacy_load,
         "native_load_seconds": native_load,
+        "panel_load_seconds": panel_load,
         "options": options,
         "runs": runs,
         "sha256": {str(path): sha256(path) for path in inputs},

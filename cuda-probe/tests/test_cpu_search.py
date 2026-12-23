@@ -146,6 +146,7 @@ class CpuSearchTests(unittest.TestCase):
                         path / "residuals.repacked.compacted.npy"
                     )
                     searcher = CpuSearcher(path)
+                    panels = CpuSearcher(path, centroid_layout="panels")
                     for int8 in (False, True):
                         for target in (4, 100):
                             for budget in (1, 9):
@@ -188,6 +189,30 @@ class CpuSearchTests(unittest.TestCase):
                                             queries, **options, subsets=subsets
                                         ),
                                     )
+                                    self.assertEqual(
+                                        actual,
+                                        panels.search(
+                                            queries,
+                                            **options,
+                                            subsets=subsets,
+                                            num_threads=2,
+                                        ),
+                                    )
+                    negative = np.array([[-1, -1, -1, 0]], dtype=np.float32)
+                    negative_options = {
+                        "bound": 4,
+                        "nprobe": 4,
+                        "centroid_score_threshold": -2.0,
+                        "t_prime": 400,
+                    }
+                    self.assertEqual(
+                        panels.search(negative, 9, **negative_options),
+                        searcher.search(negative, 9, **negative_options),
+                    )
+                    padded = np.pad(queries, ((0, 0), (0, 2), (0, 0)))
+                    self.assertEqual(
+                        panels.search(padded, 9), panels.search(queries, 9)
+                    )
                     self.assertEqual(searcher.search(queries[2], 10), [[]])
                     self.assertEqual(
                         searcher.search(np.empty((0, 3, 4), dtype=np.float32), 10), []

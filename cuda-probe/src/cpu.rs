@@ -3,7 +3,7 @@ use numpy::{PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::path::PathBuf;
-use xtr_warp_rs::backend::cpu::{index::CpuIndex, search::CpuSearchOptions};
+use xtr_warp_rs::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
 
 /// Torch-independent CPU search over the existing compacted index format.
 #[pyclass]
@@ -14,9 +14,19 @@ pub(super) struct CpuSearcher {
 #[pymethods]
 impl CpuSearcher {
     #[new]
-    fn new(py: Python<'_>, index_path: PathBuf) -> PyResult<Self> {
+    #[pyo3(signature = (index_path, centroid_layout="rows"))]
+    fn new(py: Python<'_>, index_path: PathBuf, centroid_layout: &str) -> PyResult<Self> {
+        let layout = match centroid_layout {
+            "rows" => CentroidLayout::Rows,
+            "panels" => CentroidLayout::Panels,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "centroid_layout must be rows or panels",
+                ))
+            },
+        };
         let index = py
-            .allow_threads(move || CpuIndex::load(&index_path))
+            .allow_threads(move || CpuIndex::load_with_centroid_layout(&index_path, layout))
             .map_err(runtime_error)?;
         Ok(Self { index })
     }

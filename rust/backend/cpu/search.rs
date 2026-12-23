@@ -268,49 +268,52 @@ impl CpuIndex {
         let mut document_deltas = Vec::new();
         let mut merge_scratch = Vec::new();
         let mut baseline = 0.0f32;
-        for token in query.chunks_exact(self.metadata.dim) {
-            if !token.iter().any(|&v| v != 0.0) {
-                continue;
-            }
-            dense::dot_products(token, &self.centroids, &mut dense_scores);
-            ensure!(
-                dense_scores.iter().all(|v| v.is_finite()),
-                "Non-finite centroid score"
-            );
-            if dense_scores
-                .iter()
-                .copied()
-                .fold(f32::NEG_INFINITY, f32::max)
-                < options.centroid_score_threshold
+        for tile in query.chunks(self.metadata.dim * dense::QUERY_TILE) {
+            self.centroids.score_tile(tile, &mut dense_scores);
+            for (token, padded_scores) in tile
+                .chunks_exact(self.metadata.dim)
+                .zip(dense_scores.chunks_exact(self.centroids.stride()))
             {
-                continue;
-            }
-            ranks.clear();
-            ranks.extend(dense_scores.iter().copied().enumerate());
-            let mse = select_cells(&mut ranks, &self.offsets, resolved);
-            baseline += mse;
-            let scorer = TokenScorer::new(self, token, options.int8)?;
-            token_max.clear();
-            for &(cell, centroid_score) in &ranks[..resolved.nprobe] {
-                self.score_cell(cell, centroid_score, &scorer, filter, &mut cell_scores)?;
+                let scores = &padded_scores[..self.metadata.num_centroids];
+                if !token.iter().any(|&v| v != 0.0) {
+                    continue;
+                }
+                ensure!(
+                    scores.iter().all(|v| v.is_finite()),
+                    "Non-finite centroid score"
+                );
+                if scores.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                    < options.centroid_score_threshold
+                {
+                    continue;
+                }
+                ranks.clear();
+                ranks.extend(scores.iter().copied().enumerate());
+                let mse = select_cells(&mut ranks, &self.offsets, resolved);
+                baseline += mse;
+                let scorer = TokenScorer::new(self, token, options.int8)?;
+                token_max.clear();
+                for &(cell, centroid_score) in &ranks[..resolved.nprobe] {
+                    self.score_cell(cell, centroid_score, &scorer, filter, &mut cell_scores)?;
+                    merge_sorted(
+                        &mut token_max,
+                        &mut cell_scores,
+                        &mut merge_scratch,
+                        f32::max,
+                    );
+                }
+                for (_, score) in &mut token_max {
+                    // CPU compatibility: a present score below MSE contributes
+                    // its actual maximum. The delta is signed.
+                    *score -= mse;
+                }
                 merge_sorted(
+                    &mut document_deltas,
                     &mut token_max,
-                    &mut cell_scores,
                     &mut merge_scratch,
-                    f32::max,
+                    |a, b| a + b,
                 );
             }
-            for (_, score) in &mut token_max {
-                // CPU compatibility: a present score below MSE contributes
-                // its actual maximum. The delta is signed.
-                *score -= mse;
-            }
-            merge_sorted(
-                &mut document_deltas,
-                &mut token_max,
-                &mut merge_scratch,
-                |a, b| a + b,
-            );
         }
 
         let mut ranked: Vec<_> = document_deltas

@@ -1,5 +1,6 @@
 //! Owned compacted posting buffers for the Torch-independent CPU engine.
 
+use super::dense::{CentroidLayout, CentroidTable};
 use crate::storage::{
     compacted::{read_integer_vector, CompactedLayout},
     metadata::IndexMetadata,
@@ -16,7 +17,7 @@ pub struct CpuIndex {
     pub(super) metadata: IndexMetadata,
     pub(super) offsets: Vec<usize>,
     pub(super) packed_dim: usize,
-    pub(super) centroids: Vec<f32>,
+    pub(super) centroids: CentroidTable,
     pub(super) weights: Vec<f32>,
     pub(super) pids: PidRows,
     pub(super) residuals: Vec<u8>,
@@ -46,6 +47,13 @@ impl CpuIndex {
     /// Load a snapshot of the existing compacted index without tensor allocation.
     /// The caller must reload after modifying index files.
     pub fn load(index_path: &Path) -> Result<Self> {
+        Self::load_with_centroid_layout(index_path, CentroidLayout::Rows)
+    }
+
+    pub fn load_with_centroid_layout(
+        index_path: &Path,
+        centroid_layout: CentroidLayout,
+    ) -> Result<Self> {
         let layout = CompactedLayout::open(index_path)?;
         let metadata = layout.metadata;
         let offsets = layout
@@ -73,6 +81,7 @@ impl CpuIndex {
             &index_path.join("centroids.npy"),
             &[metadata.num_centroids as i64, metadata.dim as i64],
         )?;
+        let centroids = CentroidTable::new(centroids, metadata.dim, centroid_layout)?;
         let weights = read_floats(
             &index_path.join("bucket_weights.npy"),
             &[1 << metadata.nbits],
