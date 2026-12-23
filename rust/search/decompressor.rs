@@ -3,7 +3,7 @@ use rayon::{prelude::*, ThreadPool};
 use std::sync::Arc;
 use tch::{Device, Kind, Tensor};
 
-use crate::backend::cpu::residual::{reverse_code, reverse_lut_codes, score_2bit, score_4bit};
+use crate::backend::cpu::residual::{reverse_lut_codes, score_2bit, score_4bit};
 use crate::utils::types::{DecompressedCentroidsOutput, IndexShard, NativeCudaDevices, PassageBitset};
 
 /// Centroid decompressor for efficient residual decompression
@@ -90,39 +90,9 @@ impl CentroidDecompressor {
         num_buckets: usize,
         nbits: u8,
     ) -> (Vec<i8>, Vec<f32>) {
-        let stride = dim * num_buckets;
-
-        let mut weights = vec![0i8; num_tokens * stride];
-        let mut scales = vec![0.0f32; num_tokens];
-
-        for token in 0..num_tokens {
-            let offset = token * stride;
-            let token_scores = &bucket_scores_flat[offset..offset + stride];
-
-            let abs_max = token_scores
-                .iter()
-                .map(|v| v.abs())
-                .fold(0.0f32, f32::max);
-            let scale = if abs_max > 1e-10 {
-                abs_max / 127.0
-            } else {
-                1.0
-            };
-            let inv_scale = 1.0 / scale;
-            scales[token] = scale;
-
-            for d in 0..dim {
-                for raw_code in 0..num_buckets {
-                    let reversed_code = reverse_code(raw_code, nbits);
-                    let f32_val = token_scores[d * num_buckets + reversed_code];
-                    let quantized =
-                        (f32_val * inv_scale).round().clamp(-127.0, 127.0) as i8;
-                    weights[offset + d * num_buckets + raw_code] = quantized;
-                }
-            }
-        }
-
-        (weights, scales)
+        crate::backend::cpu::int8_simd::build_int8_lut(
+            bucket_scores_flat, num_tokens, dim, num_buckets, nbits,
+        )
     }
 
     /// Decompress centroids for a single shard. Global centroid IDs are
@@ -704,7 +674,7 @@ impl CentroidDecompressor {
             if let (Some(lut), Some(_)) = (int8_lut, int8_scales) {
                 if self.nbits == 4 {
                     let off = token_idx * bucket_score_stride;
-                    Some(crate::search::int8_simd::score_batch_4bit(
+                    Some(crate::backend::cpu::int8_simd::score_batch_4bit(
                         &local_residuals_raw,
                         capacity,
                         residual_bytes_per_embedding,
@@ -789,34 +759,13 @@ impl CentroidDecompressor {
     /// LUT, so the hot loop is two table lookups and two i32 adds per byte.
     #[inline]
     pub fn score_residual_4bit_int8(residual: &[u8], lut: &[i8]) -> i32 {
-        let mut sum: i32 = 0;
-        for (i, &packed) in residual.iter().enumerate() {
-            let d0 = i << 1;
-            let d1 = d0 + 1;
-            let hi = (packed >> 4) as usize;
-            let lo = (packed & 0x0F) as usize;
-            sum += lut[(d0 << 4) | hi] as i32;
-            sum += lut[(d1 << 4) | lo] as i32;
-        }
-        sum
+        crate::backend::cpu::int8_simd::score_one(residual, lut)
     }
 
     /// Int8 scoring for 2-bit residuals.
     #[inline]
     pub fn score_residual_2bit_int8(residual: &[u8], lut: &[i8]) -> i32 {
-        let mut sum: i32 = 0;
-        for (i, &packed) in residual.iter().enumerate() {
-            let d0 = i << 2;
-            let c0 = (packed >> 6) as usize;
-            let c1 = ((packed >> 4) & 0x03) as usize;
-            let c2 = ((packed >> 2) & 0x03) as usize;
-            let c3 = (packed & 0x03) as usize;
-            sum += lut[(d0 << 2) | c0] as i32;
-            sum += lut[((d0 + 1) << 2) | c1] as i32;
-            sum += lut[((d0 + 2) << 2) | c2] as i32;
-            sum += lut[((d0 + 3) << 2) | c3] as i32;
-        }
-        sum
+        crate::backend::cpu::int8_simd::score_2bit(residual, lut)
     }
 }
 

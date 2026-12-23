@@ -13,6 +13,63 @@
 /// dimension pair per batch.
 ///
 /// Reference: <https://chaochunhsu.github.io/blog/slow-half-of-plaid/>
+use super::residual::reverse_code;
+
+/// Quantize a dimension-major bucket LUT with symmetric per-token scaling
+/// and convert to stored bit order.
+pub(crate) fn build_int8_lut(
+    bucket_scores_flat: &[f32],
+    num_tokens: usize,
+    dim: usize,
+    num_buckets: usize,
+    nbits: u8,
+) -> (Vec<i8>, Vec<f32>) {
+    let stride = dim * num_buckets;
+
+    let mut weights = vec![0i8; num_tokens * stride];
+    let mut scales = vec![0.0f32; num_tokens];
+
+    for token in 0..num_tokens {
+        let offset = token * stride;
+        let token_scores = &bucket_scores_flat[offset..offset + stride];
+
+        let abs_max = token_scores.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let scale = if abs_max > 1e-10 {
+            abs_max / 127.0
+        } else {
+            1.0
+        };
+        let inv_scale = 1.0 / scale;
+        scales[token] = scale;
+
+        for d in 0..dim {
+            for raw_code in 0..num_buckets {
+                let reversed_code = reverse_code(raw_code, nbits);
+                let f32_val = token_scores[d * num_buckets + reversed_code];
+                let quantized = (f32_val * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                weights[offset + d * num_buckets + raw_code] = quantized;
+            }
+        }
+    }
+
+    (weights, scales)
+}
+
+pub(crate) fn score_2bit(residual: &[u8], lut: &[i8]) -> i32 {
+    let mut sum: i32 = 0;
+    for (i, &packed) in residual.iter().enumerate() {
+        let d0 = i << 2;
+        let c0 = (packed >> 6) as usize;
+        let c1 = ((packed >> 4) & 0x03) as usize;
+        let c2 = ((packed >> 2) & 0x03) as usize;
+        let c3 = (packed & 0x03) as usize;
+        sum += lut[(d0 << 2) | c0] as i32;
+        sum += lut[((d0 + 1) << 2) | c1] as i32;
+        sum += lut[((d0 + 2) << 2) | c2] as i32;
+        sum += lut[((d0 + 3) << 2) | c3] as i32;
+    }
+    sum
+}
 
 const BATCH: usize = 16;
 
@@ -49,12 +106,15 @@ pub fn score_batch_4bit(
     // report bad data. It exists only so that a buffer that is somehow still
     // short (e.g. `process_cell_impl`'s `.unwrap_or_default()` yielding an
     // empty Vec) cannot read out of bounds.
-    if residuals.len() < capacity * bytes_per_emb || lut.len() < bytes_per_emb * 2 * 16 {
+    if bytes_per_emb == 0
+        || capacity > residuals.len() / bytes_per_emb
+        || bytes_per_emb > lut.len() / 32
+    {
         return vec![0i32; capacity];
     }
 
     // i16 accumulators cannot represent dim > MAX_SIMD_DIM (see const).
-    if bytes_per_emb * 2 > MAX_SIMD_DIM {
+    if bytes_per_emb > MAX_SIMD_DIM / 2 {
         return scalar_fallback(residuals, capacity, bytes_per_emb, lut);
     }
 
@@ -77,7 +137,7 @@ pub fn score_batch_4bit(
 
 // ---- scalar fallback (any platform) ----
 
-fn score_one(residual: &[u8], lut: &[i8]) -> i32 {
+pub(crate) fn score_one(residual: &[u8], lut: &[i8]) -> i32 {
     let mut sum: i32 = 0;
     for (i, &packed) in residual.iter().enumerate() {
         let d0 = i << 1;
@@ -122,7 +182,13 @@ mod neon {
         let full = capacity / super::BATCH;
 
         for b in 0..full {
-            score_16(residuals, b * super::BATCH, bpe, lut, &mut scores[b * super::BATCH..]);
+            score_16(
+                residuals,
+                b * super::BATCH,
+                bpe,
+                lut,
+                &mut scores[b * super::BATCH..],
+            );
         }
 
         let tail = full * super::BATCH;
@@ -134,13 +200,7 @@ mod neon {
 
     /// Score exactly 16 documents starting at `base`.
     #[inline]
-    unsafe fn score_16(
-        residuals: &[u8],
-        base: usize,
-        bpe: usize,
-        lut: &[i8],
-        out: &mut [i32],
-    ) {
+    unsafe fn score_16(residuals: &[u8], base: usize, bpe: usize, lut: &[i8], out: &mut [i32]) {
         // Two i16x8 accumulators cover 16 documents.
         // Max per lane: 128 dims x 127 = 16_256, fits i16.
         let mut acc_lo = vdupq_n_s16(0);
@@ -157,8 +217,7 @@ mod neon {
             // Gather one packed byte from each of the 16 documents.
             let mut g = [0u8; 16];
             for doc in 0..16usize {
-                *g.get_unchecked_mut(doc) =
-                    *residuals.get_unchecked((base + doc) * bpe + bp);
+                *g.get_unchecked_mut(doc) = *residuals.get_unchecked((base + doc) * bpe + bp);
             }
             let packed = vld1q_u8(g.as_ptr());
 
@@ -178,10 +237,10 @@ mod neon {
         }
 
         // Widen i16 -> i32 and store.
-        vst1q_s32(out.as_mut_ptr(),        vmovl_s16(vget_low_s16(acc_lo)));
+        vst1q_s32(out.as_mut_ptr(), vmovl_s16(vget_low_s16(acc_lo)));
         vst1q_s32(out.as_mut_ptr().add(4), vmovl_s16(vget_high_s16(acc_lo)));
         vst1q_s32(out.as_mut_ptr().add(8), vmovl_s16(vget_low_s16(acc_hi)));
-        vst1q_s32(out.as_mut_ptr().add(12),vmovl_s16(vget_high_s16(acc_hi)));
+        vst1q_s32(out.as_mut_ptr().add(12), vmovl_s16(vget_high_s16(acc_hi)));
     }
 }
 
@@ -207,7 +266,13 @@ mod x86 {
         let full = capacity / super::BATCH;
 
         for b in 0..full {
-            score_16(residuals, b * super::BATCH, bpe, lut, &mut scores[b * super::BATCH..]);
+            score_16(
+                residuals,
+                b * super::BATCH,
+                bpe,
+                lut,
+                &mut scores[b * super::BATCH..],
+            );
         }
 
         let tail = full * super::BATCH;
@@ -219,13 +284,7 @@ mod x86 {
 
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1")]
-    unsafe fn score_16(
-        residuals: &[u8],
-        base: usize,
-        bpe: usize,
-        lut: &[i8],
-        out: &mut [i32],
-    ) {
+    unsafe fn score_16(residuals: &[u8], base: usize, bpe: usize, lut: &[i8], out: &mut [i32]) {
         let mut acc_lo = _mm_setzero_si128(); // docs 0-7, i16
         let mut acc_hi = _mm_setzero_si128(); // docs 8-15, i16
         let mask_lo = _mm_set1_epi8(0x0F);
@@ -239,8 +298,7 @@ mod x86 {
 
             let mut g = [0u8; 16];
             for doc in 0..16usize {
-                *g.get_unchecked_mut(doc) =
-                    *residuals.get_unchecked((base + doc) * bpe + bp);
+                *g.get_unchecked_mut(doc) = *residuals.get_unchecked((base + doc) * bpe + bp);
             }
             let packed = _mm_loadu_si128(g.as_ptr() as *const __m128i);
 
@@ -263,10 +321,19 @@ mod x86 {
         }
 
         // Widen i16 -> i32 (SSE4.1 pmovsxwd) and store.
-        _mm_storeu_si128(out.as_mut_ptr()        as *mut __m128i, _mm_cvtepi16_epi32(acc_lo));
-        _mm_storeu_si128(out.as_mut_ptr().add(4) as *mut __m128i, _mm_cvtepi16_epi32(_mm_srli_si128(acc_lo, 8)));
-        _mm_storeu_si128(out.as_mut_ptr().add(8) as *mut __m128i, _mm_cvtepi16_epi32(acc_hi));
-        _mm_storeu_si128(out.as_mut_ptr().add(12)as *mut __m128i, _mm_cvtepi16_epi32(_mm_srli_si128(acc_hi, 8)));
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_cvtepi16_epi32(acc_lo));
+        _mm_storeu_si128(
+            out.as_mut_ptr().add(4) as *mut __m128i,
+            _mm_cvtepi16_epi32(_mm_srli_si128(acc_lo, 8)),
+        );
+        _mm_storeu_si128(
+            out.as_mut_ptr().add(8) as *mut __m128i,
+            _mm_cvtepi16_epi32(acc_hi),
+        );
+        _mm_storeu_si128(
+            out.as_mut_ptr().add(12) as *mut __m128i,
+            _mm_cvtepi16_epi32(_mm_srli_si128(acc_hi, 8)),
+        );
     }
 }
 
@@ -311,7 +378,7 @@ mod tests {
         let dim = 384; // > MAX_SIMD_DIM (258)
         let bpe = dim / 2;
         let cap = 20; // spans one full 16-batch plus a 4-doc tail
-        // All-max LUT maximizes the accumulator: 384 * 127 = 48_768 > i16::MAX.
+                      // All-max LUT maximizes the accumulator: 384 * 127 = 48_768 > i16::MAX.
         let lut = vec![127i8; dim * 16];
         let res = residual_bytes(cap * bpe);
 
