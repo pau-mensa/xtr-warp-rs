@@ -10,6 +10,7 @@ import statistics
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 from cuda_migration_baseline import compare, load_qrels, quality, sha256
 from xtr_warp import XTRWarp, xtr_warp_rs
@@ -22,17 +23,64 @@ def set_mode(name, comparison):
     )
     os.environ["XTR_WARP_NATIVE_MERGER"] = (
         "1"
-        if comparison == "selector" or (comparison == "merger" and name == "native")
+        if comparison in {"selector", "prefix"}
+        or (comparison == "merger" and name == "native")
         else "0"
     )
-    os.environ["XTR_WARP_NATIVE_SELECTOR"] = (
-        "1" if comparison == "selector" and name == "native" else "0"
+    if comparison == "prefix":
+        os.environ["XTR_WARP_NATIVE_SELECTOR"] = (
+            "prefix" if name == "native" else "ranked"
+        )
+    else:
+        os.environ["XTR_WARP_NATIVE_SELECTOR"] = (
+            "1" if comparison == "selector" and name == "native" else "0"
+        )
+
+
+def prefix_coverage(queries, index_path, options):
+    """Count active token rows that need a device-side retry, outside timing."""
+    centroids = torch.from_numpy(np.load(index_path / "centroids.npy")).to(
+        "cuda", torch.float32
     )
+    sizes = torch.from_numpy(np.load(index_path / "sizes.compacted.npy")).to(
+        "cuda", torch.int64
+    )
+    bound = min(centroids.shape[0], max(options["bound"], options["nprobe"]))
+    prefix = min(bound, max(128, options["nprobe"]))
+    secondary = (2**32 - 1) - torch.arange(
+        len(centroids), device="cuda", dtype=torch.int64
+    )
+    active_count = retry_count = 0
+    with torch.no_grad():
+        for batch in queries.split(options["batch_size"]):
+            scores = torch.einsum("btd,cd->btc", batch, centroids).contiguous()
+            bits = scores.view(torch.int32).masked_fill(scores == 0, 0)
+            ordered = torch.where(bits < 0, bits ^ 0x7FFF_FFFF, bits)
+            ordered = ordered.masked_fill(scores.isnan(), 0x7FFF_FFFF)
+            keys = (ordered.to(torch.int64) << 32) | secondary
+            indices = keys.topk(prefix, dim=-1).indices
+            best = scores.gather(-1, indices[..., :1]).squeeze(-1)
+            active = batch.ne(0).any(-1) & (best >= options["centroid_score_threshold"])
+            active_count += int(active.sum().item())
+            if prefix < bound:
+                retry_count += int(
+                    (active & (sizes[indices].sum(-1) < options["t_prime"]))
+                    .sum()
+                    .item()
+                )
+    return {
+        "prefix": prefix,
+        "effective_bound": bound,
+        "active_tokens": active_count,
+        "retry_tokens": retry_count,
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=["quora", "lotte_lifestyle_dev_search"])
+    parser.add_argument(
+        "dataset", choices=["quora", "lotte_lifestyle_dev_search", "trec-covid"]
+    )
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -50,9 +98,16 @@ def main():
         action="store_true",
         help="use native scoring and merging in both modes and compare the selector",
     )
+    stages.add_argument(
+        "--compare-prefix",
+        action="store_true",
+        help="compare deterministic full-bound selection with adaptive prefixes",
+    )
     args = parser.parse_args()
     comparison = (
-        "selector"
+        "prefix"
+        if args.compare_prefix
+        else "selector"
         if args.compare_selector
         else "merger"
         if args.compare_merger
@@ -89,7 +144,7 @@ def main():
         max_candidates=budget,
         centroid_score_threshold=threshold,
     )
-    warmup = 1024 if args.dataset == "quora" else 64
+    warmup = min(len(queries), 1024 if args.dataset == "quora" else 64)
     modes = ("legacy", "native")
     if args.profile_mode is not None:
         set_mode(args.profile_mode, comparison)
@@ -162,6 +217,8 @@ def main():
             for name, values in runs.items()
         },
     )
+    if comparison == "prefix":
+        report["prefix_coverage"] = prefix_coverage(queries, index_path, options)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(report["median_qps"], flush=True)

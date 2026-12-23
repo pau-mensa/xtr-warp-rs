@@ -30,8 +30,8 @@ def sha256(path):
 
 def load_qrels(dataset, root):
     """Read binary judgments in the saved query and document order."""
-    if dataset == "quora":
-        data = root / "quora"
+    if dataset in {"quora", "trec-covid"}:
+        data = root / dataset
         with (data / "corpus.jsonl").open() as stream:
             pids = {json.loads(line)["_id"]: i for i, line in enumerate(stream)}
         qrels = defaultdict(set)

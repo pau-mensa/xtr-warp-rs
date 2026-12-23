@@ -2,6 +2,7 @@
 
 use cuda_device::{kernel, thread};
 
+mod adaptive_selector;
 mod merger;
 mod residual;
 mod selector;

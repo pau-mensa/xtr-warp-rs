@@ -1,0 +1,541 @@
+{
+  "nsight_systems": "2026.3.2.476",
+  "queries": 32,
+  "batch_size": 32,
+  "profiles": {
+    "lotte_lifestyle_dev_search": {
+      "legacy": {
+        "cuda_api": {
+          "cudaStreamSynchronize": {
+            "calls": 161,
+            "total_ns": 71253443
+          },
+          "cudaLaunchKernel": {
+            "calls": 3778,
+            "total_ns": 7448054
+          },
+          "cudaMalloc": {
+            "calls": 119,
+            "total_ns": 4054844
+          },
+          "cudaMemcpyAsync": {
+            "calls": 385,
+            "total_ns": 2542717
+          },
+          "cudaMemsetAsync": {
+            "calls": 768,
+            "total_ns": 1546286
+          },
+          "cuEventDestroy_v2": {
+            "calls": 224,
+            "total_ns": 707376
+          },
+          "cuModuleLoadData": {
+            "calls": 3,
+            "total_ns": 674407
+          },
+          "cuEventQuery": {
+            "calls": 1086,
+            "total_ns": 608220
+          },
+          "cuKernelGetName": {
+            "calls": 3778,
+            "total_ns": 328692
+          },
+          "cudaDeviceSynchronize": {
+            "calls": 2,
+            "total_ns": 325754
+          },
+          "cuLaunchKernel": {
+            "calls": 129,
+            "total_ns": 322962
+          },
+          "cudaStreamIsCapturing": {
+            "calls": 184,
+            "total_ns": 257814
+          },
+          "cuEventRecord": {
+            "calls": 224,
+            "total_ns": 159242
+          },
+          "cuEventCreate": {
+            "calls": 224,
+            "total_ns": 148720
+          },
+          "cuModuleUnload": {
+            "calls": 3,
+            "total_ns": 55841
+          },
+          "cuProfilerStart": {
+            "calls": 1,
+            "total_ns": 4430
+          },
+          "cuInit": {
+            "calls": 3,
+            "total_ns": 3310
+          },
+          "cuKernelGetFunction": {
+            "calls": 1,
+            "total_ns": 840
+          }
+        },
+        "gpu_kernel_count": 3907,
+        "gpu_kernel_total_ns": 87518141,
+        "selection_kernels": {
+          "xtr_select_prefix": {
+            "instances": 32,
+            "total_ns": 1028473
+          },
+          "xtr_centroid_rank_keys": {
+            "instances": 32,
+            "total_ns": 396604
+          }
+        }
+      },
+      "native": {
+        "cuda_api": {
+          "cudaStreamSynchronize": {
+            "calls": 161,
+            "total_ns": 53476376
+          },
+          "cudaLaunchKernel": {
+            "calls": 3778,
+            "total_ns": 7754133
+          },
+          "cudaMalloc": {
+            "calls": 121,
+            "total_ns": 4325162
+          },
+          "cudaMemcpyAsync": {
+            "calls": 385,
+            "total_ns": 2589632
+          },
+          "cudaMemsetAsync": {
+            "calls": 768,
+            "total_ns": 1660365
+          },
+          "cuEventDestroy_v2": {
+            "calls": 224,
+            "total_ns": 821833
+          },
+          "cuEventQuery": {
+            "calls": 957,
+            "total_ns": 669328
+          },
+          "cuModuleLoadData": {
+            "calls": 3,
+            "total_ns": 537906
+          },
+          "cuLaunchKernel": {
+            "calls": 129,
+            "total_ns": 340372
+          },
+          "cudaDeviceSynchronize": {
+            "calls": 2,
+            "total_ns": 326903
+          },
+          "cuKernelGetName": {
+            "calls": 3778,
+            "total_ns": 326144
+          },
+          "cudaStreamIsCapturing": {
+            "calls": 186,
+            "total_ns": 235763
+          },
+          "cuEventRecord": {
+            "calls": 224,
+            "total_ns": 230451
+          },
+          "cuEventCreate": {
+            "calls": 224,
+            "total_ns": 167473
+          },
+          "cuModuleUnload": {
+            "calls": 3,
+            "total_ns": 58781
+          },
+          "cuProfilerStart": {
+            "calls": 1,
+            "total_ns": 5800
+          },
+          "cuInit": {
+            "calls": 3,
+            "total_ns": 2280
+          },
+          "cuKernelGetFunction": {
+            "calls": 1,
+            "total_ns": 910
+          }
+        },
+        "gpu_kernel_count": 3907,
+        "gpu_kernel_total_ns": 76981584,
+        "selection_kernels": {
+          "xtr_select_prefix": {
+            "instances": 32,
+            "total_ns": 1025497
+          },
+          "xtr_centroid_rank_keys": {
+            "instances": 32,
+            "total_ns": 395232
+          }
+        }
+      }
+    },
+    "quora": {
+      "legacy": {
+        "cuda_api": {
+          "cudaLaunchKernel": {
+            "calls": 3778,
+            "total_ns": 7775064
+          },
+          "cudaStreamSynchronize": {
+            "calls": 161,
+            "total_ns": 4033994
+          },
+          "cudaMemcpyAsync": {
+            "calls": 385,
+            "total_ns": 1767421
+          },
+          "cudaMemsetAsync": {
+            "calls": 768,
+            "total_ns": 1490799
+          },
+          "cudaMalloc": {
+            "calls": 27,
+            "total_ns": 1251783
+          },
+          "cuModuleLoadData": {
+            "calls": 3,
+            "total_ns": 870150
+          },
+          "cuEventDestroy_v2": {
+            "calls": 220,
+            "total_ns": 510527
+          },
+          "cuEventQuery": {
+            "calls": 404,
+            "total_ns": 379414
+          },
+          "cuLaunchKernel": {
+            "calls": 129,
+            "total_ns": 340864
+          },
+          "cuKernelGetName": {
+            "calls": 3778,
+            "total_ns": 331946
+          },
+          "cudaStreamIsCapturing": {
+            "calls": 92,
+            "total_ns": 257263
+          },
+          "cuEventCreate": {
+            "calls": 220,
+            "total_ns": 171791
+          },
+          "cuEventRecord": {
+            "calls": 220,
+            "total_ns": 155313
+          },
+          "cudaDeviceSynchronize": {
+            "calls": 2,
+            "total_ns": 154972
+          },
+          "cuModuleUnload": {
+            "calls": 3,
+            "total_ns": 76580
+          },
+          "cuProfilerStart": {
+            "calls": 1,
+            "total_ns": 5760
+          },
+          "cuInit": {
+            "calls": 3,
+            "total_ns": 2870
+          },
+          "cuKernelGetFunction": {
+            "calls": 1,
+            "total_ns": 800
+          }
+        },
+        "gpu_kernel_count": 3907,
+        "gpu_kernel_total_ns": 10708472,
+        "selection_kernels": {
+          "xtr_select_prefix": {
+            "instances": 32,
+            "total_ns": 926679
+          },
+          "xtr_centroid_rank_keys": {
+            "instances": 32,
+            "total_ns": 156734
+          }
+        }
+      },
+      "native": {
+        "cuda_api": {
+          "cudaLaunchKernel": {
+            "calls": 3778,
+            "total_ns": 7590722
+          },
+          "cudaStreamSynchronize": {
+            "calls": 161,
+            "total_ns": 3660915
+          },
+          "cudaMemcpyAsync": {
+            "calls": 385,
+            "total_ns": 1743916
+          },
+          "cudaMemsetAsync": {
+            "calls": 768,
+            "total_ns": 1465802
+          },
+          "cudaMalloc": {
+            "calls": 24,
+            "total_ns": 1113014
+          },
+          "cuModuleLoadData": {
+            "calls": 3,
+            "total_ns": 739278
+          },
+          "cuEventDestroy_v2": {
+            "calls": 224,
+            "total_ns": 566240
+          },
+          "cuEventQuery": {
+            "calls": 435,
+            "total_ns": 421263
+          },
+          "cuKernelGetName": {
+            "calls": 3778,
+            "total_ns": 322884
+          },
+          "cuLaunchKernel": {
+            "calls": 129,
+            "total_ns": 316813
+          },
+          "cudaStreamIsCapturing": {
+            "calls": 89,
+            "total_ns": 183542
+          },
+          "cuEventCreate": {
+            "calls": 224,
+            "total_ns": 175561
+          },
+          "cuEventRecord": {
+            "calls": 224,
+            "total_ns": 169683
+          },
+          "cudaDeviceSynchronize": {
+            "calls": 2,
+            "total_ns": 149431
+          },
+          "cuModuleUnload": {
+            "calls": 3,
+            "total_ns": 49790
+          },
+          "cuProfilerStart": {
+            "calls": 1,
+            "total_ns": 6230
+          },
+          "cuInit": {
+            "calls": 3,
+            "total_ns": 3390
+          },
+          "cuKernelGetFunction": {
+            "calls": 1,
+            "total_ns": 930
+          }
+        },
+        "gpu_kernel_count": 3907,
+        "gpu_kernel_total_ns": 10290718,
+        "selection_kernels": {
+          "xtr_select_prefix": {
+            "instances": 32,
+            "total_ns": 921341
+          },
+          "xtr_centroid_rank_keys": {
+            "instances": 32,
+            "total_ns": 157471
+          }
+        }
+      }
+    },
+    "trec-covid": {
+      "legacy": {
+        "cuda_api": {
+          "cudaStreamSynchronize": {
+            "calls": 161,
+            "total_ns": 29861101
+          },
+          "cudaLaunchKernel": {
+            "calls": 3778,
+            "total_ns": 7958905
+          },
+          "cudaMemcpyAsync": {
+            "calls": 385,
+            "total_ns": 4565457
+          },
+          "cudaMalloc": {
+            "calls": 69,
+            "total_ns": 2684459
+          },
+          "cudaMemsetAsync": {
+            "calls": 768,
+            "total_ns": 1695767
+          },
+          "cuModuleLoadData": {
+            "calls": 3,
+            "total_ns": 676137
+          },
+          "cuEventQuery": {
+            "calls": 814,
+            "total_ns": 543333
+          },
+          "cuEventDestroy_v2": {
+            "calls": 224,
+            "total_ns": 470215
+          },
+          "cudaDeviceSynchronize": {
+            "calls": 2,
+            "total_ns": 423035
+          },
+          "cuKernelGetName": {
+            "calls": 3778,
+            "total_ns": 348274
+          },
+          "cuLaunchKernel": {
+            "calls": 129,
+            "total_ns": 332182
+          },
+          "cudaStreamIsCapturing": {
+            "calls": 134,
+            "total_ns": 211673
+          },
+          "cuEventRecord": {
+            "calls": 224,
+            "total_ns": 169461
+          },
+          "cuEventCreate": {
+            "calls": 224,
+            "total_ns": 147952
+          },
+          "cuModuleUnload": {
+            "calls": 3,
+            "total_ns": 80580
+          },
+          "cuProfilerStart": {
+            "calls": 1,
+            "total_ns": 6171
+          },
+          "cuInit": {
+            "calls": 3,
+            "total_ns": 3010
+          },
+          "cuKernelGetFunction": {
+            "calls": 1,
+            "total_ns": 880
+          }
+        },
+        "gpu_kernel_count": 3907,
+        "gpu_kernel_total_ns": 57173161,
+        "selection_kernels": {
+          "xtr_select_prefix": {
+            "instances": 32,
+            "total_ns": 3594954
+          },
+          "xtr_centroid_rank_keys": {
+            "instances": 32,
+            "total_ns": 430749
+          }
+        }
+      },
+      "native": {
+        "cuda_api": {
+          "cudaStreamSynchronize": {
+            "calls": 161,
+            "total_ns": 66422484
+          },
+          "cudaLaunchKernel": {
+            "calls": 3778,
+            "total_ns": 7819648
+          },
+          "cudaMemcpyAsync": {
+            "calls": 385,
+            "total_ns": 4594948
+          },
+          "cudaMalloc": {
+            "calls": 66,
+            "total_ns": 2930169
+          },
+          "cudaMemsetAsync": {
+            "calls": 768,
+            "total_ns": 1637560
+          },
+          "cuModuleLoadData": {
+            "calls": 3,
+            "total_ns": 713938
+          },
+          "cuEventQuery": {
+            "calls": 878,
+            "total_ns": 495813
+          },
+          "cudaDeviceSynchronize": {
+            "calls": 2,
+            "total_ns": 420154
+          },
+          "cuEventDestroy_v2": {
+            "calls": 223,
+            "total_ns": 416596
+          },
+          "cuKernelGetName": {
+            "calls": 3778,
+            "total_ns": 337855
+          },
+          "cuLaunchKernel": {
+            "calls": 129,
+            "total_ns": 329794
+          },
+          "cudaStreamIsCapturing": {
+            "calls": 131,
+            "total_ns": 224874
+          },
+          "cuEventRecord": {
+            "calls": 223,
+            "total_ns": 141921
+          },
+          "cuEventCreate": {
+            "calls": 223,
+            "total_ns": 123373
+          },
+          "cuModuleUnload": {
+            "calls": 3,
+            "total_ns": 83891
+          },
+          "cuProfilerStart": {
+            "calls": 1,
+            "total_ns": 5640
+          },
+          "cuInit": {
+            "calls": 3,
+            "total_ns": 3310
+          },
+          "cuKernelGetFunction": {
+            "calls": 1,
+            "total_ns": 630
+          }
+        },
+        "gpu_kernel_count": 3907,
+        "gpu_kernel_total_ns": 91257611,
+        "selection_kernels": {
+          "xtr_select_prefix": {
+            "instances": 32,
+            "total_ns": 38869277
+          },
+          "xtr_centroid_rank_keys": {
+            "instances": 32,
+            "total_ns": 422079
+          }
+        }
+      }
+    }
+  }
+}

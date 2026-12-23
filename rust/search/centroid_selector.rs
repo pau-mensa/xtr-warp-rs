@@ -51,12 +51,13 @@ impl CentroidSelector {
         num_centroids: usize,
         scoring_device: Device,
     ) -> Result<Self> {
+        let mode = std::env::var("XTR_WARP_NATIVE_SELECTOR").unwrap_or_default();
         let native_requested = scoring_device.is_cuda()
-            && std::env::var("XTR_WARP_NATIVE_SELECTOR").as_deref() == Ok("1");
+            && matches!(mode.as_str(), "1" | "ranked" | "prefix");
         #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
         anyhow::ensure!(
             !native_requested,
-            "XTR_WARP_NATIVE_SELECTOR=1 requires a CUDA-enabled build with the Torch stream shim"
+            "XTR_WARP_NATIVE_SELECTOR requires a CUDA-enabled build with the Torch stream shim"
         );
         #[allow(unused_mut)]
         let mut selector = Self::new(config, num_embeddings, num_centroids);
@@ -64,7 +65,7 @@ impl CentroidSelector {
         if let Device::Cuda(ordinal) = scoring_device {
             if native_requested {
                 selector.native = Some(std::sync::Arc::new(
-                    crate::backend::cuda::legacy_selector::NativeCentroidSelector::new(ordinal)?,
+                    crate::backend::cuda::legacy_selector::NativeCentroidSelector::new(ordinal, &mode)?,
                 ));
             }
         }
