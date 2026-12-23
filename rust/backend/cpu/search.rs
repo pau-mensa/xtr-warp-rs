@@ -7,7 +7,8 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
 pub struct CpuSearchOptions {
@@ -75,6 +76,81 @@ impl ResolvedOptions {
             t_prime,
         }
     }
+}
+
+/// Sort only as many global ranks as needed to determine probes and MSE.
+/// The tail remains available when the first prefix cannot reach t_prime.
+fn select_cells(ranks: &mut [(usize, f32)], offsets: &[usize], resolved: &ResolvedOptions) -> f32 {
+    let order = |a: &(usize, f32), b: &(usize, f32)| {
+        b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0))
+    };
+    let sort_prefix = |ranks: &mut [(usize, f32)], len| {
+        if len < ranks.len() {
+            ranks.select_nth_unstable_by(len, order);
+        }
+        ranks[..len].sort_unstable_by(order);
+    };
+    let prefix = resolved.bound.min(resolved.nprobe.max(128));
+    sort_prefix(ranks, prefix);
+
+    let mut count = 0usize;
+    let mut reached_target = |&(cell, _): &(usize, f32)| {
+        count += offsets[cell + 1] - offsets[cell];
+        count >= resolved.t_prime
+    };
+    if let Some(&(_, score)) = ranks[..prefix].iter().find(|row| reached_target(row)) {
+        return score;
+    }
+    if prefix == resolved.bound {
+        return ranks[prefix - 1].1;
+    }
+
+    sort_prefix(&mut ranks[prefix..], resolved.bound - prefix);
+    ranks[prefix..resolved.bound]
+        .iter()
+        .find(|row| reached_target(row))
+        .unwrap_or(&ranks[resolved.bound - 1])
+        .1
+}
+
+/// Linear merge of two sorted, deduplicated PID lists. Missing entries
+/// retain their original score while matching entries are combined in order.
+fn merge_sorted(
+    left: &mut Vec<(i64, f32)>,
+    right: &mut Vec<(i64, f32)>,
+    scratch: &mut Vec<(i64, f32)>,
+    combine: impl Fn(f32, f32) -> f32,
+) {
+    if left.is_empty() {
+        std::mem::swap(left, right);
+        return;
+    }
+    if right.is_empty() {
+        return;
+    }
+    scratch.clear();
+    scratch.reserve(left.len().saturating_add(right.len()));
+    let (mut l, mut r) = (0, 0);
+    while l < left.len() && r < right.len() {
+        match left[l].0.cmp(&right[r].0) {
+            Ordering::Less => {
+                scratch.push(left[l]);
+                l += 1;
+            },
+            Ordering::Greater => {
+                scratch.push(right[r]);
+                r += 1;
+            },
+            Ordering::Equal => {
+                scratch.push((left[l].0, combine(left[l].1, right[r].1)));
+                l += 1;
+                r += 1;
+            },
+        }
+    }
+    scratch.extend_from_slice(&left[l..]);
+    scratch.extend_from_slice(&right[r..]);
+    std::mem::swap(left, scratch);
 }
 
 enum TokenScorer {
@@ -187,8 +263,10 @@ impl CpuIndex {
         }
         let mut dense_scores = Vec::with_capacity(self.metadata.num_centroids);
         let mut ranks = Vec::with_capacity(self.metadata.num_centroids);
-        let mut token_max = HashMap::<i64, f32>::new();
-        let mut document_deltas = HashMap::<i64, f32>::new();
+        let mut cell_scores = Vec::new();
+        let mut token_max = Vec::new();
+        let mut document_deltas = Vec::new();
+        let mut merge_scratch = Vec::new();
         let mut baseline = 0.0f32;
         for token in query.chunks_exact(self.metadata.dim) {
             if !token.iter().any(|&v| v != 0.0) {
@@ -209,35 +287,30 @@ impl CpuIndex {
             }
             ranks.clear();
             ranks.extend(dense_scores.iter().copied().enumerate());
-            let order = |a: &(usize, f32), b: &(usize, f32)| {
-                b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0))
-            };
-            if resolved.bound < ranks.len() {
-                ranks.select_nth_unstable_by(resolved.bound, order);
-                ranks.truncate(resolved.bound);
-            }
-            ranks.sort_unstable_by(order);
-
-            let mut count = 0usize;
-            let mut mse = ranks.last().unwrap().1;
-            for &(cell, score) in &ranks {
-                count += self.offsets[cell + 1] - self.offsets[cell];
-                if count >= resolved.t_prime {
-                    mse = score;
-                    break;
-                }
-            }
+            let mse = select_cells(&mut ranks, &self.offsets, resolved);
             baseline += mse;
             let scorer = TokenScorer::new(self, token, options.int8)?;
             token_max.clear();
             for &(cell, centroid_score) in &ranks[..resolved.nprobe] {
-                self.score_cell(cell, centroid_score, &scorer, filter, &mut token_max)?;
+                self.score_cell(cell, centroid_score, &scorer, filter, &mut cell_scores)?;
+                merge_sorted(
+                    &mut token_max,
+                    &mut cell_scores,
+                    &mut merge_scratch,
+                    f32::max,
+                );
             }
-            for (&pid, &score) in &token_max {
+            for (_, score) in &mut token_max {
                 // CPU compatibility: a present score below MSE contributes
                 // its actual maximum. The delta is signed.
-                *document_deltas.entry(pid).or_default() += score - mse;
+                *score -= mse;
             }
+            merge_sorted(
+                &mut document_deltas,
+                &mut token_max,
+                &mut merge_scratch,
+                |a, b| a + b,
+            );
         }
 
         let mut ranked: Vec<_> = document_deltas
@@ -275,10 +348,12 @@ impl CpuIndex {
         centroid_score: f32,
         scorer: &TokenScorer,
         filter: Option<&HashSet<i64>>,
-        token_max: &mut HashMap<i64, f32>,
+        cell_scores: &mut Vec<(i64, f32)>,
     ) -> Result<()> {
         let start = self.offsets[cell];
         let end = self.offsets[cell + 1];
+        cell_scores.clear();
+        let mut sorted = true;
         // Bound temporary SIMD score storage, even for very long lists.
         const CHUNK_ROWS: usize = 4096;
         for first in (start..end).step_by(CHUNK_ROWS) {
@@ -300,13 +375,77 @@ impl CpuIndex {
                     None => scorer.score(residual, centroid_score)?,
                 };
                 if score.is_finite() {
-                    token_max
-                        .entry(pid)
-                        .and_modify(|value| *value = value.max(score))
-                        .or_insert(score);
+                    if let Some(last) = cell_scores.last_mut() {
+                        if last.0 == pid {
+                            last.1 = last.1.max(score);
+                            continue;
+                        }
+                        sorted &= last.0 < pid;
+                    }
+                    cell_scores.push((pid, score));
                 }
             }
         }
+        // Incremental compaction may append smaller PIDs after larger ones.
+        // Only fully ordered cells can bypass the comparison sort.
+        if !sorted {
+            cell_scores.sort_unstable_by_key(|&(pid, _)| pid);
+            cell_scores.dedup_by(|a, b| {
+                if a.0 == b.0 {
+                    b.1 = a.1.max(b.1);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_prefix_matches_full_bound_for_ties_and_retries() {
+        let scores: Vec<_> = (0..511).map(|id| (id, (id % 17) as f32 * -0.125)).collect();
+        let mut offsets = vec![0];
+        for id in 0..scores.len() {
+            offsets.push(offsets[id] + id % 23);
+        }
+        let mut expected = scores.clone();
+        expected
+            .sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0)));
+        for (nprobe, bound) in [(1, 1), (4, 200), (128, 128), (129, 300), (4, 511)] {
+            for t_prime in [0, 1, 128, 1024, 5500, 100000] {
+                let mut ranks = scores.clone();
+                let mut count = 0;
+                let reference = expected[..bound]
+                    .iter()
+                    .find(|&&(id, _)| {
+                        count += offsets[id + 1] - offsets[id];
+                        count >= t_prime
+                    })
+                    .unwrap_or(&expected[bound - 1])
+                    .1;
+                let options = ResolvedOptions {
+                    nprobe,
+                    bound,
+                    t_prime,
+                };
+                assert_eq!(select_cells(&mut ranks, &offsets, &options), reference);
+                assert_eq!(&ranks[..nprobe], &expected[..nprobe]);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_preserves_full_width_pids_and_signed_deltas() {
+        let mut left = vec![(1, -0.25), (3, 0.5), (1 << 40, -0.5)];
+        let mut right = vec![(2, 0.25), (3, -1.0), (1 << 40, 0.25)];
+        let mut scratch = vec![];
+        merge_sorted(&mut left, &mut right, &mut scratch, |a, b| a + b);
+        assert_eq!(left, [(1, -0.25), (2, 0.25), (3, -0.5), (1 << 40, -0.25)]);
     }
 }

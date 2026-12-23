@@ -1,0 +1,134 @@
+{
+  "dataset": "trec-covid",
+  "query_shape": [
+    50,
+    48,
+    96
+  ],
+  "torch": "2.11.0+cu130",
+  "conditions": "Desktop game running during CPU measurements; legacy mmap, native owned buffers",
+  "torch_num_threads": 1,
+  "legacy_load_seconds": 0.0047729790003359085,
+  "native_load_seconds": 0.11556320700037759,
+  "options": {
+    "top_k": 10,
+    "bound": 3276,
+    "nprobe": 12,
+    "centroid_score_threshold": 0.5,
+    "max_candidates": 128762,
+    "t_prime": 128762
+  },
+  "runs": [
+    {
+      "num_threads": 1,
+      "int8": false,
+      "rounds": [
+        {
+          "legacy": {
+            "seconds": 3.4131590819997655,
+            "qps": 14.649185343773976,
+            "recall": 0.021869855823960845,
+            "ndcg": 0.8638265812296747,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "native": {
+            "seconds": 3.521973386999889,
+            "qps": 14.196586545644326,
+            "recall": 0.021869855823960845,
+            "ndcg": 0.8638265812296747,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 1.1444091796875e-05
+          }
+        }
+      ],
+      "median_qps": {
+        "legacy": 14.649185343773976,
+        "native": 14.196586545644326
+      }
+    },
+    {
+      "num_threads": 1,
+      "int8": true,
+      "rounds": [
+        {
+          "legacy": {
+            "seconds": 2.0985895009998785,
+            "qps": 23.825526610219562,
+            "recall": 0.021876265833071364,
+            "ndcg": 0.8637972159634443,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "native": {
+            "seconds": 3.248954041999241,
+            "qps": 15.389568259091947,
+            "recall": 0.021876265833071364,
+            "ndcg": 0.8637972159634443,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 1.1444091796875e-05
+          }
+        }
+      ],
+      "median_qps": {
+        "legacy": 23.825526610219562,
+        "native": 15.389568259091947
+      }
+    }
+  ],
+  "sha256": {
+    "embeddings/trec-covid/queries_embeddings_trec-covid.pt": "cc8075c6e25c00f2eaf2e7aeb858d6480a19f20933bf9dcbe80e4577a3c4822c",
+    "/home/pau/development/xtr-warp-rs/tmp/cuda-migration/probe-cpu-sorted-benchmark/xtr_warp_cuda_probe/xtr_warp_cuda_probe.cpython-311-x86_64-linux-gnu.so": "2b3fbde005ac74f1ca2797f38b91fc5b1d92a79ee6ea4e9c3bf40fa839b11626",
+    "/home/pau/development/xtr-warp-rs/python/xtr_warp/xtr_warp_rs.cpython-311-x86_64-linux-gnu.so": "3512b71b5dc53ea3b0ae42d278e5ab455e9b70c96e3f72582509c72baa24170e",
+    ".indices/trec-covid/metadata.json": "69a72664e502dd62809948fbb1eb3e11892d88e93da00ee068fcb625ce5c250d",
+    ".indices/trec-covid/centroids.npy": "b1de27661d03f8765a95d89e1aaf18d905f7e46c4b1f6a9822896d2ee9613f8e",
+    ".indices/trec-covid/bucket_weights.npy": "47ecb1199bf9910de1561c83ce683537a2e71b1fe25954141aec121faba66c6b",
+    ".indices/trec-covid/codes.compacted.npy": "53ef07fbadfacbe58e43138aee31896e7a5d76d4988246a2fe265cf894703318",
+    ".indices/trec-covid/offsets.compacted.npy": "1bdb87840cb8336740a9ed45282fcf9703ddc05ee0ce278da8773b5907e99c40",
+    ".indices/trec-covid/residuals.compacted.npy": "5fb96ad8d81d95072c2de36451f2a78956d4f2b90a43d01f5e790b6ff8218868",
+    ".indices/trec-covid/sizes.compacted.npy": "0a16b50a2ce49a7e763901cf4d5eccff7cf2693c791c1b4460d99e242789b479",
+    "/home/pau/development/xtr-warp-rs/tmp/cuda-migration/probe-cpu-benchmark/xtr_warp_cuda_probe/xtr_warp_cuda_probe.cpython-311-x86_64-linux-gnu.so": "f9175f09f3d6750dc71fb9bed3f9e9c59faf08737338a5846165e7e3e54ea090"
+  },
+  "previous_native_comparison": {
+    "False": {
+      "changed_pid_sets": 0,
+      "changed_orders": 0,
+      "tied_cutoff_changes": 0,
+      "max_shared_score_error": 0.0
+    },
+    "True": {
+      "changed_pid_sets": 0,
+      "changed_orders": 0,
+      "tied_cutoff_changes": 0,
+      "max_shared_score_error": 0.0
+    }
+  }
+}

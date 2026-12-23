@@ -1,0 +1,346 @@
+{
+  "dataset": "quora",
+  "query_shape": [
+    256,
+    32,
+    96
+  ],
+  "torch": "2.11.0+cu130",
+  "conditions": "Desktop game running during CPU measurements; legacy mmap, native owned buffers",
+  "torch_num_threads": 1,
+  "legacy_load_seconds": 0.0025500080000711023,
+  "native_load_seconds": 0.03492254899992986,
+  "options": {
+    "top_k": 10,
+    "bound": 1638,
+    "nprobe": 4,
+    "centroid_score_threshold": 0.5,
+    "max_candidates": 15900,
+    "t_prime": 15900
+  },
+  "runs": [
+    {
+      "num_threads": 1,
+      "int8": false,
+      "rounds": [
+        {
+          "legacy": {
+            "seconds": 3.195208626000749,
+            "qps": 80.1199639725622,
+            "recall": 0.8547445838219414,
+            "ndcg": 0.796152204619218,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "native": {
+            "seconds": 3.5353553850000026,
+            "qps": 72.41139068682335,
+            "recall": 0.8547445838219414,
+            "ndcg": 0.796152204619218,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 0.015748977661132812
+          }
+        },
+        {
+          "native": {
+            "seconds": 3.5246406710002702,
+            "qps": 72.63151733630448,
+            "recall": 0.8547445838219414,
+            "ndcg": 0.796152204619218,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "legacy": {
+            "seconds": 3.270296968000366,
+            "qps": 78.28035267284366,
+            "recall": 0.8547445838219414,
+            "ndcg": 0.796152204619218,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 0.015748977661132812
+          }
+        }
+      ],
+      "median_qps": {
+        "legacy": 79.20015832270293,
+        "native": 72.52145401156392
+      }
+    },
+    {
+      "num_threads": 1,
+      "int8": true,
+      "rounds": [
+        {
+          "legacy": {
+            "seconds": 2.58113711399983,
+            "qps": 99.18109294213065,
+            "recall": 0.8527914588219414,
+            "ndcg": 0.795436961267594,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "native": {
+            "seconds": 3.3450494319995414,
+            "qps": 76.53100655286075,
+            "recall": 0.8527914588219414,
+            "ndcg": 0.795436961267594,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 0.015832901000976562
+          }
+        },
+        {
+          "native": {
+            "seconds": 3.3954472770001303,
+            "qps": 75.39507437917734,
+            "recall": 0.8527914588219414,
+            "ndcg": 0.795436961267594,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "legacy": {
+            "seconds": 2.568502838000313,
+            "qps": 99.66895742241293,
+            "recall": 0.8527914588219414,
+            "ndcg": 0.795436961267594,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 0.015832901000976562
+          }
+        }
+      ],
+      "median_qps": {
+        "legacy": 99.42502518227178,
+        "native": 75.96304046601904
+      }
+    },
+    {
+      "num_threads": 4,
+      "int8": false,
+      "rounds": [
+        {
+          "legacy": {
+            "seconds": 0.8718097860000853,
+            "qps": 293.64203535101746,
+            "recall": 0.8547445838219414,
+            "ndcg": 0.796152204619218,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "native": {
+            "seconds": 0.9016075780000392,
+            "qps": 283.9372763124545,
+            "recall": 0.8547445838219414,
+            "ndcg": 0.796152204619218,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 0.015748977661132812
+          }
+        },
+        {
+          "native": {
+            "seconds": 0.9008402720000959,
+            "qps": 284.1791247094388,
+            "recall": 0.8547445838219414,
+            "ndcg": 0.796152204619218,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "legacy": {
+            "seconds": 0.8629146009998294,
+            "qps": 296.66898636711164,
+            "recall": 0.8547445838219414,
+            "ndcg": 0.796152204619218,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 0.015748977661132812
+          }
+        }
+      ],
+      "median_qps": {
+        "legacy": 295.1555108590645,
+        "native": 284.0582005109467
+      }
+    },
+    {
+      "num_threads": 4,
+      "int8": true,
+      "rounds": [
+        {
+          "legacy": {
+            "seconds": 0.7081755979997979,
+            "qps": 361.4922636745146,
+            "recall": 0.8527914588219414,
+            "ndcg": 0.795436961267594,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "native": {
+            "seconds": 0.8641848610004672,
+            "qps": 296.2329144526192,
+            "recall": 0.8527914588219414,
+            "ndcg": 0.795436961267594,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 0.015832901000976562
+          }
+        },
+        {
+          "native": {
+            "seconds": 0.8663175789997695,
+            "qps": 295.50364231968115,
+            "recall": 0.8527914588219414,
+            "ndcg": 0.795436961267594,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "legacy": {
+            "seconds": 0.7095891899998605,
+            "qps": 360.7721250658431,
+            "recall": 0.8527914588219414,
+            "ndcg": 0.795436961267594,
+            "repeat": {
+              "changed_pid_sets": 0,
+              "changed_orders": 0,
+              "tied_cutoff_changes": 0,
+              "max_shared_score_error": 0.0
+            }
+          },
+          "comparison": {
+            "changed_pid_sets": 0,
+            "changed_orders": 0,
+            "tied_cutoff_changes": 0,
+            "max_shared_score_error": 0.015832901000976562
+          }
+        }
+      ],
+      "median_qps": {
+        "legacy": 361.13219437017887,
+        "native": 295.86827838615017
+      }
+    }
+  ],
+  "sha256": {
+    "embeddings/quora/queries_embeddings_quora.pt": "ebd74785c97a3c5dbd855871fa52db2222f6a5e2b5b8d4eadb368e32acef54ef",
+    "/home/pau/development/xtr-warp-rs/tmp/cuda-migration/probe-cpu-sorted-benchmark/xtr_warp_cuda_probe/xtr_warp_cuda_probe.cpython-311-x86_64-linux-gnu.so": "2b3fbde005ac74f1ca2797f38b91fc5b1d92a79ee6ea4e9c3bf40fa839b11626",
+    "/home/pau/development/xtr-warp-rs/python/xtr_warp/xtr_warp_rs.cpython-311-x86_64-linux-gnu.so": "3512b71b5dc53ea3b0ae42d278e5ab455e9b70c96e3f72582509c72baa24170e",
+    ".indices/quora/metadata.json": "bf28d91ac1a076fccdfd587c920eb24fd3cf8c2bbd3c807c6cfe667afa59aa89",
+    ".indices/quora/centroids.npy": "e59cbbf13df721e950a5c7f0974ce372e01ac93cf340a667a0f3a87300f84ff7",
+    ".indices/quora/bucket_weights.npy": "7ca686a277c6a33235e29604d445007d8c9155e864b39ca48af91ee0e5e93a22",
+    ".indices/quora/codes.compacted.npy": "ce41756e177a08bb2c8eaf431ab6bfcca3870b4199af8578a5e2d0b15ed51871",
+    ".indices/quora/offsets.compacted.npy": "d8869ba17d65b2a84255eec7db20057b8d10fa6bfeab59ea2ce6515a781346ee",
+    ".indices/quora/residuals.compacted.npy": "eaaaa58f5e554a5364c2dbdc012e7304f559736219ea310e4f1e713e1a605531",
+    ".indices/quora/sizes.compacted.npy": "95f7c5c9e6f134ee927b084e4d7623f513dc02d1f95d2b2a655f2319decde2d6",
+    "/home/pau/development/xtr-warp-rs/tmp/cuda-migration/probe-cpu-benchmark/xtr_warp_cuda_probe/xtr_warp_cuda_probe.cpython-311-x86_64-linux-gnu.so": "f9175f09f3d6750dc71fb9bed3f9e9c59faf08737338a5846165e7e3e54ea090"
+  },
+  "previous_native_comparison": {
+    "False": {
+      "changed_pid_sets": 0,
+      "changed_orders": 0,
+      "tied_cutoff_changes": 0,
+      "max_shared_score_error": 0.0
+    },
+    "True": {
+      "changed_pid_sets": 0,
+      "changed_orders": 0,
+      "tied_cutoff_changes": 0,
+      "max_shared_score_error": 0.0
+    }
+  }
+}

@@ -22,14 +22,14 @@ class CpuSearchTests(unittest.TestCase):
             dtype=float_dtype,
         )
         sizes = np.array([4, 3, 0, 2], dtype=np.int32)
-        pids = np.array([big_pid, 3, 3, -1, 3, 4, 2, 7, 8], dtype=pid_dtype)
+        pids = np.array([big_pid, 3, big_pid, -1, 3, 4, 2, 7, 8], dtype=pid_dtype)
         weights = np.zeros(2**nbits, dtype=float_dtype)
         weights[-1] = -0.5
         codes = np.array(
             [
                 [2**nbits - 1, 0, 0, 0],
                 [0, 2**nbits - 1, 0, 0],
-                [2**nbits - 1, 0, 0, 0],
+                [0, 0, 0, 0],
                 [0, 0, 0, 0],
                 [0, 0, 0, 0],
                 [0, 2**nbits - 1, 0, 0],
