@@ -1,0 +1,143 @@
+use anyhow::{ensure, Context as _, Result};
+use cuda_core::{launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+const BLOCK_SIZE: u32 = 256;
+const PACKED_KERNELS: &[u8] = include_bytes!("artifacts/packed.ptx");
+
+/// Query the CUDA driver lazily, so CPU-only callers need no driver.
+pub fn cuda_device_count() -> Result<usize> {
+    Ok(usize::try_from(
+        CudaContext::device_count().context("Querying CUDA devices")?,
+    )?)
+}
+
+/// Context and streams owned by one device runtime. The function handles keep
+/// their compiled module alive until the runtime and all work have completed.
+pub struct CudaRuntime {
+    context: Arc<CudaContext>,
+    compute_stream: Arc<CudaStream>,
+    copy_stream: Arc<CudaStream>,
+    decode_2bit: Function,
+    decode_4bit: Function,
+}
+
+impl CudaRuntime {
+    pub fn new(ordinal: usize) -> Result<Self> {
+        let context = CudaContext::new(ordinal)
+            .with_context(|| format!("Initializing CUDA device {ordinal}"))?;
+        let (major, minor) = context.compute_capability()?;
+        ensure!(major >= 8, "CUDA device {ordinal} has compute capability {major}.{minor}; sm_80 or newer is required");
+        let module = context
+            .load_module_from_image(PACKED_KERNELS)
+            .context("Loading embedded packed-residual PTX")?;
+        let decode_2bit = module
+            .load_function("xtr_decode_2bit")
+            .context("Resolving 2-bit decode kernel")?;
+        let decode_4bit = module
+            .load_function("xtr_decode_4bit")
+            .context("Resolving 4-bit decode kernel")?;
+        let compute_stream = context.new_stream()?;
+        let copy_stream = context.new_stream()?;
+        Ok(Self {
+            context,
+            compute_stream,
+            copy_stream,
+            decode_2bit,
+            decode_4bit,
+        })
+    }
+
+    pub fn ordinal(&self) -> usize {
+        self.context.ordinal()
+    }
+
+    /// Expand the packed bytes to bucket IDs. The input and result are owned
+    /// through the event-ordered device-to-host copy before returning.
+    pub fn decode_packed_bytes(&mut self, packed: &[u8], nbits: u8) -> Result<Vec<u8>> {
+        let function = match nbits {
+            2 => &self.decode_2bit,
+            4 => &self.decode_4bit,
+            _ => anyhow::bail!("nbits must be 2 or 4"),
+        };
+        if packed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut count =
+            u32::try_from(packed.len()).context("Packed byte count exceeds kernel ABI")?;
+        let output_len = packed
+            .len()
+            .checked_mul(8 / usize::from(nbits))
+            .context("Decoded size overflow")?;
+        let grid = count.div_ceil(BLOCK_SIZE);
+        let input = DeviceBuffer::from_host(&self.compute_stream, packed)?;
+        let output = DeviceBuffer::<u8>::zeroed(&self.compute_stream, output_len)?;
+        let mut input_ptr = input.cu_deviceptr();
+        let mut output_ptr = output.cu_deviceptr();
+        let mut args = [
+            std::ptr::from_mut(&mut input_ptr).cast::<c_void>(),
+            std::ptr::from_mut(&mut output_ptr).cast::<c_void>(),
+            std::ptr::from_mut(&mut count).cast::<c_void>(),
+        ];
+        let result = (|| -> Result<Vec<u8>> {
+            // SAFETY: the three parameters match the generated PTX ABI (two
+            // u64 device pointers and a u32 byte count). Both allocations are
+            // private to this call, correctly sized and on this context. Each
+            // thread reads one byte and writes a disjoint output range.
+            unsafe {
+                launch_kernel_on_stream(
+                    function,
+                    (grid, 1, 1),
+                    (BLOCK_SIZE, 1, 1),
+                    0,
+                    &self.compute_stream,
+                    &mut args,
+                )
+            }
+            .context("Launching packed-residual decode kernel")?;
+            let finished = self.compute_stream.record_event(None)?;
+            self.copy_stream.wait(&finished)?;
+            Ok(output.to_host_vec(&self.copy_stream)?)
+        })();
+        if result.is_err() && self.compute_stream.synchronize().is_err() {
+            // Completion could not be established. Retain allocations and
+            // executable code rather than releasing resources still in use.
+            std::mem::forget((input, output, function.clone(), self.compute_stream.clone()));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::cpu::residual::decode_packed_bytes;
+
+    #[test]
+    #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
+    fn driver_reports_invalid_module_and_missing_function() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        assert!(ctx.load_module_from_image(b"invalid PTX").is_err());
+        let module = ctx.load_module_from_image(PACKED_KERNELS)?;
+        assert!(module.load_function("xtr_missing_kernel").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
+    fn decode_matches_cpu_for_every_byte() -> Result<()> {
+        let mut runtime = CudaRuntime::new(0)?;
+        for nbits in [2, 4] {
+            for len in [0, 1, 255, 256, 257, 1025] {
+                let packed: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                assert_eq!(
+                    runtime.decode_packed_bytes(&packed, nbits)?,
+                    decode_packed_bytes(&packed, nbits)?
+                );
+            }
+        }
+        assert!(runtime.decode_packed_bytes(&[0], 3).is_err());
+        Ok(())
+    }
+}

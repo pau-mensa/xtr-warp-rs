@@ -1,0 +1,18 @@
+[package]
+name = "xtr-warp-cuda-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A minimal wheel to exercise the native backend independently of the legacy
+# Python package's dependencies and build configuration.
+[workspace]
+
+[lib]
+name = "xtr_warp_cuda_probe"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+pyo3 = { version = "0.24.2", features = ["extension-module"] }
+xtr_warp_rs = { path = "..", default-features = false, features = ["cuda"] }

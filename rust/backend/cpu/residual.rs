@@ -7,6 +7,26 @@ pub(crate) fn reverse_code(code: usize, nbits: u8) -> usize {
     ((code as u8).reverse_bits() >> (8 - nbits)) as usize
 }
 
+/// Decode packed residual bytes into bucket IDs in index dimension order.
+pub fn decode_packed_bytes(packed: &[u8], nbits: u8) -> Result<Vec<u8>> {
+    ensure!(matches!(nbits, 2 | 4), "nbits must be 2 or 4");
+    let values_per_byte = 8 / nbits as usize;
+    let mut decoded = Vec::with_capacity(
+        packed
+            .len()
+            .checked_mul(values_per_byte)
+            .ok_or_else(|| anyhow::anyhow!("Decoded size overflow"))?,
+    );
+    let mask = (1 << nbits) - 1;
+    for &byte in packed {
+        for i in (0..values_per_byte).rev() {
+            let code = (byte >> (i * nbits as usize)) & mask;
+            decoded.push(reverse_code(code as usize, nbits) as u8);
+        }
+    }
+    Ok(decoded)
+}
+
 /// Convert a dimension-major bucket LUT to the index's raw code order.
 /// The caller has validated nbits and the LUT shape.
 pub(crate) fn reverse_lut_codes(lut: &mut [f32], nbits: u8) {

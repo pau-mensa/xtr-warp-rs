@@ -1,0 +1,87 @@
+//! Minimal Python boundary for the native packed decoder.
+
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+use xtr_warp_rs::backend::{cpu::residual, cuda};
+
+fn runtime_error(error: anyhow::Error) -> PyErr {
+    PyRuntimeError::new_err(format!("{error:#}"))
+}
+
+#[pyfunction]
+fn cuda_device_count() -> PyResult<usize> {
+    cuda::cuda_device_count().map_err(runtime_error)
+}
+
+enum DecoderBackend {
+    Cpu,
+    Cuda(cuda::CudaRuntime),
+}
+
+#[pyclass(unsendable)]
+struct PackedDecoder {
+    backend: DecoderBackend,
+}
+
+#[pymethods]
+impl PackedDecoder {
+    #[new]
+    #[pyo3(signature = (device = "auto"))]
+    fn new(device: &str) -> PyResult<Self> {
+        let backend = match device {
+            "cpu" => DecoderBackend::Cpu,
+            "auto" => (0..cuda::cuda_device_count().unwrap_or(0))
+                .find_map(|ordinal| cuda::CudaRuntime::new(ordinal).ok())
+                .map(DecoderBackend::Cuda)
+                .unwrap_or(DecoderBackend::Cpu),
+            _ => {
+                let ordinal = if device == "cuda" {
+                    0
+                } else {
+                    device
+                        .strip_prefix("cuda:")
+                        .and_then(|ordinal| ordinal.parse::<usize>().ok())
+                        .ok_or_else(|| {
+                            PyValueError::new_err("device must be cpu, auto, cuda, or cuda:N")
+                        })?
+                };
+                DecoderBackend::Cuda(cuda::CudaRuntime::new(ordinal).map_err(runtime_error)?)
+            },
+        };
+        Ok(Self { backend })
+    }
+
+    #[getter]
+    fn device(&self) -> String {
+        match &self.backend {
+            DecoderBackend::Cpu => "cpu".into(),
+            DecoderBackend::Cuda(runtime) => format!("cuda:{}", runtime.ordinal()),
+        }
+    }
+
+    /// Decode bytes into bucket IDs, in dimension order.
+    fn decode(
+        &mut self,
+        py: Python<'_>,
+        packed: &Bound<'_, PyBytes>,
+        nbits: u8,
+    ) -> PyResult<Py<PyBytes>> {
+        if !matches!(nbits, 2 | 4) {
+            return Err(PyValueError::new_err("nbits must be 2 or 4"));
+        }
+        let decoded = match &mut self.backend {
+            DecoderBackend::Cpu => residual::decode_packed_bytes(packed.as_bytes(), nbits),
+            DecoderBackend::Cuda(runtime) => runtime.decode_packed_bytes(packed.as_bytes(), nbits),
+        }
+        .map_err(runtime_error)?;
+        Ok(PyBytes::new(py, &decoded).unbind())
+    }
+}
+
+#[pymodule]
+fn xtr_warp_cuda_probe(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PackedDecoder>()?;
+    module.add_function(wrap_pyfunction!(cuda_device_count, module)?)?;
+    Ok(())
+}

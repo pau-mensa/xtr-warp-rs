@@ -1,0 +1,59 @@
+name: CUDA probe
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/cuda-probe.yml'
+      - 'cuda-kernels/**'
+      - 'cuda-probe/**'
+      - 'rust/backend/**'
+      - 'scripts/build_cuda_kernels.sh'
+      - 'Cargo.toml'
+      - 'build.rs'
+
+jobs:
+  build-and-test-wheel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.11'
+          activate-environment: true
+      - name: Install pinned compiler and CUDA development components
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rust-src --component rustc-dev --component llvm-tools
+          uv pip install maturin==1.10.2
+          uv pip install --target "$RUNNER_TEMP/cuda-toolkit-packages" \
+            nvidia-cuda-nvcc==13.0.88 nvidia-cuda-runtime==13.0.96 \
+            nvidia-curand==10.4.0.35 nvidia-cuda-crt==13.0.88 \
+            nvidia-nvvm==13.0.88 nvidia-nvjitlink==13.0.88
+          echo "CUDA_TOOLKIT_PATH=$RUNNER_TEMP/cuda-toolkit-packages/nvidia/cu13" >> "$GITHUB_ENV"
+      - name: Install Clang for CUDA driver bindings
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/apt.llvm.org.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21 libclang-21-dev
+          echo 'LIBCLANG_PATH=/usr/lib/llvm-21/lib' >> "$GITHUB_ENV"
+      - name: Rebuild and verify embedded PTX
+        run: |
+          scripts/build_cuda_kernels.sh
+          git diff --exit-code -- rust/backend/cuda/artifacts/packed.ptx
+      - name: Build native CUDA runtime and stripped probe wheel
+        run: |
+          cargo test --release --no-default-features --features cuda
+          maturin build --manifest-path cuda-probe/Cargo.toml --release --locked --strip --out "$RUNNER_TEMP/wheels"
+      - name: Test installed wheel without CUDA toolkit or Torch
+        run: |
+          uv venv "$RUNNER_TEMP/probe"
+          uv pip install --python "$RUNNER_TEMP/probe/bin/python" --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          cd "$RUNNER_TEMP"
+          env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_probe.py"
+          env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_driver_errors.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cuda-probe-wheel-linux
+          path: ${{ runner.temp }}/wheels/*.whl

@@ -1,0 +1,11 @@
+[package]
+name = "xtr-warp-cuda-kernels"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Device compilation uses its own pinned compiler, independently of the host crate.
+[workspace]
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }

@@ -1,0 +1,15 @@
+cuda-rust revision 42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+  LLVM version 23.1.1-rust-1.99.1-stable
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Wed_Aug_20_01:58:59_PM_PDT_2025
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+.version 7.0
+.target sm_80
+.address_size 64
+39bc4f3a2f18abb2c9a9df9feaf7eafb03f78523a07d0f4edadca2a98c001bcd  cuda-kernels/Cargo.toml
+43046bba95a4c32c292a67e2526d2e4e9956b28c1cdff0a6b14b14416f666596  cuda-kernels/Cargo.lock
+5f27ca429407e172442263ca303ed62d59e155e5bd33538b50c9a0db7b4113bf  cuda-kernels/src/main.rs
+b4aa62a34d1cc6463976bd8d7a1ed3bdcb80109242787ce59efb6bf18bdf4e0d  rust/backend/cuda/artifacts/packed.ptx

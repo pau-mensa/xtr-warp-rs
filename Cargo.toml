@@ -11,6 +11,7 @@ path = "rust/lib.rs"
 
 [features]
 default = ["legacy-torch"]
+cuda = ["dep:cuda-core"]
 legacy-torch = [
     "dep:tch", "dep:torch-sys", "dep:pyo3", "dep:pyo3-tch", "dep:cc",
     "dep:itertools", "dep:libc", "dep:indicatif", "dep:rand", "dep:chrono",
@@ -19,6 +20,7 @@ legacy-torch = [
 
 [dependencies]
 anyhow = "1.0.102"
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e", optional = true }
 tch = { version = "0.20.0", optional = true }
 itertools = { version = "0.14.0", optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
