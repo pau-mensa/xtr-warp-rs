@@ -435,11 +435,12 @@ impl ShardedScorer {
         let scoring_device = shared.scoring_device;
         let batch_size = config.batch_size;
 
-        let centroid_selector = CentroidSelector::new(
+        let centroid_selector = CentroidSelector::new_for_device(
             &config,
             shared.metadata.num_embeddings as usize,
             shared.metadata.num_centroids,
-        );
+            scoring_device,
+        )?;
 
         let num_threads = config
             .num_threads

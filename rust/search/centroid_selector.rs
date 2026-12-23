@@ -11,6 +11,8 @@ pub struct CentroidSelector {
     bound: usize,
     device: Device,
     centroid_score_threshold: f32,
+    #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+    native: Option<std::sync::Arc<crate::backend::cuda::legacy_selector::NativeCentroidSelector>>,
 }
 
 impl CentroidSelector {
@@ -38,7 +40,35 @@ impl CentroidSelector {
             bound,
             device,
             centroid_score_threshold: config.centroid_score_threshold.unwrap_or(0.4),
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            native: None,
         }
+    }
+
+    pub(crate) fn new_for_device(
+        config: &SearchConfig,
+        num_embeddings: usize,
+        num_centroids: usize,
+        scoring_device: Device,
+    ) -> Result<Self> {
+        let native_requested = scoring_device.is_cuda()
+            && std::env::var("XTR_WARP_NATIVE_SELECTOR").as_deref() == Ok("1");
+        #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+        anyhow::ensure!(
+            !native_requested,
+            "XTR_WARP_NATIVE_SELECTOR=1 requires a CUDA-enabled build with the Torch stream shim"
+        );
+        #[allow(unused_mut)]
+        let mut selector = Self::new(config, num_embeddings, num_centroids);
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        if let Device::Cuda(ordinal) = scoring_device {
+            if native_requested {
+                selector.native = Some(std::sync::Arc::new(
+                    crate::backend::cuda::legacy_selector::NativeCentroidSelector::new(ordinal)?,
+                ));
+            }
+        }
+        Ok(selector)
     }
 
     pub fn select_centroids(
@@ -68,6 +98,19 @@ impl CentroidSelector {
 
             let bound_i64 = bound;
             let nprobe_i64 = nprobe;
+
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            if let Some(native) = &self.native {
+                return native.select(
+                    query_mask,
+                    centroid_scores,
+                    sizes_compacted,
+                    bound_i64,
+                    nprobe_i64,
+                    self.t_prime_policy.value(k) as i64,
+                    self.centroid_score_threshold,
+                );
+            }
 
             let mut cells =
                 Tensor::zeros(&[num_query_tokens, nprobe_i64], (Kind::Int, self.device));

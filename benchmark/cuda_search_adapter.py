@@ -15,12 +15,18 @@ from cuda_migration_baseline import compare, load_qrels, quality, sha256
 from xtr_warp import XTRWarp, xtr_warp_rs
 
 
-def set_mode(name, compare_merger):
+def set_mode(name, comparison):
+    """Keep earlier native stages enabled when comparing a later stage."""
     os.environ["XTR_WARP_NATIVE_CUDA"] = (
-        "1" if compare_merger or name == "native" else "0"
+        "1" if comparison != "scorer" or name == "native" else "0"
     )
     os.environ["XTR_WARP_NATIVE_MERGER"] = (
-        "1" if compare_merger and name == "native" else "0"
+        "1"
+        if comparison == "selector" or (comparison == "merger" and name == "native")
+        else "0"
+    )
+    os.environ["XTR_WARP_NATIVE_SELECTOR"] = (
+        "1" if comparison == "selector" and name == "native" else "0"
     )
 
 
@@ -33,12 +39,25 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--profile-mode", choices=["legacy", "native"])
     parser.add_argument("--profile-queries", type=int, default=32)
-    parser.add_argument(
+    stages = parser.add_mutually_exclusive_group()
+    stages.add_argument(
         "--compare-merger",
         action="store_true",
         help="use native scoring in both modes and compare the merger",
     )
+    stages.add_argument(
+        "--compare-selector",
+        action="store_true",
+        help="use native scoring and merging in both modes and compare the selector",
+    )
     args = parser.parse_args()
+    comparison = (
+        "selector"
+        if args.compare_selector
+        else "merger"
+        if args.compare_merger
+        else "scorer"
+    )
     if min(args.rounds, args.top_k, args.batch_size, args.profile_queries) <= 0:
         parser.error("rounds, top-k, batch-size and profile-queries must be positive")
     if args.profile_mode is None and args.output is None:
@@ -73,7 +92,7 @@ def main():
     warmup = 1024 if args.dataset == "quora" else 64
     modes = ("legacy", "native")
     if args.profile_mode is not None:
-        set_mode(args.profile_mode, args.compare_merger)
+        set_mode(args.profile_mode, comparison)
         idx.search(queries[:warmup], **options)
         torch.cuda.synchronize()
         torch.cuda.profiler.start()
@@ -85,7 +104,7 @@ def main():
             idx.free()
         return
     for mode in modes:
-        set_mode(mode, args.compare_merger)
+        set_mode(mode, comparison)
         idx.search(queries[:warmup], **options)
     torch.cuda.synchronize()
 
@@ -96,7 +115,7 @@ def main():
         pair = {}
         order = list(modes) if round_idx % 2 == 0 else list(reversed(modes))
         for name in order:
-            set_mode(name, args.compare_merger)
+            set_mode(name, comparison)
             torch.cuda.synchronize()
             resident_bytes = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
@@ -132,7 +151,7 @@ def main():
         query_shape=list(queries.shape),
         torch=torch.__version__,
         gpu=torch.cuda.get_device_name(),
-        comparison="merger" if args.compare_merger else "scorer",
+        comparison=comparison,
         options=options,
         warmup_queries=warmup,
         sha256={str(path): sha256(path) for path in input_files},

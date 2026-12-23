@@ -4,6 +4,7 @@ use cuda_device::{kernel, thread};
 
 mod merger;
 mod residual;
+mod selector;
 
 #[inline(always)]
 fn reverse_2bit(code: u8) -> u8 {
