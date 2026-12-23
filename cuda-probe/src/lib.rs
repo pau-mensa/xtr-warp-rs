@@ -1,6 +1,6 @@
 //! Minimal Python boundary for the native packed decoder.
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -31,6 +31,72 @@ struct PackedScorer {
     runtime: cuda::CudaRuntime,
     index: cuda::CudaPackedIndex,
     dim: usize,
+}
+
+/// Persistent centroid table for FP32 CUDA dense scoring.
+#[pyclass(unsendable)]
+struct DenseScorer {
+    runtime: cuda::CudaRuntime,
+    index: cuda::CudaCentroidIndex,
+    dim: usize,
+    count: usize,
+}
+
+#[pymethods]
+impl DenseScorer {
+    #[new]
+    #[pyo3(signature = (centroids, ordinal = 0))]
+    fn new(centroids: PyReadonlyArray2<'_, f32>, ordinal: usize) -> PyResult<Self> {
+        let dim = centroids.shape()[1];
+        let count = centroids.shape()[0];
+        if dim == 0 || !centroids.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "centroids must be C-contiguous with nonzero dimension",
+            ));
+        }
+        let mut runtime = cuda::CudaRuntime::new(ordinal).map_err(runtime_error)?;
+        let index = runtime
+            .upload_centroids(centroids.as_slice()?, dim)
+            .map_err(runtime_error)?;
+        Ok(Self {
+            runtime,
+            index,
+            dim,
+            count,
+        })
+    }
+
+    /// Return the FP32 matrix and mean CUDA event time per multiply.
+    #[pyo3(signature = (queries, variant = "32x64", repeats = 1))]
+    fn score(
+        &mut self,
+        py: Python<'_>,
+        queries: PyReadonlyArray2<'_, f32>,
+        variant: &str,
+        repeats: u32,
+    ) -> PyResult<(Py<PyArray2<f32>>, f32)> {
+        if queries.shape()[1] != self.dim || !queries.is_c_contiguous() {
+            return Err(PyValueError::new_err(
+                "queries must be C-contiguous with the centroid dimension",
+            ));
+        }
+        let variant = match variant {
+            "16x32" => cuda::DenseKernel::Tile16x32,
+            "32x64" => cuda::DenseKernel::Tile32x64,
+            _ => return Err(PyValueError::new_err("variant must be 16x32 or 32x64")),
+        };
+        let result = self
+            .runtime
+            .score_centroids(&self.index, queries.as_slice()?, variant, repeats)
+            .map_err(runtime_error)?;
+        let scores =
+            numpy::ndarray::Array2::from_shape_vec((queries.shape()[0], self.count), result.scores)
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        Ok((
+            PyArray2::from_owned_array(py, scores).unbind(),
+            result.kernel_ms,
+        ))
+    }
 }
 
 #[pymethods]
@@ -166,6 +232,7 @@ impl PackedDecoder {
 fn xtr_warp_cuda_probe(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PackedDecoder>()?;
     module.add_class::<PackedScorer>()?;
+    module.add_class::<DenseScorer>()?;
     module.add_function(wrap_pyfunction!(cuda_device_count, module)?)?;
     Ok(())
 }

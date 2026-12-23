@@ -53,6 +53,7 @@ jobs:
           cd "$RUNNER_TEMP"
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_probe.py"
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_score.py"
+          env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_dense.py"
           env -u CUDA_TOOLKIT_PATH -u CUDA_HOME -u LIBCLANG_PATH "$RUNNER_TEMP/probe/bin/python" "$GITHUB_WORKSPACE/cuda-probe/tests/test_driver_errors.py"
       - uses: actions/upload-artifact@v4
         with:

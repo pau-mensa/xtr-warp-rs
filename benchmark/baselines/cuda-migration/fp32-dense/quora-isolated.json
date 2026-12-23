@@ -1,0 +1,181 @@
+{
+  "dataset": "quora",
+  "centroid_shape": [
+    32768,
+    96
+  ],
+  "torch": "2.11.0+cu130",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "precision": "FP32, highest",
+  "rounds": 3,
+  "repeats": 5,
+  "measurement_conditions": "Concurrent unrelated GPU workload",
+  "sha256": {
+    ".indices/quora/centroids.npy": "e59cbbf13df721e950a5c7f0974ce372e01ac93cf340a667a0f3a87300f84ff7",
+    "embeddings/quora/queries_embeddings_quora.pt": "ebd74785c97a3c5dbd855871fa52db2222f6a5e2b5b8d4eadb368e32acef54ef"
+  },
+  "measurements": {
+    "32": {
+      "runs": {
+        "torch": [
+          {
+            "kernel_ms": 0.12768640518188476
+          },
+          {
+            "kernel_ms": 0.013817599415779114
+          },
+          {
+            "kernel_ms": 0.013868799805641175
+          }
+        ],
+        "16x32": [
+          {
+            "kernel_ms": 0.018751999363303185,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.019123200327157974,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.018956799060106277,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          }
+        ],
+        "32x64": [
+          {
+            "kernel_ms": 0.012959999963641167,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.0137472003698349,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.01249920018017292,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          }
+        ]
+      },
+      "median_kernel_us": {
+        "torch": 13.868799805641174,
+        "16x32": 18.956799060106277,
+        "32x64": 12.959999963641167
+      }
+    },
+    "256": {
+      "runs": {
+        "torch": [
+          {
+            "kernel_ms": 0.15653120279312133
+          },
+          {
+            "kernel_ms": 0.05740159749984741
+          },
+          {
+            "kernel_ms": 0.05741440057754517
+          }
+        ],
+        "16x32": [
+          {
+            "kernel_ms": 0.11869440227746964,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.11873920261859894,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.11868159472942352,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          }
+        ],
+        "32x64": [
+          {
+            "kernel_ms": 0.06127359718084335,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.06195840239524841,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.06282879412174225,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          }
+        ]
+      },
+      "median_kernel_us": {
+        "torch": 57.414400577545166,
+        "16x32": 118.69440227746964,
+        "32x64": 61.95840239524841
+      }
+    },
+    "1024": {
+      "runs": {
+        "torch": [
+          {
+            "kernel_ms": 0.38966400623321534
+          },
+          {
+            "kernel_ms": 0.16603519916534423
+          },
+          {
+            "kernel_ms": 0.16446720361709594
+          }
+        ],
+        "16x32": [
+          {
+            "kernel_ms": 0.5414847731590271,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.6052287817001343,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.7246400117874146,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          }
+        ],
+        "32x64": [
+          {
+            "kernel_ms": 0.2326911985874176,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.22963841259479523,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          },
+          {
+            "kernel_ms": 0.23205120861530304,
+            "max_absolute_error": 0.0,
+            "changed_top4_sets": 0
+          }
+        ]
+      },
+      "median_kernel_us": {
+        "torch": 166.03519916534424,
+        "16x32": 605.2287817001343,
+        "32x64": 232.05120861530304
+      }
+    }
+  }
+}

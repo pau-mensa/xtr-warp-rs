@@ -1,3 +1,4 @@
+use super::dense::DenseKernels;
 use super::residual::ScoringKernels;
 use anyhow::{ensure, Context as _, Result};
 use cuda_core::{launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function, Module};
@@ -37,6 +38,7 @@ pub struct CudaRuntime {
     decode_2bit: Function,
     decode_4bit: Function,
     pub(super) scoring: ScoringKernels,
+    pub(super) dense: DenseKernels,
 }
 
 impl CudaRuntime {
@@ -49,6 +51,7 @@ impl CudaRuntime {
             .load_function("xtr_decode_4bit")
             .context("Resolving 4-bit decode kernel")?;
         let scoring = ScoringKernels::load(&module).context("Resolving packed scoring kernels")?;
+        let dense = DenseKernels::load(&module).context("Resolving dense centroid kernels")?;
         let compute_stream = context.new_stream()?;
         let copy_stream = context.new_stream()?;
         Ok(Self {
@@ -58,6 +61,7 @@ impl CudaRuntime {
             decode_2bit,
             decode_4bit,
             scoring,
+            dense,
         })
     }
 

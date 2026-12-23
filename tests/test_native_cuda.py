@@ -16,6 +16,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("dim,nbits", [(96, 2), (96, 4), (128, 2), (128, 4)])
 def test_native_cuda_matches_torch(tmp_path, monkeypatch, dim, nbits):
     batch_mode = os.environ.get("XTR_WARP_NATIVE_BATCH", "0")
+    gemm_mode = os.environ.get("XTR_WARP_NATIVE_GEMM", "0")
     torch.manual_seed(42)
     index_path = tmp_path / "index"
     idx = XTRWarp(index=str(index_path))
@@ -56,11 +57,13 @@ def test_native_cuda_matches_torch(tmp_path, monkeypatch, dim, nbits):
             for subset in [None, [[0], list(range(20)), [], [10, 11], [1, 2, 3]]]:
                 monkeypatch.setenv("XTR_WARP_NATIVE_CUDA", "0")
                 monkeypatch.setenv("XTR_WARP_NATIVE_BATCH", "0")
+                monkeypatch.setenv("XTR_WARP_NATIVE_GEMM", "0")
                 expected = idx.search(
                     queries, subset=subset, cuda_streams=streams, **options
                 )
                 monkeypatch.setenv("XTR_WARP_NATIVE_CUDA", "1")
                 monkeypatch.setenv("XTR_WARP_NATIVE_BATCH", batch_mode)
+                monkeypatch.setenv("XTR_WARP_NATIVE_GEMM", gemm_mode)
                 actual = idx.search(
                     queries, subset=subset, cuda_streams=streams, **options
                 )

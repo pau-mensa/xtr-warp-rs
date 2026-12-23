@@ -16,14 +16,14 @@ from cuda_migration_baseline import compare, load_qrels, quality, sha256
 from xtr_warp import XTRWarp, xtr_warp_rs
 
 
-def set_mode(name, comparison):
+def set_mode(name, comparison, gemm_tile="32x64"):
     """Keep earlier native stages enabled when comparing a later stage."""
     os.environ["XTR_WARP_NATIVE_CUDA"] = (
         "1" if comparison != "scorer" or name == "native" else "0"
     )
     os.environ["XTR_WARP_NATIVE_MERGER"] = (
         "1"
-        if comparison in {"selector", "prefix", "batch"}
+        if comparison in {"selector", "prefix", "batch", "gemm"}
         or (comparison == "merger" and name == "native")
         else "0"
     )
@@ -34,11 +34,17 @@ def set_mode(name, comparison):
     else:
         os.environ["XTR_WARP_NATIVE_SELECTOR"] = (
             "1"
-            if comparison == "batch" or (comparison == "selector" and name == "native")
+            if comparison in {"batch", "gemm"}
+            or (comparison == "selector" and name == "native")
             else "0"
         )
     os.environ["XTR_WARP_NATIVE_BATCH"] = (
-        "1" if comparison == "batch" and name == "native" else "0"
+        "1"
+        if comparison == "gemm" or (comparison == "batch" and name == "native")
+        else "0"
+    )
+    os.environ["XTR_WARP_NATIVE_GEMM"] = (
+        gemm_tile if comparison == "gemm" and name == "native" else "0"
     )
 
 
@@ -92,6 +98,8 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--profile-mode", choices=["legacy", "native"])
     parser.add_argument("--profile-queries", type=int, default=32)
+    parser.add_argument("--gemm-tile", choices=["16x32", "32x64"], default="32x64")
+    parser.add_argument("--conditions", default="")
     stages = parser.add_mutually_exclusive_group()
     stages.add_argument(
         "--compare-merger",
@@ -113,9 +121,16 @@ def main():
         action="store_true",
         help="compare per-query selection and ranges with batched native preparation",
     )
+    stages.add_argument(
+        "--compare-gemm",
+        action="store_true",
+        help="compare FP32 GEMMs with native batched selection, scoring and merging",
+    )
     args = parser.parse_args()
     comparison = (
-        "batch"
+        "gemm"
+        if args.compare_gemm
+        else "batch"
         if args.compare_batch
         else "prefix"
         if args.compare_prefix
@@ -159,7 +174,7 @@ def main():
     warmup = min(len(queries), 1024 if args.dataset == "quora" else 64)
     modes = ("legacy", "native")
     if args.profile_mode is not None:
-        set_mode(args.profile_mode, comparison)
+        set_mode(args.profile_mode, comparison, args.gemm_tile)
         idx.search(queries[:warmup], **options)
         torch.cuda.synchronize()
         torch.cuda.profiler.start()
@@ -171,7 +186,7 @@ def main():
             idx.free()
         return
     for mode in modes:
-        set_mode(mode, comparison)
+        set_mode(mode, comparison, args.gemm_tile)
         idx.search(queries[:warmup], **options)
     torch.cuda.synchronize()
 
@@ -182,7 +197,7 @@ def main():
         pair = {}
         order = list(modes) if round_idx % 2 == 0 else list(reversed(modes))
         for name in order:
-            set_mode(name, comparison)
+            set_mode(name, comparison, args.gemm_tile)
             torch.cuda.synchronize()
             resident_bytes = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
@@ -219,6 +234,7 @@ def main():
         torch=torch.__version__,
         gpu=torch.cuda.get_device_name(),
         comparison=comparison,
+        measurement_conditions=args.conditions,
         options=options,
         warmup_queries=warmup,
         sha256={str(path): sha256(path) for path in input_files},
@@ -231,11 +247,13 @@ def main():
     )
     if comparison == "prefix":
         report["prefix_coverage"] = prefix_coverage(queries, index_path, options)
-    if comparison == "batch":
+    if comparison in {"batch", "gemm"}:
         report["native_wave_rows"] = int(
             os.environ.get("XTR_WARP_NATIVE_WAVE_ROWS", "4000000")
         )
         report["native_token_row_limit"] = 1024
+    if comparison == "gemm":
+        report["native_gemm_tile"] = args.gemm_tile
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(report["median_qps"], flush=True)

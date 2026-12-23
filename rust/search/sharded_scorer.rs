@@ -422,6 +422,8 @@ impl PreparedCudaRanges {
 pub struct ShardedScorer {
     index: Arc<ShardedIndex>,
     centroid_selector: CentroidSelector,
+    #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+    native_gemm: Option<crate::backend::cuda::legacy_dense::NativeDenseGemm>,
     /// One decompressor per shard, configured for the shard's device.
     decompressors: Vec<CentroidDecompressor>,
     merger: ResultMerger,
@@ -468,6 +470,21 @@ impl ShardedScorer {
 
         let scoring_device = shared.scoring_device;
         let batch_size = config.batch_size;
+        let gemm_mode = std::env::var("XTR_WARP_NATIVE_GEMM").unwrap_or_default();
+        let native_gemm_requested = scoring_device.is_cuda()
+            && !matches!(gemm_mode.as_str(), "" | "0");
+        #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+        anyhow::ensure!(
+            !native_gemm_requested,
+            "XTR_WARP_NATIVE_GEMM requires a CUDA-enabled build with the Torch stream shim"
+        );
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        let native_gemm = match scoring_device {
+            Device::Cuda(ordinal) if native_gemm_requested => Some(
+                crate::backend::cuda::legacy_dense::NativeDenseGemm::new(ordinal, &gemm_mode)?,
+            ),
+            _ => None,
+        };
 
         let centroid_selector = CentroidSelector::new_for_device(
             &config,
@@ -557,6 +574,8 @@ impl ShardedScorer {
         Ok(Self {
             index: Arc::clone(index),
             centroid_selector,
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            native_gemm,
             decompressors,
             merger,
             config,
@@ -569,6 +588,18 @@ impl ShardedScorer {
             #[cfg(xtr_has_cuda_shim)]
             shard_streams,
         })
+    }
+
+    fn dense_centroid_scores(&self, queries: &Tensor, centroids: &Tensor) -> Result<Tensor> {
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        if let Some(native) = &self.native_gemm {
+            return native.score(queries, centroids);
+        }
+        Ok(Tensor::einsum(
+            "btd,cd->btc",
+            &[queries, centroids],
+            None::<&[i64]>,
+        ))
     }
 
     /// Gather validated posting ranges in token-major order and download one
@@ -690,11 +721,7 @@ impl ShardedScorer {
         let batch_queries_raw = query.embeddings.narrow(0, c as i64, batch_len as i64);
         let batch_mask = masks.narrow(0, c as i64, batch_len as i64);
         let batch_queries = batch_queries_raw.to_kind(Kind::Float);
-        let centroid_scores = Tensor::einsum(
-            "btd,cd->btc",
-            &[&batch_queries, &shared.centroids],
-            None::<&[i64]>,
-        );
+        let centroid_scores = self.dense_centroid_scores(&batch_queries, &shared.centroids)?;
 
         // Centroid selection + cell partitioning
         let mut per_query: Vec<Option<QueryState>> = Vec::with_capacity(batch_len);
@@ -1719,11 +1746,7 @@ impl ShardedScorer {
                 let batch_mask = masks.narrow(0, c as i64, batch_size);
 
                 let batch_queries_f32 = batch_queries.to_kind(Kind::Float);
-                let centroid_scores = Tensor::einsum(
-                    "btd,cd->btc",
-                    &[&batch_queries_f32, &shared.centroids],
-                    None::<&[i64]>,
-                );
+                let centroid_scores = self.dense_centroid_scores(&batch_queries_f32, &shared.centroids)?;
                 let prepared = if batch_native {
                     Some(self.prepare_cuda_ranges(&batch_mask, &centroid_scores, k)?)
                 } else {
