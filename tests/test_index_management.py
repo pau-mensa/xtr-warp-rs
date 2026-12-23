@@ -198,6 +198,58 @@ def test_update_preserves_ids():
     _cleanup()
 
 
+def test_repeated_update_survives_compaction(tmp_path):
+    """Compaction keeps only the last version of each live passage."""
+    torch.manual_seed(SEED)
+    index_name = tmp_path / "index"
+    idx = XTRWarp(index=str(index_name))
+    idx.create(
+        embeddings_source=[torch.randn(16, DIM) for _ in range(32)],
+        metadata=[{"doc_id": pid} for pid in range(32)],
+        num_partitions=8,
+        indexing_chunk_size=8,
+        **CREATE_KWARGS,
+    )
+    idx.update([0, 9], [torch.randn(7, DIM), torch.randn(10, DIM)], reload=False)
+    idx.update([0], [torch.randn(3, DIM)], reload=False)
+    assert idx.add([torch.randn(5, DIM)], metadata=[{"doc_id": 32}]) == [32]
+
+    def assert_counts(expected):
+        pids = np.load(index_name / "codes.compacted.npy")
+        unique, counts = np.unique(pids, return_counts=True)
+        assert dict(zip(unique, counts)) == expected
+        meta = _load_metadata(index_name)
+        assert meta["num_embeddings"] == sum(expected.values())
+        assert meta["num_passages"] == len(expected)
+        assert meta["next_passage_id"] == 33
+
+    expected = dict.fromkeys(range(32), 16) | {0: 3, 9: 10, 32: 5}
+    assert_counts(expected)
+    original_pids = np.load(index_name / "codes.compacted.npy")
+    original_residuals = np.load(index_name / "residuals.compacted.npy")
+    idx.compact(reload=False)
+    assert_counts(expected)
+    pids = np.load(index_name / "codes.compacted.npy")
+    residuals = np.load(index_name / "residuals.compacted.npy")
+    for pid in expected:
+        assert sorted(map(bytes, residuals[pids == pid])) == sorted(
+            map(bytes, original_residuals[original_pids == pid])
+        )
+
+    idx.load("cpu")
+    assert idx.filter("doc_id = 0") == [0]
+    assert idx.filter("doc_id = 32") == [32]
+    idx.delete([0, 9], compact_threshold=None)
+    idx.compact()
+    del expected[0], expected[9]
+    assert_counts(expected)
+    assert idx.filter("doc_id = 0") == []
+    assert idx.filter("doc_id = 32") == [32]
+    idx.compact()
+    assert_counts(expected)
+    idx.free()
+
+
 def test_compact():
     """Delete passages then compact — compacted files should shrink."""
     idx, _docs, queries = _fresh_index()

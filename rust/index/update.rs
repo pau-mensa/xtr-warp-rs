@@ -119,12 +119,9 @@ pub fn add_to_index(
 
 /// Update documents in-place: new embeddings, same passage IDs.
 ///
-/// Marks old data as deleted, encodes new data with the original IDs,
-/// then incrementally merges the new chunks into the compacted structures.
-/// The old chunk data carrying those IDs becomes dead weight until the next
-/// `compact_standalone` call.
-///
-/// Cost: O(new_embeddings) — only the new chunks are processed.
+/// Encodes new data with the original IDs and replaces their compacted rows.
+/// The old source rows remain until `compact_standalone` resolves the latest
+/// occurrence of each PID and physically removes superseded rows.
 pub fn update_in_index(
     passage_ids: &[i64],
     embeddings: &mut dyn EmbeddingSource,
@@ -141,8 +138,11 @@ pub fn update_in_index(
 
     let meta = IndexMetadata::load(index_path)?;
 
-    // Mark old passage IDs as deleted so search/compaction excludes them
-    crate::index::delete::delete_from_index(passage_ids, index_path)?;
+    let updated_pids_set: HashSet<i64> = passage_ids.iter().copied().collect();
+    anyhow::ensure!(
+        updated_pids_set.len() == passage_ids.len(),
+        "passage_ids must be unique when updating documents"
+    );
 
     let codec = load_codec_from_disk(index_path, meta.nbits, device)?;
 
@@ -172,23 +172,10 @@ pub fn update_in_index(
         show_progress,
     )?;
 
-    // Remove updated PIDs from tombstones — fresh data lives in the new chunks.
-    // Any other tombstones (from prior deletes) are preserved.
-    {
-        let mut tombstones = load_tombstones(index_path)?;
-        for &pid in passage_ids {
-            tombstones.remove(&pid);
-        }
-        save_tombstones(&tombstones, index_path)?;
-    }
-
-    // Incremental merge: only process the NEW chunks, same as add_to_index.
-    // The old chunks still contain stale data for the updated PIDs, but those
-    // PIDs are tombstoned so they're excluded from the compacted structures.
+    // Incremental merge: only process the new chunks, same as add_to_index.
     let total_chunks = meta.num_chunks + encode_result.chunk_stats.len();
     let residual_dim = (meta.dim * meta.nbits as usize) / 8;
 
-    let updated_pids_set: HashSet<i64> = passage_ids.iter().copied().collect();
     let partial = build_partial_compacted(
         index_path,
         meta.num_chunks, // start from the first new chunk
@@ -219,6 +206,13 @@ pub fn update_in_index(
         meta.next_passage_id,
     )?;
 
+    // Updated PIDs are now live; preserve tombstones for other passages.
+    let mut tombstones = load_tombstones(index_path)?;
+    for pid in passage_ids {
+        tombstones.remove(pid);
+    }
+    save_tombstones(&tombstones, index_path)?;
+
     Ok(())
 }
 
@@ -231,14 +225,8 @@ pub fn compact_standalone(index_path: &Path, device: Device, show_progress: bool
     let meta = IndexMetadata::load(index_path)?;
     let tombstones = load_tombstones(index_path)?;
 
-    // Step 1: Rewrite chunks to physically remove deleted data
-    let num_chunks = if !tombstones.is_empty() {
-        rewrite_chunks_filtered(index_path, meta.num_chunks, &tombstones)?;
-        clear_tombstones(index_path)?;
-        count_chunks(index_path)
-    } else {
-        meta.num_chunks
-    };
+    // Step 1: Remove deleted passages and superseded versions before pruning.
+    let num_chunks = rewrite_chunks_filtered(index_path, meta.num_chunks, &tombstones)?;
 
     // Step 2: Prune empty centroids (renumbers codes in chunk files)
     let num_centroids =
@@ -281,6 +269,7 @@ pub fn compact_standalone(index_path: &Path, device: Device, show_progress: bool
         created_at: meta.created_at,
     };
     updated.save(index_path)?;
+    clear_tombstones(index_path)?;
 
     Ok(())
 }
@@ -389,13 +378,6 @@ fn prepend_chunk_data(index_path: &Path, chunk_idx: usize, old: &ChunkData) -> R
     Ok(())
 }
 
-/// Count how many contiguous chunk files exist starting from index 0.
-fn count_chunks(index_path: &Path) -> usize {
-    (0..)
-        .take_while(|i| index_path.join(format!("{}.codes.npy", i)).exists())
-        .count()
-}
-
 /// Update metadata from compaction stats.
 fn save_metadata_from_stats(
     index_path: &Path,
@@ -423,16 +405,15 @@ fn save_metadata_from_stats(
     updated.save(index_path)
 }
 
-/// Rewrite chunk files, removing deleted passages and eliminating empty chunks.
+/// Rewrite chunk files, removing deleted and superseded passages and empty chunks.
 ///
-/// Streams one chunk at a time: read → filter → write temp → drop.
-/// Peak memory is O(max_chunk_size) instead of O(total_index_size).
-/// All work is done on CPU — this is pure data shuffling, not compute.
+/// Keep only document-level removal indices between passes; embedding data
+/// and gather indices are held for one chunk at a time.
 fn rewrite_chunks_filtered(
     index_path: &Path,
     num_chunks: usize,
     deleted_pids: &HashSet<i64>,
-) -> Result<()> {
+) -> Result<usize> {
     use serde_json::json;
     use std::io::BufWriter;
 
@@ -446,73 +427,79 @@ fn rewrite_chunks_filtered(
         ]
     };
 
-    // Pass 1: scan each chunk to determine which survive and build a mapping.
-    let mut chunk_mapping: Vec<(usize, Vec<i64>, Vec<i64>, Vec<i64>)> = Vec::new();
-
-    for chunk_idx in 0..num_chunks {
-        let doclens_tensor =
-            Tensor::read_npy(index_path.join(format!("doclens.{}.npy", chunk_idx)))?
-                .to_device(Device::Cpu)
-                .to_kind(Kind::Int64);
-        let doclens_vec: Vec<i64> = doclens_tensor.try_into()?;
-
+    // Updates append new chunks, and coalescing appends documents within a
+    // chunk. Scan backwards so the first occurrence of a live PID is its
+    // latest version, including indexes written by earlier releases.
+    let mut seen_pids = HashSet::new();
+    let mut removed_docs = vec![Vec::new(); num_chunks];
+    for chunk_idx in (0..num_chunks).rev() {
         let pids_vec: Vec<i64> =
             Tensor::read_npy(index_path.join(format!("{}.passage_ids.npy", chunk_idx)))?
                 .to_device(Device::Cpu)
                 .to_kind(Kind::Int64)
                 .try_into()?;
 
-        let mut keep_doclens = Vec::new();
-        let mut keep_pids = Vec::new();
-        let mut keep_emb_indices: Vec<i64> = Vec::new();
-        let mut emb_offset = 0i64;
-
-        for (doc_idx, &doc_len) in doclens_vec.iter().enumerate() {
-            let pid = pids_vec[doc_idx];
-            if deleted_pids.contains(&pid) {
-                emb_offset += doc_len;
-                continue;
+        for (doc_idx, &pid) in pids_vec.iter().enumerate().rev() {
+            if deleted_pids.contains(&pid) || !seen_pids.insert(pid) {
+                removed_docs[chunk_idx].push(doc_idx);
             }
-            keep_pids.push(pid);
-            keep_doclens.push(doc_len);
-            for i in 0..doc_len {
-                keep_emb_indices.push(emb_offset + i);
-            }
-            emb_offset += doc_len;
-        }
-
-        if !keep_doclens.is_empty() {
-            chunk_mapping.push((chunk_idx, keep_doclens, keep_pids, keep_emb_indices));
         }
     }
+    drop(seen_pids);
 
-    let new_count = chunk_mapping.len();
+    if removed_docs.iter().all(Vec::is_empty) {
+        return Ok(num_chunks);
+    }
 
     // Pass 2: stream each surviving chunk — load heavy data, filter, write temp, drop.
     let mut passage_offset: usize = 0;
     let mut emb_offset: usize = 0;
+    let mut new_count = 0;
 
-    for (new_idx, (old_idx, keep_doclens, keep_pids, keep_emb_indices)) in
-        chunk_mapping.iter().enumerate()
-    {
-        let codes = Tensor::read_npy(index_path.join(format!("{}.codes.npy", old_idx)))?
-            .to_device(Device::Cpu);
-        let residuals = Tensor::read_npy(index_path.join(format!("{}.residuals.npy", old_idx)))?
-            .to_device(Device::Cpu);
+    for (old_idx, mut removed) in removed_docs.into_iter().enumerate() {
+        let chunk = read_chunk_data(index_path, old_idx)?;
+        anyhow::ensure!(
+            chunk.doclens.len() == chunk.pids.len(),
+            "PID and doclens count mismatch in chunk {old_idx}"
+        );
+        let mut keep_doclens = Vec::new();
+        let mut keep_pids = Vec::new();
+        let mut keep_emb_indices = Vec::new();
+        let mut row_offset = 0i64;
+        for (doc_idx, (&pid, &len)) in chunk.pids.iter().zip(&chunk.doclens).enumerate() {
+            anyhow::ensure!(len >= 0, "Negative document length in chunk {old_idx}");
+            if removed.last() == Some(&doc_idx) {
+                removed.pop();
+            } else {
+                keep_pids.push(pid);
+                keep_doclens.push(len);
+                keep_emb_indices.extend(row_offset..row_offset + len);
+            }
+            row_offset += len;
+        }
+        anyhow::ensure!(
+            removed.is_empty()
+                && row_offset == chunk.codes.size()[0]
+                && row_offset == chunk.residuals.size()[0],
+            "Invalid document lengths in chunk {old_idx}"
+        );
+        if keep_pids.is_empty() {
+            continue;
+        }
 
-        let idx_tensor = Tensor::from_slice(keep_emb_indices);
-        let filtered_codes = codes.index_select(0, &idx_tensor);
-        let filtered_residuals = residuals.index_select(0, &idx_tensor);
-        drop(codes);
-        drop(residuals);
+        let idx_tensor = Tensor::from_slice(&keep_emb_indices);
+        let filtered_codes = chunk.codes.index_select(0, &idx_tensor);
+        let filtered_residuals = chunk.residuals.index_select(0, &idx_tensor);
+        drop(chunk);
+        let new_idx = new_count;
 
         filtered_codes.write_npy(index_path.join(format!("{}.codes.npy.tmp", new_idx)))?;
         filtered_residuals.write_npy(index_path.join(format!("{}.residuals.npy.tmp", new_idx)))?;
 
-        Tensor::from_slice(keep_doclens)
+        Tensor::from_slice(&keep_doclens)
             .write_npy(index_path.join(format!("doclens.{}.npy.tmp", new_idx)))?;
 
-        Tensor::from_slice(keep_pids)
+        Tensor::from_slice(&keep_pids)
             .write_npy(index_path.join(format!("{}.passage_ids.npy.tmp", new_idx)))?;
 
         let num_embs = filtered_codes.size()[0] as usize;
@@ -528,6 +515,7 @@ fn rewrite_chunks_filtered(
 
         passage_offset += keep_doclens.len();
         emb_offset += num_embs;
+        new_count += 1;
     }
 
     // Atomic rename temp → final
@@ -550,7 +538,7 @@ fn rewrite_chunks_filtered(
         }
     }
 
-    Ok(())
+    Ok(new_count)
 }
 
 /// Load the residual codec from existing index files on disk.
