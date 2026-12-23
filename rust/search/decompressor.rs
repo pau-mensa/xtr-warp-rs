@@ -17,6 +17,17 @@ pub struct CentroidDecompressor {
 }
 
 impl CentroidDecompressor {
+    pub(crate) fn native_enabled(&self) -> bool {
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        {
+            self.native.is_some()
+        }
+        #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+        {
+            false
+        }
+    }
+
     /// Create a new centroid decompressor
     pub fn new(nbits: u8, dim: usize, thread_pool: Arc<ThreadPool>) -> Result<Self> {
         Self::new_for_device(nbits, dim, thread_pool, Device::Cpu)
@@ -190,6 +201,7 @@ impl CentroidDecompressor {
                 nprobe,
                 subset,
                 per_cell_tokens,
+                None,
             );
         }
 
@@ -368,6 +380,31 @@ impl CentroidDecompressor {
     }
 
     /// CUDA decompression path.
+    pub(crate) fn decompress_preselected_cuda(
+        &self,
+        begins: &Tensor,
+        capacities: &Tensor,
+        centroid_scores: &Tensor,
+        shard: &IndexShard,
+        query_embeddings: &Tensor,
+        nprobe: usize,
+        total_capacity: i64,
+    ) -> Result<DecompressedCentroidsOutput> {
+        anyhow::ensure!(self.native_enabled(), "Batched ranges require native CUDA scoring");
+        self.decompress_cuda(
+            begins,
+            capacities,
+            centroid_scores,
+            shard,
+            &shard.bucket_weights,
+            query_embeddings,
+            nprobe,
+            None,
+            None,
+            Some(total_capacity),
+        )
+    }
+
     fn decompress_cuda(
         &self,
         begins: &Tensor,
@@ -379,6 +416,7 @@ impl CentroidDecompressor {
         nprobe: usize,
         subset: Option<&[i64]>,
         per_cell_tokens: Option<&Tensor>,
+        known_total: Option<i64>,
     ) -> Result<DecompressedCentroidsOutput> {
         let device = shard.device;
         anyhow::ensure!(
@@ -390,7 +428,9 @@ impl CentroidDecompressor {
 
         let capacities_i64 = capacities.to_kind(Kind::Int64);
         let num_cells = capacities_i64.size()[0];
-        let total_capacity = capacities_i64.sum(Kind::Int64).int64_value(&[]).max(0);
+        let total_capacity = known_total
+            .unwrap_or_else(|| capacities_i64.sum(Kind::Int64).int64_value(&[]))
+            .max(0);
 
         let mut sizes = capacities_i64.to_kind(Kind::Int);
 

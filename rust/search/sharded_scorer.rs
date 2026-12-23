@@ -380,8 +380,42 @@ struct PreparedBatch {
     shard_outs: Vec<Vec<Option<ShardOut>>>,
 }
 
+/// Single-CUDA selection and posting ranges for a complete microbatch. The
+/// count vector is the sole host readback needed before scoring these ranges.
+struct PreparedCudaRanges {
+    begins: ReadOnlyTensor,
+    capacities: ReadOnlyTensor,
+    scores: ReadOnlyTensor,
+    mse: ReadOnlyTensor,
+    totals: Vec<i64>,
+}
+
+#[cfg(xtr_has_cuda_shim)]
+impl PreparedCudaRanges {
+    /// Partition in-flight queries by total candidate visits. A query larger
+    /// than the budget runs alone; no probes or results are discarded.
+    fn waves(&self, active: &[usize], max_rows: u64) -> Vec<std::ops::Range<usize>> {
+        let mut waves = Vec::new();
+        let mut start = 0;
+        let mut rows = 0u64;
+        for (i, &query) in active.iter().enumerate() {
+            let count = self.totals[query] as u64;
+            if i > start && rows.saturating_add(count) > max_rows {
+                waves.push(start..i);
+                start = i;
+                rows = 0;
+            }
+            rows = rows.saturating_add(count);
+        }
+        if start < active.len() {
+            waves.push(start..active.len());
+        }
+        waves
+    }
+}
+
 /// Scorer for sharded indices. For single-shard indices, queries flow through
-/// `process_query` (centroid select → decompress → merge) with no overhead.
+/// centroid selection, decompression and merging with no shard assembly.
 /// For multi-shard, `rank_multi_shard` pipelines two batches: while batch N's
 /// CPU shard decompression runs on the rayon pool, the main thread prepares
 /// batch N+1 (einsum + Phase 1 + Phase 2 CUDA launches) on GPU.
@@ -537,25 +571,79 @@ impl ShardedScorer {
         })
     }
 
-    /// Process a single query: centroid selection → decompress → merge.
-    /// Only used for single-shard indices; multi-shard is handled by
-    /// `rank_multi_shard` at the batch level.
-    #[inline]
-    fn process_query(
+    /// Gather validated posting ranges in token-major order and download one
+    /// candidate count per query together. The blocking copy also completes
+    /// the producers before the prepared tensors are read on the lane streams.
+    fn prepare_cuda_ranges(
         &self,
-        query_idx: usize,
-        query_embeddings: Tensor,
-        centroid_scores: Tensor,
-        query_mask: Tensor,
+        batch_mask: &Tensor,
+        centroid_scores: &Tensor,
+        k: usize,
+    ) -> Result<PreparedCudaRanges> {
+        let shard = &self.index.shards[0];
+        let num_queries = centroid_scores.size()[0];
+        let num_tokens = centroid_scores.size()[1];
+        let nprobe = i64::from(self.config.nprobe);
+        anyhow::ensure!(nprobe > 0, "nprobe must be greater than zero");
+        let num_cells = num_tokens * nprobe;
+        let selected = self.centroid_selector.select_centroids(
+            &batch_mask.flatten(0, -1).to_device(self.scoring_device),
+            &centroid_scores.flatten(0, 1),
+            &self.sizes_on_scoring_device,
+            k,
+        )?;
+        // The native selector emits IDs from top-k or a valid centroid zero
+        // for padding. All IDs refer to the index's single validated shard.
+        let ids = shard.localize_centroid_ids(&selected.centroid_ids.to_kind(Kind::Int64));
+        let begins = shard.offsets_compacted.index_select(0, &ids);
+        let ends = shard.offsets_compacted.index_select(0, &(&ids + 1));
+        let capacities = (&ends - &begins)
+            .masked_fill(&selected.valid_cells.logical_not(), 0)
+            .view([num_queries, num_cells]);
+        let totals: Vec<i64> = capacities
+            .sum_dim_intlist(&[1i64][..], false, Kind::Int64)
+            .to_device(Device::Cpu)
+            .try_into()?;
+        Ok(PreparedCudaRanges {
+            begins: ReadOnlyTensor(begins.view([num_queries, num_cells])),
+            capacities: ReadOnlyTensor(capacities),
+            scores: ReadOnlyTensor(selected.scores.view([num_queries, num_cells])),
+            mse: ReadOnlyTensor(selected.mse_estimate.view([num_queries, num_tokens])),
+            totals,
+        })
+    }
+
+    /// Score one query in the single-shard pipeline, using prepared ranges
+    /// when the batched native path is active.
+    fn score_single_query(
+        &self,
+        b: usize,
+        batch_queries: &Tensor,
+        centroid_scores: Option<&Tensor>,
+        batch_mask: &Tensor,
+        prepared: Option<&PreparedCudaRanges>,
         k: usize,
         subset: Option<&[i64]>,
-    ) -> Result<SearchResult> {
+    ) -> Result<(DecompressedCentroidsOutput, Tensor)> {
         let shard = &self.index.shards[0];
         let nprobe = self.config.nprobe as usize;
+        let query_embeddings = batch_queries.i(b as i64);
+        if let Some(prepared) = prepared {
+            let d = self.decompressors[0].decompress_preselected_cuda(
+                &prepared.begins.i(b as i64),
+                &prepared.capacities.i(b as i64),
+                &prepared.scores.i(b as i64),
+                shard,
+                &query_embeddings,
+                nprobe,
+                prepared.totals[b],
+            )?;
+            return Ok((d, prepared.mse.i(b as i64)));
+        }
 
         let selected = self.centroid_selector.select_centroids(
-            &query_mask.to_device(self.scoring_device),
-            &centroid_scores,
+            &batch_mask.i(b as i64).to_device(self.scoring_device),
+            &centroid_scores.ok_or_else(|| anyhow!("Missing centroid scores"))?.i(b as i64),
             &self.sizes_on_scoring_device,
             k,
         )?;
@@ -574,21 +662,7 @@ impl ShardedScorer {
             None,
         )?;
 
-        let (pids, scores) = self.merger.merge_candidate_scores(
-            &decompressed.capacities,
-            &decompressed.sizes,
-            &decompressed.passage_ids,
-            &decompressed.scores,
-            &selected.mse_estimate,
-            nprobe,
-            k,
-        )?;
-
-        Ok(SearchResult {
-            passage_ids: pids,
-            scores,
-            query_id: query_idx + 1,
-        })
+        Ok((decompressed, selected.mse_estimate))
     }
 
     /// Phase 0: einsum (centroid scoring) + per-query centroid selection +
@@ -1228,6 +1302,45 @@ impl ShardedScorer {
         Ok(())
     }
 
+    /// Drain a bounded CUDA wave after its lane streams complete. Concatenate
+    /// the already-known output lengths on-device and copy two flat arrays,
+    /// rather than synchronizing and downloading each query separately.
+    #[cfg(xtr_has_cuda_shim)]
+    fn drain_native_wave(
+        &self,
+        pool: &StreamPool,
+        active: &[usize],
+        topk: Vec<DeferredTopK>,
+        batch_results: &mut [Option<SearchResult>],
+        c: usize,
+        bar: &ProgressBar,
+    ) -> Result<()> {
+        for lane in 0..active.len().min(pool.len()) {
+            pool.get(lane).unwrap().synchronize();
+        }
+        let pid_tensors: Vec<&Tensor> = topk.iter().map(|t| &t.pids).collect();
+        let score_tensors: Vec<&Tensor> = topk.iter().map(|t| &t.scores).collect();
+        let pids: Vec<i64> = Tensor::cat(&pid_tensors, 0)
+            .to_device(Device::Cpu)
+            .try_into()?;
+        let scores: Vec<f32> = Tensor::cat(&score_tensors, 0)
+            .to_kind(Kind::Float)
+            .to_device(Device::Cpu)
+            .try_into()?;
+        let mut start = 0usize;
+        for (&b, result) in active.iter().zip(&topk) {
+            let end = start + result.pids.numel();
+            batch_results[b] = Some(SearchResult {
+                passage_ids: pids[start..end].to_vec(),
+                scores: scores[start..end].to_vec(),
+                query_id: c + b + 1,
+            });
+            start = end;
+            bar.inc(1);
+        }
+        Ok(())
+    }
+
     ///   A3:  per-query merger launches, optionally fanned across streams.
     ///   B:   deferred-D2H drain of per-query top-k results.
     /// See the Lever F / sync-free / Path B notes in `HYBRID_SEARCH_PERF.md`.
@@ -1558,9 +1671,41 @@ impl ShardedScorer {
             // the GPU until a single deferred-D2H pass at the end of each
             // batch — no CPU-assembly roundtrip, unlike the multi-shard
             // Phase 3 (which needs one to merge CPU-shard outputs in).
-            #[cfg(xtr_has_cuda_shim)]
             let nprobe = self.config.nprobe as usize;
             let mut results: Vec<SearchResult> = Vec::with_capacity(n_queries);
+            let batch_native = self.scoring_device.is_cuda()
+                && subsets.is_none()
+                && std::env::var("XTR_WARP_NATIVE_BATCH").as_deref() == Ok("1");
+            if batch_native {
+                anyhow::ensure!(
+                    self.centroid_selector.native_enabled() && self.decompressors[0].native_enabled(),
+                    "XTR_WARP_NATIVE_BATCH=1 requires native CUDA scoring and selection"
+                );
+            }
+            // The configured batch size is an upper bound. Limit the native
+            // selection's dense score matrix to 1024 token rows where possible.
+            let batch_limit = if batch_native {
+                self.batch_size.min((1024 / query.embeddings.size()[1]).max(1))
+            } else {
+                self.batch_size
+            };
+            // Temporary candidate-based workspace budget for the adapter.
+            // The observed native merger uses roughly 128–256 bytes per row
+            // across allocations; four million visits keep ordinary waves
+            // near a gigabyte while allowing one oversized query to finish.
+            let wave_rows = if batch_native {
+                let rows = match std::env::var("XTR_WARP_NATIVE_WAVE_ROWS") {
+                    Ok(value) => value.parse::<u64>()?,
+                    Err(std::env::VarError::NotPresent) => 4_000_000,
+                    Err(error) => return Err(error.into()),
+                };
+                anyhow::ensure!(rows > 0, "XTR_WARP_NATIVE_WAVE_ROWS must be positive");
+                rows
+            } else {
+                0
+            };
+            #[cfg(not(xtr_has_cuda_shim))]
+            let _ = wave_rows;
 
             #[cfg(xtr_has_cuda_shim)]
             let use_streams = self.cuda_streams.as_ref().map_or(false, |p| p.len() > 1)
@@ -1568,8 +1713,8 @@ impl ShardedScorer {
             #[cfg(not(xtr_has_cuda_shim))]
             let use_streams = false;
 
-            for c in (0..n_queries).step_by(self.batch_size as usize) {
-                let batch_size = self.batch_size.min((n_queries - c) as i64);
+            for c in (0..n_queries).step_by(batch_limit as usize) {
+                let batch_size = batch_limit.min((n_queries - c) as i64);
                 let batch_queries = query.embeddings.narrow(0, c as i64, batch_size);
                 let batch_mask = masks.narrow(0, c as i64, batch_size);
 
@@ -1579,6 +1724,17 @@ impl ShardedScorer {
                     &[&batch_queries_f32, &shared.centroids],
                     None::<&[i64]>,
                 );
+                let prepared = if batch_native {
+                    Some(self.prepare_cuda_ranges(&batch_mask, &centroid_scores, k)?)
+                } else {
+                    None
+                };
+                let centroid_scores = if prepared.is_some() {
+                    drop(centroid_scores);
+                    None
+                } else {
+                    Some(centroid_scores)
+                };
 
                 let bs = batch_size as usize;
                 let mut batch_results: Vec<Option<SearchResult>> = vec![None; bs];
@@ -1618,87 +1774,104 @@ impl ShardedScorer {
                         // lane streams are about to read them. One device-wide
                         // sync here covers all pool-stream reads in this batch
                         // (same pattern as Phase 3's pre-A3 sync).
-                        tch::Cuda::synchronize(device_ix as i64);
-
-                        let shard = &self.index.shards[0];
+                        if prepared.is_none() {
+                            tch::Cuda::synchronize(device_ix as i64);
+                        }
                         let bq_ro = ReadOnlyTensor(batch_queries_f32.shallow_clone());
-                        let cs_ro = ReadOnlyTensor(centroid_scores.shallow_clone());
+                        let cs_ro = centroid_scores
+                            .as_ref()
+                            .map(|t| ReadOnlyTensor(t.shallow_clone()));
                         let bm_ro = ReadOnlyTensor(batch_mask.shallow_clone());
-                        let bw_ro = ReadOnlyTensor(shard.bucket_weights.shallow_clone());
-                        let sz_ro = ReadOnlyTensor(self.sizes_on_scoring_device.shallow_clone());
-
-                        let decompressor = &self.decompressors[0];
-                        let centroid_selector = &self.centroid_selector;
                         let merger = &self.merger;
-                        let scoring_device = self.scoring_device;
 
-                        let results: Vec<DeferredTopK> = lane_dispatch(
-                            pool,
-                            device_ix,
-                            &self.thread_pool,
-                            &active,
-                            |_ai, b, lane_idx| -> Result<DeferredTopK> {
-                                let _force = (&bq_ro, &cs_ro, &bm_ro, &bw_ro, &sz_ro);
-                                let subset = resolve_subset(subsets, c + b);
-                                let q_emb = bq_ro.0.i(b as i64);
-                                let c_scores = cs_ro.0.i(b as i64);
-                                let q_mask = bm_ro.0.i(b as i64);
-
-                                let selected = centroid_selector.select_centroids(
-                                    &q_mask.to_device(scoring_device),
-                                    &c_scores,
-                                    &sz_ro.0,
-                                    k,
+                        let waves = prepared.as_ref().map_or_else(
+                            || vec![0..active.len()],
+                            |p| p.waves(&active, wave_rows),
+                        );
+                        for wave in waves {
+                            let items = &active[wave];
+                            let dispatched = lane_dispatch(
+                                pool,
+                                device_ix,
+                                &self.thread_pool,
+                                items,
+                                |_ai, b, lane_idx| -> Result<DeferredTopK> {
+                                    let _force = (&bq_ro, &cs_ro, &bm_ro);
+                                    let subset = resolve_subset(subsets, c + b);
+                                    let (d, mse) = self.score_single_query(
+                                        b,
+                                        &bq_ro.0,
+                                        cs_ro.as_ref().map(|t| &t.0),
+                                        &bm_ro.0,
+                                        prepared.as_ref(),
+                                        k,
+                                        subset,
+                                    )?;
+                                    let (pids, scores) = merger.merge_candidate_scores_cuda(
+                                        &d.sizes,
+                                        &d.passage_ids,
+                                        &d.scores,
+                                        &mse,
+                                        nprobe,
+                                        k,
+                                    )?;
+                                    Ok(DeferredTopK {
+                                        pids,
+                                        scores,
+                                        lane_idx,
+                                    })
+                                },
+                            );
+                            // On error, complete outstanding cross-stream readers
+                            // before dropping the shared input tensors.
+                            if dispatched.is_err() {
+                                pool.synchronize_all();
+                            }
+                            let results: Vec<DeferredTopK> = dispatched?;
+                            if prepared.is_some() {
+                                self.drain_native_wave(
+                                    pool, items, results, &mut batch_results, c, &bar,
                                 )?;
-                                let cids = selected.centroid_ids.to_kind(Kind::Int64);
-                                let d = decompressor.decompress_centroids_for_shard(
-                                    &cids,
-                                    &selected.scores,
-                                    Some(&selected.valid_cells),
-                                    shard,
-                                    &bw_ro.0,
-                                    &q_emb,
-                                    nprobe,
-                                    subset,
-                                    None,
-                                )?;
-                                let (pids, scores) = merger.merge_candidate_scores_cuda(
-                                    &d.sizes,
-                                    &d.passage_ids,
-                                    &d.scores,
-                                    &selected.mse_estimate,
-                                    nprobe,
-                                    k,
-                                )?;
-                                Ok(DeferredTopK {
-                                    pids,
-                                    scores,
-                                    lane_idx,
-                                })
-                            },
-                        )?;
-
-                        for (ai, topk) in results.into_iter().enumerate() {
-                            gpu_topk[active[ai]] = Some(topk);
+                            } else {
+                                for (&b, topk) in items.iter().zip(results) {
+                                    gpu_topk[b] = Some(topk);
+                                }
+                            }
                         }
                     }
 
-                    self.deferred_d2h_drain(&mut batch_results, &mut gpu_topk, c, &bar)?;
+                    if prepared.is_none() {
+                        self.deferred_d2h_drain(&mut batch_results, &mut gpu_topk, c, &bar)?;
+                    }
                 } else {
                     // Serial fallback: no streams (MPS, shim disabled, or
-                    // pool unavailable). Calls the legacy `process_query`
-                    // which D2Hs synchronously per query.
+                    // pool unavailable). The merger downloads each query's
+                    // result synchronously.
                     for &b in &active {
                         let subset = resolve_subset(subsets, c + b);
-                        let result = self.process_query(
-                            c + b,
-                            batch_queries_f32.i(b as i64),
-                            centroid_scores.i(b as i64),
-                            batch_mask.i(b as i64),
+                        let (d, mse) = self.score_single_query(
+                            b,
+                            &batch_queries_f32,
+                            centroid_scores.as_ref(),
+                            &batch_mask,
+                            prepared.as_ref(),
                             k,
                             subset,
                         )?;
-                        batch_results[b] = Some(result);
+                        let (pids, scores) = self.merger.merge_candidate_scores(
+                            &d.capacities,
+                            &d.sizes,
+                            &d.passage_ids,
+                            &d.scores,
+                            &mse,
+                            nprobe,
+                            k,
+                        )?;
+                        batch_results[b] = Some(SearchResult {
+                            passage_ids: pids,
+                            scores,
+                            query_id: c + b + 1,
+                        });
                         bar.inc(1);
                     }
                 }

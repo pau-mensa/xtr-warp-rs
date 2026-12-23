@@ -16,6 +16,17 @@ pub struct CentroidSelector {
 }
 
 impl CentroidSelector {
+    pub(crate) fn native_enabled(&self) -> bool {
+        #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+        {
+            self.native.is_some()
+        }
+        #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+        {
+            false
+        }
+    }
+
     /// Create a new centroid selector with the given configuration
     pub fn new(config: &SearchConfig, num_embeddings: usize, num_centroids: usize) -> Self {
         let nprobe = config.nprobe;

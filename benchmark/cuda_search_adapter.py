@@ -23,7 +23,7 @@ def set_mode(name, comparison):
     )
     os.environ["XTR_WARP_NATIVE_MERGER"] = (
         "1"
-        if comparison in {"selector", "prefix"}
+        if comparison in {"selector", "prefix", "batch"}
         or (comparison == "merger" and name == "native")
         else "0"
     )
@@ -33,8 +33,13 @@ def set_mode(name, comparison):
         )
     else:
         os.environ["XTR_WARP_NATIVE_SELECTOR"] = (
-            "1" if comparison == "selector" and name == "native" else "0"
+            "1"
+            if comparison == "batch" or (comparison == "selector" and name == "native")
+            else "0"
         )
+    os.environ["XTR_WARP_NATIVE_BATCH"] = (
+        "1" if comparison == "batch" and name == "native" else "0"
+    )
 
 
 def prefix_coverage(queries, index_path, options):
@@ -103,9 +108,16 @@ def main():
         action="store_true",
         help="compare deterministic full-bound selection with adaptive prefixes",
     )
+    stages.add_argument(
+        "--compare-batch",
+        action="store_true",
+        help="compare per-query selection and ranges with batched native preparation",
+    )
     args = parser.parse_args()
     comparison = (
-        "prefix"
+        "batch"
+        if args.compare_batch
+        else "prefix"
         if args.compare_prefix
         else "selector"
         if args.compare_selector
@@ -219,6 +231,11 @@ def main():
     )
     if comparison == "prefix":
         report["prefix_coverage"] = prefix_coverage(queries, index_path, options)
+    if comparison == "batch":
+        report["native_wave_rows"] = int(
+            os.environ.get("XTR_WARP_NATIVE_WAVE_ROWS", "4000000")
+        )
+        report["native_token_row_limit"] = 1024
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(report["median_qps"], flush=True)
