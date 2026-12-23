@@ -121,10 +121,13 @@ impl CentroidDecompressor {
     /// `per_cell_tokens` maps each local cell position to its query token
     /// index. When `None`, the decompressor computes `cell_idx / nprobe`
     /// (correct for single-shard case where local cell == global cell).
+    /// `valid_cells` masks padded and below-threshold cells on single-shard
+    /// calls. Multi-shard routing has already excluded these cells.
     pub fn decompress_centroids_for_shard(
         &self,
         centroid_ids: &Tensor,
         centroid_scores: &Tensor,
+        valid_cells: Option<&Tensor>,
         shard: &IndexShard,
         bucket_weights: &Tensor,
         query_embeddings: &Tensor,
@@ -166,6 +169,11 @@ impl CentroidDecompressor {
         let begins = shard.offsets_compacted.index_select(0, &local_ids);
         let ends = shard.offsets_compacted.index_select(0, &(&local_ids + 1));
         let capacities = &ends - &begins;
+        let capacities = if let Some(valid) = valid_cells {
+            capacities.masked_fill(&valid.logical_not(), 0)
+        } else {
+            capacities
+        };
 
         anyhow::ensure!(nprobe > 0, "nprobe must be greater than zero");
 
@@ -456,10 +464,10 @@ impl CentroidDecompressor {
             if valid_indices.numel() == 0 {
                 return Ok(DecompressedCentroidsOutput {
                     capacities: capacities.shallow_clone(),
-                    sizes,
+                    sizes: Tensor::zeros_like(&sizes),
                     passage_ids: Tensor::zeros(&[0], (Kind::Int64, device)),
                     scores: Tensor::zeros(&[0], (Kind::Float, device)),
-                    offsets,
+                    offsets: Tensor::zeros_like(&offsets),
                 });
             }
 

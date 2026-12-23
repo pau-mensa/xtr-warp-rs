@@ -46,7 +46,6 @@ impl CentroidSelector {
         query_mask: &Tensor,      // [num_tokens]
         centroid_scores: &Tensor, // [num_tokens, num_centroids]
         sizes_compacted: &Tensor, // [num_centroids]
-        kdummy_centroid: i64,
         k: usize,
     ) -> Result<SelectedCentroids> {
         no_grad(|| {
@@ -75,6 +74,7 @@ impl CentroidSelector {
             let mut scores =
                 Tensor::zeros(&[num_query_tokens, nprobe_i64], (Kind::Float, self.device));
             let mut mse = Tensor::zeros(&[num_query_tokens], (Kind::Float, self.device));
+            let mut valid = Tensor::zeros(&[num_query_tokens], (Kind::Bool, self.device));
 
             // We only want to treat the non-zero tokens
             // Note that this skips tensors padded with 0, not with the pad token
@@ -136,22 +136,18 @@ impl CentroidSelector {
                         cells.index_copy_(0, &filtered_mask_indices, &top_cells.to_kind(Kind::Int));
                     let _ = scores.index_copy_(0, &filtered_mask_indices, &top_scores);
                     let _ = mse.index_copy_(0, &filtered_mask_indices, &mse_selected);
+                    let _ = valid.index_fill_(0, &filtered_mask_indices, 1);
                 }
-                // Tokens below threshold will remain as zeros and get replaced by dummy centroid
             }
 
-            let cells_flat = cells.flatten(0, -1).contiguous();
-            let scores_flat = scores.flatten(0, -1).contiguous();
-
-            // Replace cells with zero scores with kdummy_centroid
-            // This handles masked query tokens
-            let zero_mask = scores_flat.eq(0.0);
-            let kdummy_tensor = Tensor::full_like(&cells_flat, kdummy_centroid as i64);
-            let cells_final = cells_flat.where_self(&zero_mask.logical_not(), &kdummy_tensor);
-
             Ok(SelectedCentroids {
-                centroid_ids: cells_final,
-                scores: scores_flat,
+                centroid_ids: cells.flatten(0, -1).contiguous(),
+                scores: scores.flatten(0, -1).contiguous(),
+                valid_cells: valid
+                    .unsqueeze(1)
+                    .expand([num_query_tokens, nprobe_i64], true)
+                    .flatten(0, -1)
+                    .contiguous(),
                 mse_estimate: mse,
             })
         })

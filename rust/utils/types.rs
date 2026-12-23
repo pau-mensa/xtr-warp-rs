@@ -283,8 +283,6 @@ pub struct SharedIndexState {
     pub bucket_weights: Tensor,
     /// Full sizes_compacted on CPU (small, needed by CentroidSelector).
     pub sizes_compacted: Tensor,
-    /// Dummy centroid index (smallest centroid, for masked tokens).
-    pub kdummy_centroid: CentroidId,
     /// Index metadata.
     pub metadata: IndexMetadata,
     /// The device used for centroid scoring (first accelerator).
@@ -333,6 +331,8 @@ impl Clone for ReadOnlyTensor {
 pub struct SelectedCentroids {
     pub centroid_ids: Tensor,
     pub scores: Tensor,
+    /// False for cells belonging to padded or below-threshold tokens.
+    pub valid_cells: Tensor,
     pub mse_estimate: Tensor,
 }
 

@@ -146,6 +146,7 @@ fn decompress_query_shard(
     let d = decompressor.decompress_centroids_for_shard(
         &s_cids,
         &s_cscores,
+        None,
         shard,
         bucket_weights,
         &s_query,
@@ -547,7 +548,6 @@ impl ShardedScorer {
         k: usize,
         subset: Option<&[i64]>,
     ) -> Result<SearchResult> {
-        let shared = &self.index.shared;
         let shard = &self.index.shards[0];
         let nprobe = self.config.nprobe as usize;
 
@@ -555,7 +555,6 @@ impl ShardedScorer {
             &query_mask.to_device(self.scoring_device),
             &centroid_scores,
             &self.sizes_on_scoring_device,
-            shared.kdummy_centroid,
             k,
         )?;
 
@@ -564,6 +563,7 @@ impl ShardedScorer {
         let decompressed = self.decompressors[0].decompress_centroids_for_shard(
             &cids,
             &selected.scores,
+            Some(&selected.valid_cells),
             shard,
             &shard.bucket_weights,
             &query_embeddings,
@@ -643,18 +643,23 @@ impl ShardedScorer {
                 &batch_mask.i(b as i64).to_device(self.scoring_device),
                 &centroid_scores.i(b as i64),
                 &self.sizes_on_scoring_device,
-                shared.kdummy_centroid,
                 k,
             )?;
 
             let centroid_ids = selected.centroid_ids.to_kind(Kind::Int64);
             let num_cells = centroid_ids.size()[0] as usize;
-            let ids: Vec<i64> = centroid_ids.to_device(Device::Cpu).try_into()?;
+            let ids: Vec<i64> = centroid_ids
+                .masked_fill(&selected.valid_cells.logical_not(), -1)
+                .to_device(Device::Cpu)
+                .try_into()?;
             let scores: Vec<f32> = selected.scores.to_device(Device::Cpu).try_into()?;
             let token_indices: Vec<i64> = (0..num_cells).map(|i| (i / nprobe) as i64).collect();
 
             let mut shard_cells: Vec<Vec<usize>> = vec![Vec::new(); num_shards];
             for (cell_idx, &cid) in ids.iter().enumerate() {
+                if cid < 0 {
+                    continue;
+                }
                 for (si, shard) in self.index.shards.iter().enumerate() {
                     if (cid as usize) >= shard.centroid_start && (cid as usize) < shard.centroid_end
                     {
@@ -1490,7 +1495,6 @@ impl ShardedScorer {
                             &query_mask.to_device(scoring_device),
                             &centroid_scores,
                             &index.shared.sizes_compacted,
-                            index.shared.kdummy_centroid,
                             k,
                         )?;
 
@@ -1500,6 +1504,7 @@ impl ShardedScorer {
                         let decompressed = decompressor.decompress_centroids_for_shard(
                             &cids,
                             &selected.scores,
+                            Some(&selected.valid_cells),
                             shard,
                             &shard.bucket_weights,
                             &query_f32,
@@ -1611,7 +1616,6 @@ impl ShardedScorer {
                         let decompressor = &self.decompressors[0];
                         let centroid_selector = &self.centroid_selector;
                         let merger = &self.merger;
-                        let kdummy = shared.kdummy_centroid;
                         let scoring_device = self.scoring_device;
 
                         let results: Vec<DeferredTopK> = lane_dispatch(
@@ -1630,13 +1634,13 @@ impl ShardedScorer {
                                     &q_mask.to_device(scoring_device),
                                     &c_scores,
                                     &sz_ro.0,
-                                    kdummy,
                                     k,
                                 )?;
                                 let cids = selected.centroid_ids.to_kind(Kind::Int64);
                                 let d = decompressor.decompress_centroids_for_shard(
                                     &cids,
                                     &selected.scores,
+                                    Some(&selected.valid_cells),
                                     shard,
                                     &bw_ro.0,
                                     &q_emb,

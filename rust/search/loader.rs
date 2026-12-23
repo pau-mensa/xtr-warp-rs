@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tch::{Device, Kind, Tensor};
 
 use crate::utils::types::{
-    CentroidId, IndexMetadata, IndexShard, ShardedIndex, SharedIndexState,
+    IndexMetadata, IndexShard, ShardedIndex, SharedIndexState,
 };
 
 /// Parse a NPY file header, returning (data_offset, shape, tch_kind).
@@ -142,15 +142,6 @@ impl IndexLoader {
         })
     }
 
-    /// Find the centroid with minimum size (dummy centroid)
-    /// Used to assign masked/invalid query tokens to a minimal centroid
-    fn find_kdummy_centroid(&self, sizes: &Tensor) -> Result<CentroidId> {
-        // Find the index of the minimum value
-        let kdummy_idx = sizes.argmin(0, false).int64_value(&[]) as u32;
-
-        Ok(kdummy_idx as CentroidId)
-    }
-
     /// Load a contiguous row slice from an NPY file into a tensor on
     /// `target_device`. Reads only the needed bytes from disk.
     fn load_tensor_npy_slice(
@@ -260,7 +251,6 @@ impl IndexLoader {
             .map_err(|e| anyhow!("sizes: {}", e))?
             .to_device(Device::Cpu);
 
-        let kdummy_centroid = self.find_kdummy_centroid(&sizes_compacted)?;
         let metadata = IndexMetadata::load(index_path)?;
 
         // Compute shard boundaries by cumulative embedding count
@@ -352,7 +342,6 @@ impl IndexLoader {
                 centroids,
                 bucket_weights,
                 sizes_compacted,
-                kdummy_centroid,
                 metadata,
                 scoring_device,
             },

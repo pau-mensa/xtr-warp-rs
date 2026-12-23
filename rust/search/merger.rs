@@ -226,13 +226,14 @@ impl ResultMerger {
 
     /// Partial sort results to get top-k candidates
     fn partial_sort_results(stride: &AnnotatedStrideView, num_results: usize) -> Vec<usize> {
-        let size = stride.size;
+        let mut pid_idx: Vec<usize> = (0..stride.size)
+            .filter(|&idx| stride.pids[idx] >= 0 && stride.scores[idx].is_finite())
+            .collect();
+        let size = pid_idx.len();
         let effective = num_results.min(size);
         if effective == 0 {
             return vec![];
         }
-        let mut pid_idx: Vec<usize> = (0..size).collect();
-
         let scores = &stride.scores;
         pid_idx.select_nth_unstable_by(effective - 1, |&idx1, &idx2| {
             let score1 = scores[idx1];
@@ -254,6 +255,7 @@ impl ResultMerger {
                 .then_with(|| idx1.cmp(&idx2))
         });
 
+        pid_idx.truncate(effective);
         pid_idx
     }
 
@@ -290,6 +292,9 @@ impl ResultMerger {
         no_grad(|| {
             let num_cells = capacities.size()[0] as usize;
             let num_candidates = candidate_pids.size()[0] as usize;
+            if num_candidates == 0 {
+                return Ok((vec![], vec![]));
+            }
 
             // convert tensors to vectors for creating stride views
             let sizes_vec: Vec<i32> = candidate_sizes.try_into()?;
@@ -529,7 +534,7 @@ impl ResultMerger {
         // Mask: groups whose pid is -1 (both the padding group at position
         // 0 AND over-allocated slots that never got scattered) have totals
         // we must exclude from topk.
-        let invalid_mask = unique_pids_buf.eq(-1);
+        let invalid_mask = unique_pids_buf.lt(0).logical_or(&totals.isfinite().logical_not());
         let totals = totals.masked_fill(&invalid_mask, f64::NEG_INFINITY);
 
         // --- Phase 4: topk ---

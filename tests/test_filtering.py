@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import shutil
 
+import numpy as np
+import pytest
 import torch
 from xtr_warp import XTRWarp
 
@@ -50,6 +52,54 @@ def _result_pids(results):
 def _cleanup(index_name=INDEX_DIR):
     if os.path.exists(index_name):
         shutil.rmtree(index_name)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda", {"cuda:0": 0.5, "cpu": 0.5}])
+def test_search_masked_tokens_and_real_zero_scores(tmp_path, device):
+    """Invalid tokens emit no candidates; a valid zero centroid score does."""
+    if device != "cpu" and not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    torch.manual_seed(SEED)
+    index_name = tmp_path / "index"
+    idx = XTRWarp(index=str(index_name))
+    idx.create(
+        embeddings_source=[torch.randn(16, DIM) for _ in range(32)],
+        num_partitions=8,
+        **CREATE_KWARGS,
+    )
+    # Force exact zero centroid scores for an active, nonzero query token.
+    centroids_path = index_name / "centroids.npy"
+    np.save(centroids_path, np.zeros_like(np.load(centroids_path)))
+    assert np.all(np.load(index_name / "sizes.compacted.npy") > 0)
+    idx.load(device)
+
+    queries = torch.zeros(2, 3, DIM)
+    queries[1, 0, 0] = 1
+    options = dict(top_k=40, nprobe=8, centroid_score_threshold=0, show_progress=False)
+    results = idx.search(queries, **options)
+    assert results[0] == []
+    assert {pid for pid, _ in results[1]} == set(range(32))
+    assert len(results[1]) == 32
+    unpadded = idx.search(queries[1:2, :1], **options)[0]
+    assert dict(results[1]) == pytest.approx(dict(unpadded), abs=1e-5)
+
+    # CUDA pads a result smaller than k; hybrid assembly also has to handle
+    # selected cells whose entire posting list is filtered out.
+    results = idx.search(queries, subset=[[0], [0]], **options)
+    assert results[0] == []
+    assert [pid for pid, _ in results[1]] == [0]
+    assert np.isfinite(results[1][0][1])
+    assert idx.search(queries, subset=[32], **options) == [[], []]
+    idx.free()
+
+
+def test_cpu_tombstones_respect_sorted_candidate_budget(tmp_path):
+    idx, _, queries = _fresh_index(str(tmp_path / "index"))
+    options = dict(top_k=1, max_candidates=1, show_progress=False)
+    [[(pid, _)]] = idx.search(queries[:1], **options)
+    idx.delete([pid], compact_threshold=None)
+    assert idx.search(queries[:1], **options) == [[]]
+    idx.free()
 
 
 # ---------------------------------------------------------------------------

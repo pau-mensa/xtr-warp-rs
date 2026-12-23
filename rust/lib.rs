@@ -74,29 +74,24 @@ fn get_device(device: &str) -> Result<Device, PyErr> {
     utils::types::parse_device(device).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-/// Filter tombstoned PIDs and truncate to k.
-/// Results arrive sorted by score descending from the merger, so we
-/// stop as soon as we collect k non-deleted entries.
+/// Keep up to k live, finite results from the merger's sorted budget.
 fn filter_tombstones(results: &mut [SearchResult], deleted_pids: &HashSet<i64>, k: usize) {
     for result in results {
-        if !deleted_pids.is_empty() {
-            let mut filtered_pids = Vec::with_capacity(k);
-            let mut filtered_scores = Vec::with_capacity(k);
-            for (pid, score) in result.passage_ids.iter().zip(result.scores.iter()) {
-                if !deleted_pids.contains(pid) {
-                    filtered_pids.push(*pid);
-                    filtered_scores.push(*score);
-                    if filtered_pids.len() == k {
-                        break;
-                    }
-                }
+        let mut kept = 0;
+        for i in 0..result.passage_ids.len() {
+            if kept == k {
+                break;
             }
-            result.passage_ids = filtered_pids;
-            result.scores = filtered_scores;
-        } else {
-            result.passage_ids.truncate(k);
-            result.scores.truncate(k);
+            let pid = result.passage_ids[i];
+            let score = result.scores[i];
+            if pid >= 0 && score.is_finite() && !deleted_pids.contains(&pid) {
+                result.passage_ids[kept] = pid;
+                result.scores[kept] = score;
+                kept += 1;
+            }
         }
+        result.passage_ids.truncate(kept);
+        result.scores.truncate(kept);
     }
 }
 
