@@ -199,6 +199,11 @@ When the index is too large for the available VRAM — or when you want to free 
 
 You can also call `recommend_device_map(devices)` to get a suggested ratio dict based on available memory, or `estimate_index_memory()` to inspect per-component byte sizes before deciding on a split.
 
+Automatic placement budgets whole posting lists and search workspace for
+each CUDA device. The workspace estimate uses two batches of sixteen
+64-token queries with four probes per token. Actual search memory varies
+with the request and its selected posting lists.
+
 The table below compares pure CUDA against a 10/90 GPU/CPU shard. Sharded mode trades roughly **40% of CUDA's QPS** for a substantial cut in peak GPU memory — and is still **8-23× faster than fast-plaid CUDA** on every dataset.
 
 | Dataset (Size) | Peak GPU CUDA (GB) | Peak GPU Sharded (GB) | QPS CUDA | QPS Sharded |

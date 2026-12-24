@@ -5,6 +5,7 @@ pub mod decompressor;
 pub mod loader;
 pub mod merger;
 mod candidate_assembly;
+pub(crate) mod shard_memory;
 pub mod sharded_scorer;
 
 // Re-export main types for convenience

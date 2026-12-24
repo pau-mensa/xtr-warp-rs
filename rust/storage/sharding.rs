@@ -43,7 +43,15 @@ pub fn shard_boundaries(offsets: &[i64], ratios: &[f64]) -> Result<Vec<Range<usi
             cells.len()
         } else {
             cumulative += ratio / total_ratio;
-            let target = (cumulative.min(1.0) * total_rows as f64).ceil() as i64;
+            let rows = cumulative.min(1.0) * total_rows as f64;
+            let nearest = rows.round();
+            // Ratios produced from integral row counts can land a few ULPs
+            // above the integer after normalization.
+            let target = if (rows - nearest).abs() <= 8.0 * f64::EPSILON * rows {
+                nearest as i64
+            } else {
+                rows.ceil() as i64
+            };
             let containing = cells.partition_point(|&offset| offset < target);
             (containing + 1).min(cells.len()).max(start)
         };

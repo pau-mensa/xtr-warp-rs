@@ -533,6 +533,41 @@ fn estimate_index_memory(
         .map_err(|e| PyRuntimeError::new_err(format!("Failed to estimate memory: {}", e)))
 }
 
+#[pyfunction]
+fn plan_gpu_shards(
+    py: Python<'_>,
+    index: &str,
+    free_bytes: Vec<(String, u64)>,
+) -> PyResult<Vec<(String, f64)>> {
+    let devices = free_bytes
+        .iter()
+        .map(|(name, bytes)| get_device(name).map(|device| (device, *bytes)))
+        .collect::<PyResult<Vec<_>>>()?;
+    let plan = py
+        .allow_threads(|| search::shard_memory::ShardMemory::open(Path::new(index))?.plan(&devices))
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to plan shard placement: {e:#}")))?;
+    Ok(plan
+        .into_iter()
+        .map(|(position, ratio)| (free_bytes[position].0.clone(), ratio))
+        .collect())
+}
+
+#[pyfunction]
+fn estimate_gpu_shards(
+    py: Python<'_>,
+    index: &str,
+    device_ratios: Vec<(String, f64)>,
+) -> PyResult<Vec<(u64, u64)>> {
+    let ratios = device_ratios
+        .iter()
+        .map(|(name, ratio)| get_device(name).map(|device| (device, *ratio)))
+        .collect::<PyResult<Vec<_>>>()?;
+    py.allow_threads(|| {
+        search::shard_memory::ShardMemory::open(Path::new(index))?.estimate_map(&ratios)
+    })
+    .map_err(|e| PyRuntimeError::new_err(format!("Failed to estimate shard memory: {e:#}")))
+}
+
 /// A high-performance document retrieval toolkit using a ColBERT-style late
 /// interaction model, implemented in Rust with Python bindings.
 ///
@@ -555,6 +590,8 @@ fn python_module(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mutate_from_npy, m)?)?;
     m.add_function(wrap_pyfunction!(append_centroids_py, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_index_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_gpu_shards, m)?)?;
+    m.add_function(wrap_pyfunction!(estimate_gpu_shards, m)?)?;
     m.add_function(wrap_pyfunction!(recover_compaction, m)?)?;
     Ok(())
 }

@@ -1,10 +1,13 @@
 """Tests for multi-device index sharding."""
 
+import json
 import os
 import shutil
 
+import numpy as np
 import pytest
 import torch
+from xtr_warp import xtr_warp_rs
 from xtr_warp.search import XTRWarp
 
 pytestmark = pytest.mark.sharding
@@ -343,6 +346,46 @@ def test_recommend_device_map():
         assert abs(sum(ratios.values()) - 1.0) < 1e-6
     finally:
         _cleanup()
+
+
+def test_vram_plan_uses_whole_lists_and_per_device_workspace(tmp_path, monkeypatch):
+    sizes = [100, 10_000, 500, 700]
+    rows = sum(sizes)
+    arrays = {
+        "centroids": np.zeros((len(sizes), 8), dtype=np.float16),
+        "bucket_weights": np.zeros(4, dtype=np.float32),
+        "codes.compacted": np.zeros(rows, dtype=np.int32),
+        "residuals.compacted": np.zeros((rows, 2), dtype=np.uint8),
+        "sizes.compacted": np.array(sizes, dtype=np.int64),
+    }
+    for name, array in arrays.items():
+        np.save(tmp_path / f"{name}.npy", array)
+    (tmp_path / "metadata.json").write_text(json.dumps({
+        "num_chunks": 0, "nbits": 2, "num_partitions": 4,
+        "num_embeddings": rows, "avg_doclen": 1.0, "num_passages": rows,
+        "next_passage_id": rows, "num_centroids": 4, "dim": 8, "created_at": "",
+    }))
+    expected = {"cuda:0": 100 / rows, "cuda:1": 10_000 / rows, "cpu": 1200 / rows}
+    scoring, worker, _ = xtr_warp_rs.estimate_gpu_shards(str(tmp_path), list(expected.items()))
+    assert scoring[0] == 100 * 6 + 24 + 16 + 4 * (8 * 4 + 8)
+    assert worker[0] == 10_000 * 6 + 24 + 16
+    assert scoring[1] > worker[1] > 0
+    free = {0: sum(scoring), 1: sum(worker)}
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda ordinal: (free[ordinal], free[ordinal]))
+    index = XTRWarp(str(tmp_path))
+    assert index.recommend_device_map(["cuda:0", "cuda:1", "cpu"]) == expected
+
+    free[1] -= 1
+    assert index.recommend_device_map(["cuda:0", "cuda:1", "cpu"]) == {
+        "cuda:0": 100 / rows, "cpu": (rows - 100) / rows,
+    }
+    with pytest.raises(RuntimeError, match="insufficient for the remaining"):
+        index.recommend_device_map(["cuda:0", "cuda:1"])
+
+    free[0] = 0
+    (resident, workspace), = xtr_warp_rs.estimate_gpu_shards(str(tmp_path), [("cuda:1", 1.0)])
+    free[1] = resident + workspace
+    assert index.recommend_device_map(["cuda:0", "cuda:1", "cpu"]) == {"cuda:1": 1.0}
 
 
 def test_sharded_ratio_normalization():
