@@ -37,6 +37,63 @@ pub struct EmbeddingRows {
     pub doclens: Vec<i64>,
 }
 
+pub(crate) struct EmbeddingRange {
+    path: PathBuf,
+    header: NpyHeader,
+    start_row: i64,
+    pub(crate) shape: [i64; 2],
+    pub(crate) doclens: Vec<i64>,
+}
+
+impl EmbeddingRange {
+    pub(crate) fn dtype(&self) -> Dtype {
+        self.header.dtype
+    }
+
+    /// The caller processes this range in order and owns at most one input
+    /// batch at a time. A document can span any number of batches.
+    pub(crate) fn batches(
+        &self,
+        batch_rows: usize,
+    ) -> Result<impl Iterator<Item = Result<Vec<u8>>> + '_> {
+        ensure!(batch_rows > 0, "Embedding batch size must be positive");
+        let rows = usize::try_from(self.shape[0])?;
+        let mut file = self.open()?;
+        Ok((0..rows).step_by(batch_rows).map(move |start| {
+            let count = batch_rows.min(rows - start);
+            self.header.read_rows(
+                &mut file,
+                self.start_row + i64::try_from(start)?,
+                i64::try_from(count)?,
+            )
+        }))
+    }
+
+    fn open(&self) -> Result<File> {
+        let mut file =
+            File::open(&self.path).with_context(|| format!("Opening {}", self.path.display()))?;
+        ensure!(
+            self.header == NpyHeader::read(&mut file)?,
+            "Embedding source layout changed in {}",
+            self.path.display()
+        );
+        Ok(file)
+    }
+
+    fn read_all(self) -> Result<EmbeddingRows> {
+        let bytes = self
+            .header
+            .read_rows(&mut self.open()?, self.start_row, self.shape[0])?;
+
+        Ok(EmbeddingRows {
+            dtype: self.header.dtype,
+            shape: self.shape,
+            bytes,
+            doclens: self.doclens,
+        })
+    }
+}
+
 impl NpyEmbeddingSource {
     pub fn open(path: &Path) -> Result<Self> {
         let paths = list_embedding_files(path)?;
@@ -141,6 +198,16 @@ impl NpyEmbeddingSource {
         chunk_size: usize,
         start_doc: usize,
     ) -> Result<impl Iterator<Item = Result<Vec<EmbeddingRows>>> + '_> {
+        Ok(self
+            .chunk_ranges(chunk_size, start_doc)?
+            .map(|ranges| ranges?.into_iter().map(EmbeddingRange::read_all).collect()))
+    }
+
+    pub(crate) fn chunk_ranges(
+        &self,
+        chunk_size: usize,
+        start_doc: usize,
+    ) -> Result<impl Iterator<Item = Result<Vec<EmbeddingRange>>> + '_> {
         ensure!(start_doc <= self.num_docs, "start_doc is out of range");
         ensure!(chunk_size > 0, "chunk_size must be positive");
         let file_idx = self
@@ -156,7 +223,7 @@ impl NpyEmbeddingSource {
             if failed || next_doc == self.num_docs {
                 return None;
             }
-            let mut read_chunk = || -> Result<Vec<EmbeddingRows>> {
+            let mut read_chunk = || -> Result<Vec<EmbeddingRange>> {
                 let mut blocks = Vec::new();
                 let end = next_doc.saturating_add(chunk_size).min(self.num_docs);
                 while next_doc < end {
@@ -169,8 +236,8 @@ impl NpyEmbeddingSource {
                     let data = open
                         .as_mut()
                         .unwrap()
-                        .read(local_doc, docs)
-                        .with_context(|| format!("Reading rows from {}", source.path.display()))?;
+                        .range(local_doc, docs)
+                        .with_context(|| format!("Planning rows from {}", source.path.display()))?;
                     blocks.push(data);
                     next_doc += usize::try_from(docs)?;
                     if local_doc + docs == source.num_docs {
@@ -188,7 +255,7 @@ impl NpyEmbeddingSource {
 }
 
 struct OpenEmbeddingFile {
-    file: File,
+    path: PathBuf,
     header: NpyHeader,
     doclens: File,
     doclens_header: NpyHeader,
@@ -197,9 +264,7 @@ struct OpenEmbeddingFile {
 
 impl OpenEmbeddingFile {
     fn open(source: &EmbeddingFile, doc: i64) -> Result<Self> {
-        let mut file = File::open(&source.path)?;
-        let header = NpyHeader::read(&mut file)
-            .with_context(|| format!("Reading {}", source.path.display()))?;
+        let header = NpyHeader::open(&source.path)?;
         ensure!(header.shape.len() == 2, "Embedding source rank changed");
         let mut doclens = File::open(&source.doclens_path)?;
         let doclens_header = NpyHeader::read(&mut doclens)
@@ -214,7 +279,7 @@ impl OpenEmbeddingFile {
         let prefix = doclens_header.read_integer_rows(&mut doclens, first, doc - first)?;
         let row = end_row(source.row_checkpoints[usize::try_from(block)?], &prefix)?;
         Ok(Self {
-            file,
+            path: source.path.clone(),
             header,
             doclens,
             doclens_header,
@@ -222,18 +287,20 @@ impl OpenEmbeddingFile {
         })
     }
 
-    fn read(&mut self, doc: i64, docs: i64) -> Result<EmbeddingRows> {
+    fn range(&mut self, doc: i64, docs: i64) -> Result<EmbeddingRange> {
         let doclens = self
             .doclens_header
             .read_integer_rows(&mut self.doclens, doc, docs)?;
-        let end = end_row(self.row, &doclens)?;
-        let rows = end - self.row;
-        let bytes = self.header.read_rows(&mut self.file, self.row, rows)?;
+        let start_row = self.row;
+        let end = end_row(start_row, &doclens)?;
+        let rows = end - start_row;
+        self.header.row_range(start_row, rows)?;
         self.row = end;
-        Ok(EmbeddingRows {
-            dtype: self.header.dtype,
+        Ok(EmbeddingRange {
+            path: self.path.clone(),
+            header: self.header.clone(),
+            start_row,
             shape: [rows, self.header.shape[1]],
-            bytes,
             doclens,
         })
     }
@@ -379,7 +446,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn reads_tail_of_sparse_128_gib_npy() -> Result<()> {
         use std::io::{Seek, SeekFrom};
@@ -400,6 +467,13 @@ mod tests {
         write_lengths(&path, &doclens)?;
 
         let source = NpyEmbeddingSource::open(&path)?;
+        let mut chunks = source.chunk_ranges(1, 0)?;
+        let first = chunks.next().unwrap()?;
+        assert_eq!(first[0].shape, [rows_per_document.into(), 8]);
+        let mut batches = first[0].batches(4)?;
+        assert_eq!(batches.next().unwrap()?, [0; 128]);
+        assert_eq!(batches.next().unwrap()?, [0; 128]);
+
         let chunk = source.chunks(1, 8)?.next().unwrap()?;
         assert_eq!(chunk[0].shape, [1, 8]);
         assert_eq!(chunk[0].doclens, [1]);

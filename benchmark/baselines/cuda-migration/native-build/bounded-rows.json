@@ -1,0 +1,12 @@
+{
+  "source": "One document stored in a sparse FP32 NPY file",
+  "source_bytes": 536871040,
+  "address_space_limit_bytes": 201326592,
+  "peak_rss_kib": 19168,
+  "build_seconds": 0.9772389669999484,
+  "rows": 1048576,
+  "dim": 128,
+  "num_threads": 4,
+  "compression_batch_size": 4096,
+  "compaction_partition_bytes": 8388608
+}

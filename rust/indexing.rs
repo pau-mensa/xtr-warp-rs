@@ -8,7 +8,7 @@ use crate::storage::{
     chunk::{chunk_files, discard_chunk_markers, ChunkMetadata},
     compacted::CompactedLayout,
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
-    embedding_source::{EmbeddingRows, NpyEmbeddingSource, SourceFileStamp},
+    embedding_source::{EmbeddingRange, NpyEmbeddingSource, SourceFileStamp},
     metadata::IndexMetadata,
     npy::{read_floats, write_header, Dtype},
     posting_publish::{new_stage, read_guard, stage_file, IndexWriter, MaintenanceFiles},
@@ -294,7 +294,9 @@ fn build(
     discard_chunk_markers(&checkpoint, completed..num_chunks)?;
     if completed < num_chunks {
         let mut encoder = Encoder::new(&codec, &checkpoint, options.device)?;
-        for (chunk, blocks) in (completed..num_chunks).zip(source.chunks(chunk_size, doc_offset)?) {
+        for (chunk, blocks) in
+            (completed..num_chunks).zip(source.chunk_ranges(chunk_size, doc_offset)?)
+        {
             let stats = write_chunk(
                 &checkpoint,
                 chunk,
@@ -420,7 +422,7 @@ fn ensure_empty_directory(index_path: &Path) -> Result<()> {
 fn write_chunk(
     stage: &Path,
     chunk: usize,
-    blocks: Vec<EmbeddingRows>,
+    blocks: Vec<EmbeddingRange>,
     encoder: &mut Encoder,
     codec: &IndexMetadata,
     compression_batch_size: usize,
@@ -460,15 +462,12 @@ fn write_chunk(
         pids.write_all(&i64::try_from(pid)?.to_le_bytes())?;
     }
     for block in blocks {
-        for len in block.doclens {
+        for &len in &block.doclens {
             doclens.write_all(&len.to_le_bytes())?;
         }
-        let bytes_per_batch = compression_batch_size
-            .checked_mul(codec.dim)
-            .and_then(|len| len.checked_mul(block.dtype.element_size() as usize))
-            .context("Compression batch size overflow")?;
-        for bytes in block.bytes.chunks(bytes_per_batch) {
-            let values = decode_half_values(block.dtype, bytes);
+        let dtype = block.dtype();
+        for bytes in block.batches(compression_batch_size)? {
+            let values = decode_half_values(dtype, &bytes?);
             let (batch_codes, packed) = encoder.encode(&values)?;
             for code in batch_codes {
                 codes.write_all(&code.to_le_bytes())?;
@@ -595,7 +594,7 @@ mod tests {
         let codec = IndexMetadata::load(&codec_index)?;
         let mut encoder = Encoder::new(&codec, &checkpoint, options.device)?;
         let mut offsets = (0, 0);
-        for (chunk, data) in source.chunks(2, 0)?.enumerate() {
+        for (chunk, data) in source.chunk_ranges(2, 0)?.enumerate() {
             let metadata =
                 write_chunk(&checkpoint, chunk, data?, &mut encoder, &codec, 1, offsets)?;
             offsets.0 += metadata.num_passages;

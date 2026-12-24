@@ -59,7 +59,7 @@ impl Dtype {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpyHeader {
     pub dtype: Dtype,
     pub shape: Vec<i64>,
