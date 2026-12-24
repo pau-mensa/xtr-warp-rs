@@ -4,11 +4,12 @@ use std::path::Path;
 use tch::{Device, IndexOp, Kind, Tensor};
 
 use crate::index::compact::{
-    build_partial_compacted, merge_compacted_incremental, prepare_compacted_index, prune_empty_centroids,
-    recalibrate_threshold, remove_and_merge_compacted,
+    build_partial_compacted, prepare_compacted_index, prune_empty_centroids,
+    recalibrate_threshold,
 };
 use crate::storage::npy::NpyHeader;
 use crate::storage::chunk::chunk_files;
+use crate::storage::compaction_merge::prepare_incremental_postings;
 use crate::storage::posting_publish::{ new_stage, IndexWriter, MaintenanceFiles};
 use crate::storage::tombstones::{load_tombstones, remove_tombstones};
 use crate::index::encode::{
@@ -32,7 +33,7 @@ pub fn add_to_index(
     device: Device,
     show_progress: bool,
 ) -> Result<AddResult> {
-    let _writer = IndexWriter::lock(index_path)?;
+    let writer = IndexWriter::lock(index_path)?;
     let meta = IndexMetadata::load(index_path)?;
     let next_pid = meta.next_passage_id;
 
@@ -98,21 +99,21 @@ pub fn add_to_index(
         Some(&new_pids_set),
     )?;
 
-    let stats = merge_compacted_incremental(
+    let prepared = prepare_incremental_postings(
         index_path,
+        new_stage(index_path)?,
         &partial,
+        &HashSet::new(),
         meta.num_centroids,
         residual_dim,
-        device,
     )?;
-
-    save_metadata_from_stats(
-        index_path,
+    let updated = metadata_from_stats(
         &meta,
-        &stats,
+        prepared.stats(),
         total_chunks,
         next_pid + num_new_docs as i64,
-    )?;
+    );
+    prepared.publish(&writer, Some(&updated), MaintenanceFiles::default())?;
 
     Ok(AddResult {
         new_passage_ids,
@@ -140,7 +141,7 @@ pub fn update_in_index(
         embeddings.num_docs()
     );
 
-    let _writer = IndexWriter::lock(index_path)?;
+    let writer = IndexWriter::lock(index_path)?;
     let meta = IndexMetadata::load(index_path)?;
 
     let updated_pids_set: HashSet<i64> = passage_ids.iter().copied().collect();
@@ -193,23 +194,17 @@ pub fn update_in_index(
 
     // Remove old entries for updated PIDs from compacted, then merge new ones in.
     // We do this by rebuilding: remove old PIDs + merge new data.
-    let stats = remove_and_merge_compacted(
+    let prepared = prepare_incremental_postings(
         index_path,
+        new_stage(index_path)?,
         &partial,
         &updated_pids_set,
         meta.num_centroids,
         residual_dim,
-        device,
     )?;
-
-    // next_passage_id stays the same: we're replacing, not appending
-    save_metadata_from_stats(
-        index_path,
-        &meta,
-        &stats,
-        total_chunks,
-        meta.next_passage_id,
-    )?;
+    // The watermark is unchanged because the PIDs already exist.
+    let updated = metadata_from_stats(&meta, prepared.stats(), total_chunks, meta.next_passage_id);
+    prepared.publish(&writer, Some(&updated), MaintenanceFiles::default())?;
 
     // Updated PIDs are now live; preserve tombstones for other passages.
     remove_tombstones(passage_ids.iter().copied(), index_path)?;
@@ -376,15 +371,14 @@ fn prepend_chunk_data(index_path: &Path, chunk_idx: usize, old: &ChunkData) -> R
     Ok(())
 }
 
-/// Update metadata from compaction stats.
-fn save_metadata_from_stats(
-    index_path: &Path,
+/// Derive index metadata from compaction stats.
+fn metadata_from_stats(
     meta: &IndexMetadata,
     stats: &CompactStats,
     num_chunks: usize,
     next_pid: i64,
-) -> Result<()> {
-    let updated = IndexMetadata {
+) -> IndexMetadata {
+    IndexMetadata {
         num_chunks,
         nbits: meta.nbits,
         num_partitions: meta.num_partitions,
@@ -399,8 +393,7 @@ fn save_metadata_from_stats(
         num_centroids: meta.num_centroids,
         dim: meta.dim,
         created_at: meta.created_at.clone(),
-    };
-    updated.save(index_path)
+    }
 }
 
 /// Rewrite chunk files, removing deleted and superseded passages and empty chunks.

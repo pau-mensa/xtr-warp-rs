@@ -29,10 +29,10 @@ pub struct CompactionOptions {
 }
 
 pub(crate) struct PreparedPostings {
-    stage: tempfile::TempDir,
-    stats: CompactStats,
-    centroids: i64,
-    packed_dim: i64,
+    pub(super) stage: tempfile::TempDir,
+    pub(super) stats: CompactStats,
+    pub(super) centroids: i64,
+    pub(super) packed_dim: i64,
 }
 
 impl PreparedPostings {
@@ -108,7 +108,7 @@ pub(crate) fn prepare_postings(
             chunk,
             options.num_centroids,
             None,
-            deleted,
+            |pid| deleted.contains(&pid),
             |pid| {
                 active.insert(pid);
             },
@@ -150,7 +150,7 @@ pub(crate) fn prepare_postings(
             chunk,
             options.num_centroids,
             Some(width),
-            deleted,
+            |pid| deleted.contains(&pid),
             |_| {},
             |pid, cell, residual| {
                 let ordinal = next[cell];
@@ -195,12 +195,12 @@ pub(crate) fn prepare_postings(
     })
 }
 
-fn visit_chunk(
+pub(super) fn visit_chunk(
     index_path: &Path,
     chunk: usize,
     centroids: usize,
     residual_width: Option<usize>,
-    deleted: &HashSet<i64>,
+    mut skip_pid: impl FnMut(i64) -> bool,
     mut visit_document: impl FnMut(i64),
     mut visit_row: impl FnMut(i64, usize, &[u8]) -> Result<()>,
 ) -> Result<()> {
@@ -248,7 +248,7 @@ fn visit_chunk(
     let mut code = [0; 8];
     let mut residual = vec![0; residual_width.unwrap_or(0)];
     for (pid, len) in pids.into_iter().zip(doclens) {
-        if deleted.contains(&pid) {
+        if skip_pid(pid) {
             codes.seek_relative(
                 len.checked_mul(code_width as i64)
                     .context("Code skip overflow")?,
@@ -361,7 +361,7 @@ fn scatter_partition(
     Ok((pids, residuals))
 }
 
-fn write_array(path: &Path, entries: &[usize]) -> Result<()> {
+pub(super) fn write_array(path: &Path, entries: &[usize]) -> Result<()> {
     let mut writer = BufWriter::new(File::create(path)?);
     write_header(&mut writer, Dtype::I64, &[entries.len()])?;
     for &entry in entries {

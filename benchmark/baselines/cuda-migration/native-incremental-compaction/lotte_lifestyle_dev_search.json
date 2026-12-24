@@ -1,0 +1,119 @@
+{
+  "dataset": "lotte_lifestyle_dev_search",
+  "baseline_commit": "04c214a",
+  "scope": "Compacted posting merge only, including native journal publication",
+  "environment": "CPU, four Torch threads, fresh processes, existing compacted files copied before each run",
+  "input": "100 synthetic one-token postings across 16 centroids. Updates replace PIDs 0 through 99.",
+  "metadata": {
+    "num_chunks": 11,
+    "nbits": 4,
+    "num_partitions": 65536,
+    "num_embeddings": 42572196,
+    "avg_doclen": 158.32392810523146,
+    "num_passages": 268893,
+    "next_passage_id": 268893,
+    "num_centroids": 65536,
+    "dim": 128,
+    "created_at": "2026-04-09T00:24:07.429887919+00:00"
+  },
+  "operations": {
+    "add": {
+      "runs": [
+        {
+          "mode": "legacy",
+          "seconds": 2.958512,
+          "peak_rss_kib": 8767556,
+          "rows": 42572296,
+          "passages": 268993
+        },
+        {
+          "mode": "native",
+          "seconds": 1.229551,
+          "peak_rss_kib": 36068,
+          "rows": 42572296,
+          "passages": 268993
+        }
+      ],
+      "matching_payloads": {
+        "codes": {
+          "dtype": "<i8",
+          "shape": [
+            42572296
+          ],
+          "payload_sha256": "7dbafbca6e4487ba67130e3d06b252b6d01f2e814139a3d34e82d18fd046a76b"
+        },
+        "sizes": {
+          "dtype": "<i8",
+          "shape": [
+            65536
+          ],
+          "payload_sha256": "bbbe263aa338ec7a6c0a2bce47fe7980c5e9df7bb697321e10b13803e3528880"
+        },
+        "offsets": {
+          "dtype": "<i8",
+          "shape": [
+            65537
+          ],
+          "payload_sha256": "964eb4d1675ec1a388f77035dbdb12a1c9594dcfbd3863c5cf8d90c53bc29773"
+        },
+        "residuals": {
+          "dtype": "|u1",
+          "shape": [
+            42572296,
+            64
+          ],
+          "payload_sha256": "edfe1af26307bd06ba6c1f9653a2c8206f68435f71ae22624725124446d71fe9"
+        }
+      }
+    },
+    "update": {
+      "runs": [
+        {
+          "mode": "native",
+          "seconds": 2.016555,
+          "peak_rss_kib": 36068,
+          "rows": 42556393,
+          "passages": 268893
+        },
+        {
+          "mode": "legacy",
+          "seconds": 3.534796,
+          "peak_rss_kib": 9430400,
+          "rows": 42556393,
+          "passages": 268893
+        }
+      ],
+      "matching_payloads": {
+        "codes": {
+          "dtype": "<i8",
+          "shape": [
+            42556393
+          ],
+          "payload_sha256": "1ee249e936f21bd32852238197fed268bb021bac090d200e7243b716e85d1bc2"
+        },
+        "sizes": {
+          "dtype": "<i8",
+          "shape": [
+            65536
+          ],
+          "payload_sha256": "15768b068d8f9975bc320d6d4675a24bf0c6ea5a62a5fb95e8ba1a0f0b55afd2"
+        },
+        "offsets": {
+          "dtype": "<i8",
+          "shape": [
+            65537
+          ],
+          "payload_sha256": "14417798857917a26abcbbf433541814a45944a9043c7d4b4420248e2ffd67af"
+        },
+        "residuals": {
+          "dtype": "|u1",
+          "shape": [
+            42556393,
+            64
+          ],
+          "payload_sha256": "2e5a122ffc4dbc0c929317785fcd36e85be8b5e1694678d392a7313caad3a56b"
+        }
+      }
+    }
+  }
+}

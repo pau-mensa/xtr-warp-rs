@@ -7,33 +7,10 @@ use crate::storage::compaction::{
     prepare_postings, CompactionOptions, PreparedPostings, DEFAULT_PARTITION_BYTES,
 };
 use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
-use crate::storage::compacted::invalidate_repacked_residuals;
+use crate::storage::compaction_merge::merge_postings;
+pub use crate::storage::compaction_merge::{build_partial_compacted, PartialCompacted};
 use crate::utils::maybe_progress;
 use crate::utils::types::CompactStats;
-
-/// Per-centroid data built from a subset of chunks (used by incremental merge).
-pub struct PartialCompacted {
-    /// Passage IDs per centroid (sorted within each centroid).
-    pub centroid_pids: Vec<Vec<i64>>,
-    /// Flattened residual bytes per centroid.
-    pub centroid_residuals: Vec<Vec<u8>>,
-    /// Number of embeddings per centroid.
-    pub centroid_counts: Vec<i64>,
-    /// Total active passage count across these chunks.
-    pub num_active_passages: usize,
-    /// Total embedding count across these chunks.
-    pub total_embeddings: i64,
-}
-
-/// Count the number of unique passage IDs in a compacted PID tensor.
-fn count_unique_pids(pids: &Tensor) -> Result<usize> {
-    let pids_vec: Vec<i64> = pids
-        .to_device(Device::Cpu)
-        .to_kind(Kind::Int64)
-        .try_into()?;
-    let unique: HashSet<i64> = pids_vec.into_iter().collect();
-    Ok(unique.len())
-}
 
 /// Compact all chunks into the compacted layout, excluding tombstoned passage IDs.
 ///
@@ -86,86 +63,7 @@ pub(super) fn prepare_compacted_index(
     result
 }
 
-/// Build per-centroid data from a range of chunks.
-///
-/// Only processes chunks `[start_chunk, end_chunk)`, skipping any
-/// tombstoned passage IDs.  When `include_only_pids` is `Some`, only
-/// embeddings whose passage ID is in the set are included (used when
-/// coalescing to avoid double-counting old data in a merged chunk).
-pub fn build_partial_compacted(
-    index_path: &Path,
-    start_chunk: usize,
-    end_chunk: usize,
-    num_centroids: usize,
-    residual_dim: usize,
-    deleted_pids: &HashSet<i64>,
-    include_only_pids: Option<&HashSet<i64>>,
-) -> Result<PartialCompacted> {
-    let mut centroid_pids: Vec<Vec<i64>> = vec![Vec::new(); num_centroids];
-    let mut centroid_residuals: Vec<Vec<u8>> = vec![Vec::new(); num_centroids];
-    let mut centroid_counts = vec![0i64; num_centroids];
-    let mut active_pids_set: HashSet<i64> = HashSet::new();
-    let mut total_embeddings: i64 = 0;
-
-    for chunk_idx in start_chunk..end_chunk {
-        let codes = Tensor::read_npy(index_path.join(format!("{}.codes.npy", chunk_idx)))?
-            .to_device(Device::Cpu)
-            .to_kind(Kind::Int64);
-        let residuals = Tensor::read_npy(index_path.join(format!("{}.residuals.npy", chunk_idx)))?
-            .to_device(Device::Cpu);
-        let doclens = Tensor::read_npy(index_path.join(format!("doclens.{}.npy", chunk_idx)))?
-            .to_device(Device::Cpu)
-            .to_kind(Kind::Int64);
-        let doclens_vec: Vec<i64> = doclens.try_into()?;
-
-        let pids_vec: Vec<i64> =
-            Tensor::read_npy(index_path.join(format!("{}.passage_ids.npy", chunk_idx)))?
-                .to_device(Device::Cpu)
-                .to_kind(Kind::Int64)
-                .try_into()?;
-
-        let codes_vec: Vec<i64> = codes.try_into()?;
-        // Get residuals as raw bytes — flatten [total_embs, residual_dim] -> [total_embs * residual_dim]
-        let res_flat: Vec<u8> =
-            Vec::<u8>::try_from(residuals.to_kind(Kind::Uint8).contiguous().flatten(0, -1))?;
-
-        let mut emb_offset = 0usize;
-        for (doc_idx, &doc_len) in doclens_vec.iter().enumerate() {
-            let pid = pids_vec[doc_idx];
-            let skip = deleted_pids.contains(&pid)
-                || include_only_pids.map_or(false, |set| !set.contains(&pid));
-            if skip {
-                emb_offset += doc_len as usize;
-                continue;
-            }
-            active_pids_set.insert(pid);
-            for _ in 0..doc_len as usize {
-                let centroid_id = codes_vec[emb_offset] as usize;
-                centroid_pids[centroid_id].push(pid);
-                let byte_start = emb_offset * residual_dim;
-                let byte_end = byte_start + residual_dim;
-                centroid_residuals[centroid_id].extend_from_slice(&res_flat[byte_start..byte_end]);
-                centroid_counts[centroid_id] += 1;
-                total_embeddings += 1;
-                emb_offset += 1;
-            }
-        }
-    }
-
-    Ok(PartialCompacted {
-        centroid_pids,
-        centroid_residuals,
-        centroid_counts,
-        num_active_passages: active_pids_set.len(),
-        total_embeddings,
-    })
-}
-
-/// Incrementally merge new data into existing compacted structures.
-///
-/// For centroids that are untouched (no new data), copies contiguous ranges
-/// from the old compacted arrays.  For modified centroids, copies old data
-/// and appends new data.
+/// Append newly encoded postings to each centroid.
 pub fn merge_compacted_incremental(
     index_path: &Path,
     partial: &PartialCompacted,
@@ -173,259 +71,21 @@ pub fn merge_compacted_incremental(
     residual_dim: usize,
     device: Device,
 ) -> Result<CompactStats> {
-    // Load existing compacted structures
-    let old_sizes_path = index_path.join("sizes.compacted.npy");
-    let old_sizes_tensor = Tensor::read_npy(&old_sizes_path)?
-        .to_device(Device::Cpu)
-        .to_kind(Kind::Int64);
-    let old_sizes: Vec<i64> = old_sizes_tensor.try_into()?;
-
-    let old_pids = Tensor::read_npy(index_path.join("codes.compacted.npy"))?
-        .to_device(device)
-        .to_kind(Kind::Int64);
-    let old_residuals =
-        Tensor::read_npy(index_path.join("residuals.compacted.npy"))?.to_device(device);
-
-    // Compute old offsets
-    let mut old_offsets = vec![0i64; num_centroids + 1];
-    for i in 0..num_centroids {
-        old_offsets[i + 1] = old_offsets[i] + old_sizes[i];
-    }
-    let _old_total = old_offsets[num_centroids];
-
-    // Compute new sizes and offsets
-    let new_sizes: Vec<i64> = old_sizes
-        .iter()
-        .zip(&partial.centroid_counts)
-        .map(|(&o, &n)| o + n)
-        .collect();
-
-    let mut new_offsets = vec![0i64; num_centroids + 1];
-    for i in 0..num_centroids {
-        new_offsets[i + 1] = new_offsets[i] + new_sizes[i];
-    }
-    let new_total = new_offsets[num_centroids];
-
-    // Allocate new compacted arrays
-    let new_pids = Tensor::zeros(&[new_total], (Kind::Int64, device));
-    let new_residuals = Tensor::zeros(&[new_total, residual_dim as i64], (Kind::Uint8, device));
-
-    // Walk centroids and merge
-    let mut c = 0usize;
-    while c < num_centroids {
-        if partial.centroid_counts[c] == 0 {
-            // Fast path: find contiguous range of unchanged centroids
-            let range_start = c;
-            while c < num_centroids && partial.centroid_counts[c] == 0 {
-                c += 1;
-            }
-            // Copy entire contiguous slice at once
-            let old_start = old_offsets[range_start];
-            let old_len = old_offsets[c] - old_start;
-            let dst_start = new_offsets[range_start];
-            if old_len > 0 {
-                new_pids
-                    .narrow(0, dst_start, old_len)
-                    .copy_(&old_pids.narrow(0, old_start, old_len));
-                new_residuals
-                    .narrow(0, dst_start, old_len)
-                    .copy_(&old_residuals.narrow(0, old_start, old_len));
-            }
-        } else {
-            // Modified partition: copy old data + append new
-            let old_start = old_offsets[c];
-            let old_count = old_sizes[c];
-            let dst_start = new_offsets[c];
-
-            if old_count > 0 {
-                new_pids
-                    .narrow(0, dst_start, old_count)
-                    .copy_(&old_pids.narrow(0, old_start, old_count));
-                new_residuals
-                    .narrow(0, dst_start, old_count)
-                    .copy_(&old_residuals.narrow(0, old_start, old_count));
-            }
-
-            // Append new data
-            let new_count = partial.centroid_counts[c];
-            let append_start = dst_start + old_count;
-
-            let pids_tensor = Tensor::from_slice(&partial.centroid_pids[c]).to_device(device);
-            new_pids
-                .narrow(0, append_start, new_count)
-                .copy_(&pids_tensor);
-
-            let res_tensor = Tensor::from_slice(&partial.centroid_residuals[c])
-                .to_device(device)
-                .reshape([new_count, residual_dim as i64]);
-            new_residuals
-                .narrow(0, append_start, new_count)
-                .copy_(&res_tensor);
-
-            c += 1;
-        }
-    }
-
-    // Write compacted files
-    invalidate_repacked_residuals(index_path)?;
-    let new_sizes_tensor = Tensor::from_slice(&new_sizes);
-    new_sizes_tensor.write_npy(index_path.join("sizes.compacted.npy"))?;
-
-    new_pids
-        .to_device(Device::Cpu)
-        .write_npy(index_path.join("codes.compacted.npy"))?;
-    new_residuals
-        .to_device(Device::Cpu)
-        .write_npy(index_path.join("residuals.compacted.npy"))?;
-
-    let new_offsets_tensor = Tensor::from_slice(&new_offsets).to_device(device);
-    new_offsets_tensor
-        .to_device(Device::Cpu)
-        .write_npy(index_path.join("offsets.compacted.npy"))?;
-
-    let num_active_passages = count_unique_pids(&new_pids)?;
-
-    Ok(CompactStats {
-        total_embeddings: new_total,
-        num_active_passages,
-    })
+    remove_and_merge_compacted(
+        index_path, partial, &HashSet::new(), num_centroids, residual_dim, device,
+    )
 }
 
-/// Remove entries for specific PIDs from the existing compacted structures,
-/// then merge new data in. Used by `update_in_index` to avoid a full recompaction.
-///
-/// Cost: O(existing_compacted + new_embeddings) — reads old compacted once,
-/// filters, appends new data. Much cheaper than re-scanning all chunks.
+/// Remove postings for the supplied PIDs, then append newly encoded postings.
 pub fn remove_and_merge_compacted(
     index_path: &Path,
     partial: &PartialCompacted,
     pids_to_remove: &HashSet<i64>,
     num_centroids: usize,
     residual_dim: usize,
-    device: Device,
+    _device: Device,
 ) -> Result<CompactStats> {
-    let old_sizes_tensor = Tensor::read_npy(index_path.join("sizes.compacted.npy"))?
-        .to_device(Device::Cpu)
-        .to_kind(Kind::Int64);
-    let old_sizes: Vec<i64> = old_sizes_tensor.try_into()?;
-
-    let old_pids = Tensor::read_npy(index_path.join("codes.compacted.npy"))?
-        .to_device(device)
-        .to_kind(Kind::Int64);
-    let old_residuals =
-        Tensor::read_npy(index_path.join("residuals.compacted.npy"))?.to_device(device);
-
-    let mut old_offsets = vec![0i64; num_centroids + 1];
-    for i in 0..num_centroids {
-        old_offsets[i + 1] = old_offsets[i] + old_sizes[i];
-    }
-
-    // Single pass over old PIDs: build global keep_indices and per-centroid filtered sizes
-    let old_pids_vec: Vec<i64> = old_pids.to_device(Device::Cpu).try_into()?;
-
-    let mut keep_indices: Vec<i64> = Vec::with_capacity(old_pids_vec.len());
-    let mut filtered_sizes = vec![0i64; num_centroids];
-    for c in 0..num_centroids {
-        let start = old_offsets[c] as usize;
-        let end = old_offsets[c + 1] as usize;
-        for (local_i, &pid) in old_pids_vec[start..end].iter().enumerate() {
-            if !pids_to_remove.contains(&pid) {
-                keep_indices.push((start + local_i) as i64);
-                filtered_sizes[c] += 1;
-            }
-        }
-    }
-
-    // Two index_select calls for all kept entries (instead of per-centroid)
-    let kept_pids;
-    let kept_residuals;
-    if !keep_indices.is_empty() {
-        let keep_tensor = Tensor::from_slice(&keep_indices).to_device(device);
-        kept_pids = old_pids.index_select(0, &keep_tensor);
-        kept_residuals = old_residuals.index_select(0, &keep_tensor);
-    } else {
-        kept_pids = Tensor::zeros(&[0], (Kind::Int64, device));
-        kept_residuals = Tensor::zeros(&[0, residual_dim as i64], (Kind::Uint8, device));
-    }
-    drop(old_pids);
-    drop(old_residuals);
-
-    // Compute new sizes and offsets (filtered old + new from partial)
-    let new_sizes: Vec<i64> = filtered_sizes
-        .iter()
-        .zip(&partial.centroid_counts)
-        .map(|(&f, &n)| f + n)
-        .collect();
-
-    let mut new_offsets = vec![0i64; num_centroids + 1];
-    for i in 0..num_centroids {
-        new_offsets[i + 1] = new_offsets[i] + new_sizes[i];
-    }
-    let new_total = new_offsets[num_centroids];
-
-    let new_pids = Tensor::zeros(&[new_total], (Kind::Int64, device));
-    let new_residuals = Tensor::zeros(&[new_total, residual_dim as i64], (Kind::Uint8, device));
-
-    // Copy filtered old data — already in centroid order since keep_indices
-    // were built in centroid order. Then append new data per centroid.
-    let mut filtered_offsets = vec![0i64; num_centroids + 1];
-    for i in 0..num_centroids {
-        filtered_offsets[i + 1] = filtered_offsets[i] + filtered_sizes[i];
-    }
-
-    for c in 0..num_centroids {
-        let dst_start = new_offsets[c];
-
-        // Copy filtered old entries for this centroid
-        let filt_count = filtered_sizes[c];
-        if filt_count > 0 {
-            let src_start = filtered_offsets[c];
-            new_pids
-                .narrow(0, dst_start, filt_count)
-                .copy_(&kept_pids.narrow(0, src_start, filt_count));
-            new_residuals
-                .narrow(0, dst_start, filt_count)
-                .copy_(&kept_residuals.narrow(0, src_start, filt_count));
-        }
-
-        // Append new data from partial
-        let new_count = partial.centroid_counts[c];
-        if new_count > 0 {
-            let append_start = dst_start + filt_count;
-
-            let pids_tensor = Tensor::from_slice(&partial.centroid_pids[c]).to_device(device);
-            new_pids
-                .narrow(0, append_start, new_count)
-                .copy_(&pids_tensor);
-
-            let res_tensor = Tensor::from_slice(&partial.centroid_residuals[c])
-                .to_device(device)
-                .reshape([new_count, residual_dim as i64]);
-            new_residuals
-                .narrow(0, append_start, new_count)
-                .copy_(&res_tensor);
-        }
-    }
-
-    // Write compacted files
-    invalidate_repacked_residuals(index_path)?;
-    Tensor::from_slice(&new_sizes).write_npy(index_path.join("sizes.compacted.npy"))?;
-    new_pids
-        .to_device(Device::Cpu)
-        .write_npy(index_path.join("codes.compacted.npy"))?;
-    new_residuals
-        .to_device(Device::Cpu)
-        .write_npy(index_path.join("residuals.compacted.npy"))?;
-    Tensor::from_slice(&new_offsets)
-        .to_device(Device::Cpu)
-        .write_npy(index_path.join("offsets.compacted.npy"))?;
-
-    let num_active_passages = count_unique_pids(&new_pids)?;
-
-    Ok(CompactStats {
-        total_embeddings: new_total,
-        num_active_passages,
-    })
+    merge_postings(index_path, partial, pids_to_remove, num_centroids, residual_dim)
 }
 
 /// Remove centroids with zero embeddings from the codebook and chunk files.

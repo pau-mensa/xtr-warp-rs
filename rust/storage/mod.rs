@@ -1,6 +1,7 @@
 pub(crate) mod chunk;
 pub mod compacted;
 pub mod compaction;
+pub mod compaction_merge;
 pub mod embedding_source;
 pub mod metadata;
 pub mod npy;
