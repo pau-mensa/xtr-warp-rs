@@ -204,6 +204,11 @@ each CUDA device. The workspace estimate uses two batches of sixteen
 64-token queries with four probes per token. Actual search memory varies
 with the request and its selected posting lists.
 
+CUDA search treats the requested batch size and stream count as upper bounds.
+Its default dense score tile target is 128 MiB, configurable with
+`XTR_WARP_CUDA_SCORE_TILE_BYTES`. A query whose score matrix exceeds the
+target runs in its own batch.
+
 The table below compares pure CUDA against a 10/90 GPU/CPU shard. Sharded mode trades roughly **40% of CUDA's QPS** for a substantial cut in peak GPU memory — and is still **8-23× faster than fast-plaid CUDA** on every dataset.
 
 | Dataset (Size) | Peak GPU CUDA (GB) | Peak GPU Sharded (GB) | QPS CUDA | QPS Sharded |

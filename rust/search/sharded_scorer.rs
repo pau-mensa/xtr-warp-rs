@@ -434,6 +434,18 @@ fn native_wave_rows() -> Result<u64> {
     Ok(rows)
 }
 
+const DEFAULT_CUDA_SCORE_TILE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn cuda_score_tile_bytes() -> Result<u64> {
+    let bytes = match std::env::var("XTR_WARP_CUDA_SCORE_TILE_BYTES") {
+        Ok(value) => value.parse::<u64>()?,
+        Err(std::env::VarError::NotPresent) => DEFAULT_CUDA_SCORE_TILE_BYTES,
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(bytes > 0, "XTR_WARP_CUDA_SCORE_TILE_BYTES must be positive");
+    Ok(bytes)
+}
+
 /// Scorer for sharded indices. For single-shard indices, queries flow through
 /// centroid selection, decompression and merging with no shard assembly.
 /// For multi-shard, `rank_multi_shard` pipelines two batches: while batch N's
@@ -478,6 +490,31 @@ pub struct ShardedScorer {
 unsafe impl Sync for ShardedScorer {}
 
 impl ShardedScorer {
+    pub(crate) fn new_for_request(
+        index: &Arc<ShardedIndex>,
+        mut config: SearchConfig,
+        query_count: i64,
+        token_count: i64,
+    ) -> Result<Self> {
+        if index.shared.scoring_device.is_cuda() && config.batch_size > 0 {
+            let bytes_per_query = (index.shared.metadata.num_centroids as u64)
+                .saturating_mul(token_count as u64)
+                .saturating_mul(4)
+                .max(1);
+            // A longer query runs alone to keep its complete token set
+            // and the same selection and merge semantics.
+            let limit = (cuda_score_tile_bytes()? / bytes_per_query).max(1);
+            let limit = limit.min(query_count.max(1) as u64) as i64;
+            config.batch_size = config.batch_size.min(limit);
+            #[cfg(xtr_has_cuda_shim)]
+            {
+                let lanes = config.cuda_streams.unwrap_or(DEFAULT_MERGER_STREAMS);
+                config.cuda_streams = Some(lanes.min(config.batch_size as usize));
+            }
+        }
+        Self::new(index, config)
+    }
+
     pub fn new(index: &Arc<ShardedIndex>, mut config: SearchConfig) -> Result<Self> {
         let shared = &index.shared;
         let num_centroids = shared.metadata.num_centroids as u32;

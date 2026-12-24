@@ -72,6 +72,14 @@ def test_native_cuda_matches_torch(tmp_path, monkeypatch, dim, nbits):
                     # The retained merger subtracts global FP32 prefixes;
                     # tiny residual-score differences can grow during that reduction.
                     assert dict(a) == pytest.approx(dict(b), abs=1e-4)
+                if subset is None:
+                    with monkeypatch.context() as patch:
+                        patch.setenv("XTR_WARP_CUDA_SCORE_TILE_BYTES", "1")
+                        bounded = idx.search(
+                            queries, subset=subset, cuda_streams=streams, **options
+                        )
+                    for a, b in zip(bounded, actual, strict=True):
+                        assert dict(a) == pytest.approx(dict(b), abs=1e-4)
         finally:
             idx.free()
 

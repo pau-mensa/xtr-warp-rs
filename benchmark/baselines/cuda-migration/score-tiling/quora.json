@@ -1,0 +1,115 @@
+{
+  "dataset": "quora",
+  "query_shape": [
+    64,
+    32,
+    96
+  ],
+  "search_options": {
+    "top_k": 10,
+    "nprobe": 4,
+    "bound": 128,
+    "batch_size": 64,
+    "num_threads": 4,
+    "t_prime": 8000,
+    "cuda_streams": 0,
+    "show_progress": false
+  },
+  "runs": [
+    {
+      "placement": "cuda:0",
+      "score_tile_target_bytes": 1099511627776,
+      "allocated_peak_above_start_bytes": 282333184,
+      "seconds": 0.31948979700018754,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": "cuda:0",
+      "score_tile_target_bytes": 134217728,
+      "allocated_peak_above_start_bytes": 139595776,
+      "seconds": 0.06464694199985388,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": "cuda:0",
+      "score_tile_target_bytes": 33554432,
+      "allocated_peak_above_start_bytes": 38932480,
+      "seconds": 0.0685063299997637,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": "cuda:0",
+      "score_tile_target_bytes": 134217728,
+      "allocated_peak_above_start_bytes": 139595776,
+      "seconds": 0.06657475099973453,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": "cuda:0",
+      "score_tile_target_bytes": 1099511627776,
+      "allocated_peak_above_start_bytes": 273813504,
+      "seconds": 0.06437153999968359,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": {
+        "cuda:0": 0.5,
+        "cpu": 0.5
+      },
+      "score_tile_target_bytes": 1099511627776,
+      "allocated_peak_above_start_bytes": 269825024,
+      "seconds": 0.08485407699981806,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": {
+        "cuda:0": 0.5,
+        "cpu": 0.5
+      },
+      "score_tile_target_bytes": 134217728,
+      "allocated_peak_above_start_bytes": 135607296,
+      "seconds": 0.08177796799964199,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": {
+        "cuda:0": 0.5,
+        "cpu": 0.5
+      },
+      "score_tile_target_bytes": 33554432,
+      "allocated_peak_above_start_bytes": 38961664,
+      "seconds": 0.09207380599991666,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": {
+        "cuda:0": 0.5,
+        "cpu": 0.5
+      },
+      "score_tile_target_bytes": 134217728,
+      "allocated_peak_above_start_bytes": 135607296,
+      "seconds": 0.07451584799991906,
+      "max_score_delta": 0.0
+    },
+    {
+      "placement": {
+        "cuda:0": 0.5,
+        "cpu": 0.5
+      },
+      "score_tile_target_bytes": 1099511627776,
+      "allocated_peak_above_start_bytes": 269825024,
+      "seconds": 0.07771494799999346,
+      "max_score_delta": 0.0
+    }
+  ],
+  "parent": "8269176",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "memory_measurement": "Torch CUDA peak allocated bytes above the loaded index baseline",
+  "adapter_features": {
+    "native_selector": true,
+    "native_residuals": true,
+    "native_merger": true,
+    "native_batch": false,
+    "native_shard_assembly": false
+  }
+}

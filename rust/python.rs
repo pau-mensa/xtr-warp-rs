@@ -480,11 +480,13 @@ impl ShardedSearcher {
             )));
         }
 
-        let scorer = ShardedScorer::new(
+        let scorer = ShardedScorer::new_for_request(
             self.sharded_index
                 .as_ref()
                 .ok_or_else(|| PyRuntimeError::new_err("Index not loaded. Call load() first."))?,
             search_config.clone(),
+            shape[0],
+            shape[1],
         )
         .map_err(|e| PyRuntimeError::new_err(format!("Failed to create scorer: {}", e)))?;
 
