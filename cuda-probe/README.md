@@ -37,6 +37,19 @@ snapshot without loading the postings. Reload the searcher to use that
 snapshot or apply the same IDs to the loaded instance with
 `update_tombstones(passage_ids)`.
 
+Use `build_from_codec` to build a new index from the same NPY files and
+`.doclens.npy` sidecars used by the legacy package. Supply an existing index
+for its saved centroids and quantization parameters. The output uses the
+standard chunk and compacted file formats, and can be loaded by either
+package. The CUDA wheel also accepts `device="cuda:0"`.
+
+```python
+from xtr_warp_cuda_probe import CpuSearcher, build_from_codec
+
+build_from_codec("embeddings/", ".indices/quora", "new-index/", num_threads=4)
+searcher = CpuSearcher("new-index/")
+```
+
 For the CPU centroid experiment, pass `centroid_layout="panels"` at load
 time. It prepares 64-centroid FP32 panels, uses AVX-512F when supported, and
 has a portable fallback. The contiguous row layout is the default.

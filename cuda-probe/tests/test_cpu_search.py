@@ -3,12 +3,13 @@
 # ruff: noqa: PT009, PT027
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
-from xtr_warp_cuda_probe import CpuSearcher, delete_passages
+from xtr_warp_cuda_probe import CpuSearcher, build_from_codec, delete_passages
 
 
 class CpuDLPackSource:
@@ -30,6 +31,113 @@ class CpuDLPackSource:
 
 class CpuSearchTests(unittest.TestCase):
     """Exercise native retrieval against explicit decoded embeddings."""
+
+    def test_frozen_codec_build(self):
+        """Create and load a native index from NPY embeddings and a frozen codec."""
+        devices = ["cpu"]
+        if os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1":
+            devices.append("cuda:0")
+
+        for nbits in (2, 4):
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = root / "embeddings"
+                source.mkdir()
+                codec = root / "codec"
+                codec.mkdir()
+                centroids = np.eye(8, dtype=np.float16)[:2]
+                embeddings = np.array(
+                    [
+                        [1.0, 0.125],
+                        [0.125, 1.0],
+                        [1.0, 0.25],
+                        [0.0, 1.0],
+                        [1.0, -0.5],
+                        [0.125, 1.0],
+                    ],
+                    dtype=np.float32,
+                )
+                embeddings = np.pad(embeddings, ((0, 0), (0, 6)))
+                np.save(source / "rows_2.npy", embeddings[:3].astype(np.float16))
+                np.save(source / "rows_2.doclens.npy", np.array([3, 0], np.int32))
+                np.save(source / "rows_10.npy", embeddings[3:])
+                np.save(source / "rows_10.doclens.npy", np.array([2, 1], np.int64))
+                cutoffs = np.linspace(-0.5, 0.5, (1 << nbits) - 1, dtype=np.float32)
+                np.save(codec / "centroids.npy", centroids)
+                np.save(codec / "bucket_cutoffs.npy", cutoffs)
+                np.save(codec / "bucket_weights.npy", np.zeros(1 << nbits, np.float32))
+                np.save(codec / "avg_residual.npy", np.zeros(8, np.float32))
+                np.save(codec / "cluster_threshold.npy", np.float32(0.5))
+                (codec / "metadata.json").write_text(
+                    json.dumps(
+                        {
+                            "num_chunks": 0,
+                            "nbits": nbits,
+                            "num_partitions": 2,
+                            "num_embeddings": 0,
+                            "avg_doclen": 0.0,
+                            "num_passages": 0,
+                            "next_passage_id": 0,
+                            "num_centroids": 2,
+                            "dim": 8,
+                            "created_at": "",
+                        }
+                    )
+                )
+
+                embeddings = embeddings.astype(np.float16)
+                scores = embeddings.astype(np.float32) @ centroids.T.astype(np.float32)
+                codes = scores.astype(np.float16).argmax(axis=1)
+                residuals = embeddings - centroids[codes]
+                buckets = np.searchsorted(cutoffs, residuals, side="left")
+                packed = np.packbits(
+                    ((buckets[..., None] >> np.arange(nbits)) & 1).reshape(
+                        len(codes), -1
+                    ),
+                    axis=1,
+                )
+                order = np.argsort(codes, kind="stable")
+                pids = np.repeat(np.arange(4), [3, 0, 2, 1])
+                for device in devices:
+                    output = root / device.replace(":", "_")
+                    build_from_codec(
+                        source,
+                        codec,
+                        output,
+                        device=device,
+                        num_threads=2,
+                        indexing_chunk_size=3,
+                        compression_batch_size=2,
+                    )
+                    metadata = json.loads((output / "metadata.json").read_text())
+                    self.assertEqual(
+                        [
+                            metadata[k]
+                            for k in (
+                                "num_chunks",
+                                "num_passages",
+                                "num_embeddings",
+                                "next_passage_id",
+                            )
+                        ],
+                        [2, 4, 6, 4],
+                    )
+                    np.testing.assert_array_equal(
+                        np.load(output / "doclens.0.npy"), [3, 0, 2]
+                    )
+                    np.testing.assert_array_equal(
+                        np.load(output / "codes.compacted.npy"), pids[order]
+                    )
+                    np.testing.assert_array_equal(
+                        np.load(output / "residuals.compacted.npy"), packed[order]
+                    )
+                    searcher = CpuSearcher(output)
+                    results = searcher.search(np.eye(8, dtype=np.float32)[:1], 1)
+                    self.assertEqual(results, [[(0, 1.0)]])
+                    with self.assertRaisesRegex(
+                        RuntimeError, "Output index directory already contains"
+                    ):
+                        build_from_codec(source, codec, output, device=device)
 
     def test_persistent_deletes(self):
         """A reloaded CPU searcher reads the native writer's int64 snapshot."""

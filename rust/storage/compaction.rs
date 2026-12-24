@@ -36,7 +36,6 @@ pub(crate) struct PreparedPostings {
 }
 
 impl PreparedPostings {
-    #[cfg(feature = "legacy-torch")]
     pub(crate) fn stats(&self) -> &CompactStats {
         &self.stats
     }

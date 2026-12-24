@@ -4,13 +4,12 @@ use super::dense::{CentroidLayout, CentroidTable};
 use crate::storage::{
     compacted::CompactedLayout,
     metadata::IndexMetadata,
-    npy::{Dtype, NpyHeader},
+    npy::{read_floats, read_payload, Dtype},
     tombstones::load_tombstones,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -126,51 +125,11 @@ impl CpuIndex {
     }
 }
 
-fn read_payload(path: &Path) -> Result<(NpyHeader, Vec<u8>)> {
-    let mut file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
-    let header = NpyHeader::read(&mut file)?;
-    let bytes = header.read_rows(
-        &mut file,
-        0,
-        *header.shape.first().context("Expected an array")?,
-    )?;
-    Ok((header, bytes))
-}
-
-fn read_floats(path: &Path, shape: &[i64]) -> Result<Vec<f32>> {
-    let (header, bytes) = read_payload(path)?;
-    ensure!(
-        header.shape == shape,
-        "Array layout changed during load: {}",
-        path.display()
-    );
-    let values = match header.dtype {
-        Dtype::F16 => bytes
-            .chunks_exact(2)
-            .map(|row| half::f16::from_bits(u16::from_ne_bytes(row.try_into().unwrap())).to_f32())
-            .collect::<Vec<_>>(),
-        Dtype::F32 => bytes
-            .chunks_exact(4)
-            .map(|row| f32::from_ne_bytes(row.try_into().unwrap()))
-            .collect(),
-        Dtype::F64 => bytes
-            .chunks_exact(8)
-            .map(|row| f64::from_ne_bytes(row.try_into().unwrap()) as f32)
-            .collect(),
-        _ => anyhow::bail!("Expected floating-point dtype: {}", path.display()),
-    };
-    ensure!(
-        values.iter().all(|v| v.is_finite()),
-        "Non-finite index values: {}",
-        path.display()
-    );
-    Ok(values)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{backend::cpu::search::CpuSearchOptions, storage::npy::write_header};
+    use std::fs::File;
     use std::io::Write;
 
     #[test]

@@ -4,7 +4,47 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use xtr_warp_rs::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
+use xtr_warp_rs::indexing::{self, BuildDevice, FrozenBuildOptions};
 use xtr_warp_rs::storage::tombstones::delete_from_index;
+
+/// Build a new index from NPY rows and a saved residual codec.
+#[pyfunction]
+#[pyo3(signature = (embeddings_path, codec_index, index_path, device="cpu",
+    num_threads=1, indexing_chunk_size=256, compression_batch_size=32768))]
+pub(super) fn build_from_codec(
+    py: Python<'_>,
+    embeddings_path: PathBuf,
+    codec_index: PathBuf,
+    index_path: PathBuf,
+    device: &str,
+    num_threads: usize,
+    indexing_chunk_size: usize,
+    compression_batch_size: usize,
+) -> PyResult<()> {
+    let device = match device {
+        "cpu" => BuildDevice::Cpu { num_threads },
+        #[cfg(feature = "cuda")]
+        "cuda" => BuildDevice::Cuda { ordinal: 0 },
+        #[cfg(feature = "cuda")]
+        _ if device.starts_with("cuda:") => BuildDevice::Cuda {
+            ordinal: device["cuda:".len()..]
+                .parse()
+                .map_err(|_| PyValueError::new_err("Invalid CUDA device ordinal"))?,
+        },
+        _ => return Err(PyValueError::new_err("Unsupported index build device")),
+    };
+    let options = FrozenBuildOptions {
+        device,
+        indexing_chunk_size,
+        compression_batch_size,
+        ..FrozenBuildOptions::default()
+    };
+    py.allow_threads(move || {
+        indexing::build_from_codec(&embeddings_path, &codec_index, &index_path, &options)
+    })
+    .map(|_| ())
+    .map_err(runtime_error)
+}
 
 /// Persist a deletion without loading the index or any tensor runtime.
 #[pyfunction]

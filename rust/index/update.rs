@@ -271,6 +271,7 @@ pub fn compact_standalone(index_path: &Path, device: Device, show_progress: bool
         incremental_start: None,
         centroids: pruned_centroids.is_some(),
         codec_stats,
+        ..MaintenanceFiles::default()
     })?;
     remove_tombstones(tombstones, index_path)?;
 

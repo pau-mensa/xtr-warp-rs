@@ -1,6 +1,7 @@
 //! XTR-WARP search and indexing primitives.
 
 pub mod backend;
+pub mod indexing;
 pub mod storage;
 
 #[cfg(feature = "legacy-torch")]

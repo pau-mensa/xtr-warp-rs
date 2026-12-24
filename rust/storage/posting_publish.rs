@@ -100,6 +100,8 @@ pub(crate) struct MaintenanceFiles {
     pub(crate) incremental_start: Option<usize>,
     pub(crate) centroids: bool,
     pub(crate) codec_stats: bool,
+    #[serde(default)]
+    pub(crate) publish_codec: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,7 +188,8 @@ impl PendingPublication {
                 || (self.maintenance.previous_chunks.is_none()
                     && self.maintenance.incremental_start.is_none()
                     && !self.maintenance.centroids
-                    && !self.maintenance.codec_stats),
+                    && !self.maintenance.codec_stats
+                    && !self.maintenance.publish_codec),
             "Maintenance publication requires index metadata"
         );
         let file = |name: &str| -> Result<PathBuf> {
@@ -249,6 +252,11 @@ impl PendingPublication {
             );
             let full = self.maintenance.previous_chunks;
             let incremental = self.maintenance.incremental_start;
+            let publish_codec = self.maintenance.publish_codec;
+            ensure!(
+                !publish_codec || incremental == Some(0),
+                "A new codec requires all source chunks"
+            );
             ensure!(
                 full.is_none() || incremental.is_none(),
                 "Conflicting chunk publication modes"
@@ -281,7 +289,7 @@ impl PendingPublication {
                         .context("Chunk row count overflow")?;
                     files.extend(names);
                 }
-                if full.is_some() {
+                if full.is_some() || publish_codec {
                     ensure!(
                         passages == meta.num_passages && i64::try_from(rows)? == self.rows,
                         "Compacted chunks do not match index metadata"
@@ -289,7 +297,7 @@ impl PendingPublication {
                 }
             }
             let floats = [Dtype::F16, Dtype::F32, Dtype::F64];
-            if self.maintenance.centroids {
+            if self.maintenance.centroids || publish_codec {
                 check_npy(
                     "centroids.npy",
                     &floats,
@@ -297,12 +305,21 @@ impl PendingPublication {
                 )?;
                 files.push("centroids.npy".to_owned());
             }
-            if self.maintenance.codec_stats {
+            if self.maintenance.codec_stats || publish_codec {
                 check_npy("cluster_threshold.npy", &floats, &[])?;
                 check_npy("avg_residual.npy", &floats, &[i64::try_from(meta.dim)?])?;
                 files.extend([
                     "cluster_threshold.npy".to_owned(),
                     "avg_residual.npy".to_owned(),
+                ]);
+            }
+            if publish_codec {
+                let buckets = 1 << meta.nbits;
+                check_npy("bucket_cutoffs.npy", &floats, &[buckets - 1])?;
+                check_npy("bucket_weights.npy", &floats, &[buckets])?;
+                files.extend([
+                    "bucket_cutoffs.npy".to_owned(),
+                    "bucket_weights.npy".to_owned(),
                 ]);
             }
             files.push("metadata.json".to_owned());
@@ -444,6 +461,7 @@ mod tests {
                 incremental_start: incremental.then_some(1),
                 centroids: true,
                 codec_stats: false,
+                ..MaintenanceFiles::default()
             },
         };
         let files = pending.validate(root, stage.path(), false)?;
