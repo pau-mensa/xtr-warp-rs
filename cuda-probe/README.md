@@ -38,6 +38,13 @@ snapshot or apply the same IDs to the loaded instance with
 `update_tombstones(passage_ids)`. Use `compact_index(index_path)` to
 remove tombstoned and superseded passages from the on-disk files.
 
+Use `add_from_npy(embeddings_path, index_path)` to append documents and get
+their assigned passage IDs, or `update_from_npy(embeddings_path, index_path,
+passage_ids)` to replace documents under their existing IDs. Both use the
+saved codec and stream the incoming NPY files and existing postings. The
+add path updates the cluster threshold and keeps the existing codebook.
+Reload a searcher after either operation.
+
 Use `build_from_codec` to build a new index from the same NPY files and
 `.doclens.npy` sidecars used by the legacy package. Supply an existing index
 for its saved centroids and quantization parameters. The output uses the

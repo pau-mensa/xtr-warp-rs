@@ -1,15 +1,17 @@
 //! Torch-independent indexing from a saved residual codec.
 
 mod codec;
+mod incremental;
 mod kmeans;
 pub(crate) mod maintenance;
 pub use codec::CodecTrainingOptions;
+pub use incremental::{add_from_npy, update_from_npy};
 pub use kmeans::KMeansOptions;
 pub use maintenance::compact;
 
 use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,
-    encoding::{packed_width, ResidualEncoder},
+    encoding::{packed_width, EncodedResiduals, ResidualEncoder},
 };
 use crate::storage::{
     chunk::{chunk_files, discard_chunk_markers, ChunkMetadata},
@@ -97,18 +99,22 @@ impl Encoder {
         }
     }
 
-    fn encode(&mut self, values: &[f16]) -> Result<(Vec<i64>, Vec<u8>)> {
+    fn encode(
+        &mut self,
+        values: &[f16],
+        collect_norms: bool,
+    ) -> Result<(Vec<i64>, EncodedResiduals)> {
         let (codes, residuals) = match self {
             Self::Cpu(assignment, encoder) => {
                 let codes = assignment.assign(values)?;
-                let encoded = encoder.encode(values, &codes, false)?;
-                (codes, encoded.packed)
+                let encoded = encoder.encode(values, &codes, collect_norms)?;
+                (codes, encoded)
             },
             #[cfg(feature = "cuda")]
             Self::Cuda(assignment, encoder) => {
                 let codes = assignment.assign(values)?;
-                let encoded = encoder.encode(values, &codes, false)?;
-                (codes, encoded.packed)
+                let encoded = encoder.encode(values, &codes, collect_norms)?;
+                (codes, encoded)
             },
         };
         Ok((codes, residuals))
@@ -391,7 +397,7 @@ fn build(
                 &mut encoder,
                 &codec,
                 options.compression_batch_size,
-                (doc_offset, row_offset),
+                ChunkOutput::sequential(doc_offset, row_offset),
             )?;
             doc_offset = doc_offset
                 .checked_add(stats.num_passages)
@@ -534,6 +540,24 @@ fn ensure_empty_directory(index_path: &Path) -> Result<()> {
     Ok(())
 }
 
+struct ChunkOutput<'a> {
+    doc_offset: usize,
+    row_offset: usize,
+    passage_ids: Option<&'a [i64]>,
+    norms: Option<&'a mut dyn Write>,
+}
+
+impl ChunkOutput<'_> {
+    fn sequential(doc_offset: usize, row_offset: usize) -> Self {
+        Self {
+            doc_offset,
+            row_offset,
+            passage_ids: None,
+            norms: None,
+        }
+    }
+}
+
 fn write_chunk(
     stage: &Path,
     chunk: usize,
@@ -541,7 +565,7 @@ fn write_chunk(
     encoder: &mut Encoder,
     codec: &IndexMetadata,
     compression_batch_size: usize,
-    (doc_offset, row_offset): (usize, usize),
+    mut output: ChunkOutput<'_>,
 ) -> Result<ChunkMetadata> {
     let packed_dim = packed_width(codec.dim, codec.nbits)?;
     let dim = i64::try_from(codec.dim)?;
@@ -569,12 +593,21 @@ fn write_chunk(
     write_header(&mut doclens, Dtype::I64, &[documents])?;
     write_header(&mut pids, Dtype::I64, &[documents])?;
 
-    for pid in doc_offset
-        ..doc_offset
-            .checked_add(documents)
-            .context("Passage ID overflow")?
-    {
-        pids.write_all(&i64::try_from(pid)?.to_le_bytes())?;
+    let end = output
+        .doc_offset
+        .checked_add(documents)
+        .context("Document offset overflow")?;
+    if let Some(ids) = output.passage_ids {
+        for &pid in ids
+            .get(output.doc_offset..end)
+            .context("Missing passage IDs")?
+        {
+            pids.write_all(&pid.to_le_bytes())?;
+        }
+    } else {
+        for pid in output.doc_offset..end {
+            pids.write_all(&i64::try_from(pid)?.to_le_bytes())?;
+        }
     }
     for block in blocks {
         for &len in &block.doclens {
@@ -583,21 +616,26 @@ fn write_chunk(
         let dtype = block.dtype();
         for bytes in block.batches(compression_batch_size)? {
             let values = decode_half_values(dtype, &bytes?);
-            let (batch_codes, packed) = encoder.encode(&values)?;
+            let (batch_codes, encoded) = encoder.encode(&values, output.norms.is_some())?;
             for code in batch_codes {
                 codes.write_all(&code.to_le_bytes())?;
             }
-            residuals.write_all(&packed)?;
+            residuals.write_all(&encoded.packed)?;
+            if let (Some(sink), Some(norms)) = (output.norms.as_mut(), encoded.norms) {
+                for norm in norms {
+                    sink.write_all(&norm.to_le_bytes())?;
+                }
+            }
         }
     }
     for file in [&mut codes, &mut residuals, &mut doclens, &mut pids] {
         file.flush()?;
     }
     let metadata = ChunkMetadata {
-        passage_offset: doc_offset,
+        passage_offset: output.doc_offset,
         num_passages: documents,
         num_embeddings: rows,
-        embedding_offset: row_offset,
+        embedding_offset: output.row_offset,
     };
     metadata.commit(stage, &paths)?;
     Ok(metadata)
@@ -710,8 +748,15 @@ mod tests {
         let mut encoder = Encoder::new(&codec, &checkpoint, options.device)?;
         let mut offsets = (0, 0);
         for (chunk, data) in source.chunk_ranges(2, 0)?.enumerate() {
-            let metadata =
-                write_chunk(&checkpoint, chunk, data?, &mut encoder, &codec, 1, offsets)?;
+            let metadata = write_chunk(
+                &checkpoint,
+                chunk,
+                data?,
+                &mut encoder,
+                &codec,
+                1,
+                ChunkOutput::sequential(offsets.0, offsets.1),
+            )?;
             offsets.0 += metadata.num_passages;
             offsets.1 += metadata.num_embeddings;
         }

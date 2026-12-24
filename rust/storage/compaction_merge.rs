@@ -99,16 +99,125 @@ pub(crate) fn prepare_incremental_postings(
     num_centroids: usize,
     packed_dim: usize,
 ) -> Result<PreparedPostings> {
-    ensure!(packed_dim > 0, "Invalid residual dimension");
-    let old_sizes: Vec<usize> = read_integer_vector(&index_path.join(POSTINGS[2]))?
-        .into_iter()
-        .map(usize::try_from)
-        .collect::<Result<_, _>>()?;
     ensure!(
-        old_sizes.len() == num_centroids
-            && partial.centroid_counts.len() == num_centroids
+        partial.centroid_counts.len() == num_centroids
             && partial.centroid_pids.len() == num_centroids
             && partial.centroid_residuals.len() == num_centroids,
+        "Posting sizes do not match centroid count"
+    );
+    let counts = partial
+        .centroid_pids
+        .iter()
+        .enumerate()
+        .map(|(cell, pids)| {
+            let rows = pids.len();
+            ensure!(
+                i64::try_from(rows)? == partial.centroid_counts[cell]
+                    && rows.checked_mul(packed_dim) == Some(partial.centroid_residuals[cell].len()),
+                "Invalid appended postings for centroid {cell}"
+            );
+            Ok(rows)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    prepare_merge(
+        index_path,
+        stage,
+        removed,
+        packed_dim,
+        &counts,
+        |cell, _, out| {
+            let appended = &partial.centroid_pids[cell];
+            for &pid in appended {
+                out.active.insert(pid);
+                out.pids.write_all(&pid.to_le_bytes())?;
+            }
+            out.residuals.write_all(&partial.centroid_residuals[cell])?;
+            Ok(())
+        },
+        HashSet::new(),
+    )
+}
+
+/// Stream both the existing postings and the disk-partitioned new postings.
+pub(crate) fn prepare_staged_incremental_postings(
+    index_path: &Path,
+    stage: TempDir,
+    delta: PreparedPostings,
+    removed: &HashSet<i64>,
+    empty_passages: HashSet<i64>,
+) -> Result<PreparedPostings> {
+    let root = delta.stage.path();
+    let packed_dim = usize::try_from(delta.packed_dim)?;
+    let counts = posting_sizes(root)?;
+    let rows = counts.iter().try_fold(0i64, |sum, &count| {
+        sum.checked_add(i64::try_from(count)?)
+            .context("Posting count overflow")
+    })?;
+    ensure!(
+        rows == delta.stats.total_embeddings && counts.len() == usize::try_from(delta.centroids)?,
+        "Invalid incremental posting counts"
+    );
+    let mut pids = File::open(root.join(POSTINGS[0]))?;
+    let pid_header = NpyHeader::read(&mut pids)?;
+    let mut residuals = File::open(root.join(POSTINGS[1]))?;
+    let res_header = NpyHeader::read(&mut residuals)?;
+    ensure!(
+        pid_header.dtype == Dtype::I64
+            && pid_header.shape == [rows]
+            && res_header.dtype == Dtype::U8
+            && res_header.shape == [rows, delta.packed_dim],
+        "Invalid incremental posting layout"
+    );
+    let mut pids = BufReader::with_capacity(BLOCK_BYTES, pids);
+    let mut residuals = BufReader::with_capacity(BLOCK_BYTES, residuals);
+    prepare_merge(
+        index_path,
+        stage,
+        removed,
+        packed_dim,
+        &counts,
+        |cell, block, out| {
+            for start in (0..counts[cell]).step_by(block.len() / 8) {
+                let count = (block.len() / 8).min(counts[cell] - start);
+                let block = &mut block[..count * 8];
+                pids.read_exact(block)?;
+                out.active.extend(block.chunks_exact(8).map(decode_pid));
+                out.pids.write_all(block)?;
+                copy_bytes(&mut residuals, &mut out.residuals, count * packed_dim)?;
+            }
+            Ok(())
+        },
+        empty_passages,
+    )
+}
+
+fn posting_sizes(root: &Path) -> Result<Vec<usize>> {
+    read_integer_vector(&root.join(POSTINGS[2]))?
+        .into_iter()
+        .map(|count| Ok(usize::try_from(count)?))
+        .collect()
+}
+
+struct PostingOutput {
+    pids: BufWriter<File>,
+    residuals: BufWriter<File>,
+    active: HashSet<i64>,
+}
+
+fn prepare_merge(
+    index_path: &Path,
+    stage: TempDir,
+    removed: &HashSet<i64>,
+    packed_dim: usize,
+    appended: &[usize],
+    mut append_cell: impl FnMut(usize, &mut [u8], &mut PostingOutput) -> Result<()>,
+    empty_passages: HashSet<i64>,
+) -> Result<PreparedPostings> {
+    ensure!(packed_dim > 0, "Invalid residual dimension");
+    let old_sizes = posting_sizes(index_path)?;
+    let num_centroids = appended.len();
+    ensure!(
+        old_sizes.len() == num_centroids,
         "Posting sizes do not match centroid count"
     );
 
@@ -153,8 +262,8 @@ pub(crate) fn prepare_incremental_postings(
     let mut pids = BufReader::with_capacity(BLOCK_BYTES, pids);
     let mut residuals = BufReader::with_capacity(BLOCK_BYTES, residuals);
     let pid_width = usize::try_from(pid_header.dtype.element_size())?;
-    let block_rows = (BLOCK_BYTES / packed_dim.max(pid_width)).max(1);
-    let mut pid_block = vec![0; block_rows * pid_width];
+    let block_rows = (BLOCK_BYTES / packed_dim.max(8)).max(1);
+    let mut pid_block = vec![0; block_rows * 8];
     let mut res_block = vec![0; block_rows * packed_dim];
 
     let mut sizes = Vec::with_capacity(num_centroids);
@@ -175,14 +284,8 @@ pub(crate) fn prepare_incremental_postings(
             }
             kept
         };
-        let appended = partial.centroid_pids[cell].len();
-        ensure!(
-            i64::try_from(appended)? == partial.centroid_counts[cell]
-                && appended.checked_mul(packed_dim) == Some(partial.centroid_residuals[cell].len()),
-            "Invalid appended postings for centroid {cell}"
-        );
         let count = old_kept
-            .checked_add(appended)
+            .checked_add(appended[cell])
             .context("Centroid posting count overflow")?;
         sizes.push(count);
         offsets.push(
@@ -198,13 +301,16 @@ pub(crate) fn prepare_incremental_postings(
     }
 
     let rows = *offsets.last().unwrap();
-    let mut out_pids =
-        BufWriter::with_capacity(BLOCK_BYTES, File::create(stage.path().join(POSTINGS[0]))?);
-    let mut out_residuals =
-        BufWriter::with_capacity(BLOCK_BYTES, File::create(stage.path().join(POSTINGS[1]))?);
-    write_header(&mut out_pids, Dtype::I64, &[rows])?;
-    write_header(&mut out_residuals, Dtype::U8, &[rows, packed_dim])?;
-    let mut active = HashSet::new();
+    let mut out = PostingOutput {
+        pids: BufWriter::with_capacity(BLOCK_BYTES, File::create(stage.path().join(POSTINGS[0]))?),
+        residuals: BufWriter::with_capacity(
+            BLOCK_BYTES,
+            File::create(stage.path().join(POSTINGS[1]))?,
+        ),
+        active: empty_passages,
+    };
+    write_header(&mut out.pids, Dtype::I64, &[rows])?;
+    write_header(&mut out.residuals, Dtype::U8, &[rows, packed_dim])?;
 
     for cell in 0..num_centroids {
         let mut old_written = 0;
@@ -215,20 +321,17 @@ pub(crate) fn prepare_incremental_postings(
             let bytes = count * packed_dim;
             if removed.is_empty() {
                 if pid_width == 8 && cfg!(target_endian = "little") {
-                    active.extend(block.chunks_exact(pid_width).map(decode_pid));
-                    out_pids.write_all(block)?;
+                    out.active
+                        .extend(block.chunks_exact(pid_width).map(decode_pid));
+                    out.pids.write_all(block)?;
                 } else {
                     for value in block.chunks_exact(pid_width) {
                         let pid = decode_pid(value);
-                        active.insert(pid);
-                        out_pids.write_all(&pid.to_le_bytes())?;
+                        out.active.insert(pid);
+                        out.pids.write_all(&pid.to_le_bytes())?;
                     }
                 }
-                let bytes = u64::try_from(bytes)?;
-                ensure!(
-                    io::copy(&mut (&mut residuals).take(bytes), &mut out_residuals)? == bytes,
-                    "Truncated existing residuals"
-                );
+                copy_bytes(&mut residuals, &mut out.residuals, bytes)?;
                 old_written += count;
             } else {
                 let packed = &mut res_block[..bytes];
@@ -239,28 +342,23 @@ pub(crate) fn prepare_incremental_postings(
                 {
                     let pid = decode_pid(value);
                     if !removed.contains(&pid) {
-                        active.insert(pid);
-                        out_pids.write_all(&pid.to_le_bytes())?;
-                        out_residuals.write_all(residual)?;
+                        out.active.insert(pid);
+                        out.pids.write_all(&pid.to_le_bytes())?;
+                        out.residuals.write_all(residual)?;
                         old_written += 1;
                     }
                 }
             }
         }
 
-        let appended = &partial.centroid_pids[cell];
         ensure!(
-            old_written + appended.len() == sizes[cell],
+            old_written + appended[cell] == sizes[cell],
             "Posting count changed during merge"
         );
-        for &pid in appended {
-            active.insert(pid);
-            out_pids.write_all(&pid.to_le_bytes())?;
-        }
-        out_residuals.write_all(&partial.centroid_residuals[cell])?;
+        append_cell(cell, &mut pid_block, &mut out)?;
     }
-    out_pids.flush()?;
-    out_residuals.flush()?;
+    out.pids.flush()?;
+    out.residuals.flush()?;
     write_array(&stage.path().join(POSTINGS[2]), &sizes)?;
     write_array(&stage.path().join(POSTINGS[3]), &offsets)?;
 
@@ -268,11 +366,20 @@ pub(crate) fn prepare_incremental_postings(
         stage,
         stats: CompactStats {
             total_embeddings: i64::try_from(rows)?,
-            num_active_passages: active.len(),
+            num_active_passages: out.active.len(),
         },
         centroids: i64::try_from(num_centroids)?,
         packed_dim: packed_width,
     })
+}
+
+fn copy_bytes(input: &mut impl Read, output: &mut impl Write, len: usize) -> Result<()> {
+    let len = u64::try_from(len)?;
+    ensure!(
+        io::copy(&mut input.take(len), output)? == len,
+        "Truncated posting residuals"
+    );
+    Ok(())
 }
 
 fn decode_pid(bytes: &[u8]) -> i64 {

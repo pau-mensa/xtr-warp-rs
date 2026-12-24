@@ -167,6 +167,56 @@ fn build_device(device: &str, num_threads: usize) -> PyResult<BuildDevice> {
     })
 }
 
+/// Append NPY documents using the index's existing codec.
+#[pyfunction]
+#[pyo3(signature = (embeddings_path, index_path, device="cpu", num_threads=1,
+    indexing_chunk_size=256, compression_batch_size=32768))]
+pub(super) fn add_from_npy(
+    py: Python<'_>,
+    embeddings_path: PathBuf,
+    index_path: PathBuf,
+    device: &str,
+    num_threads: usize,
+    indexing_chunk_size: usize,
+    compression_batch_size: usize,
+) -> PyResult<Vec<i64>> {
+    let options = FrozenBuildOptions {
+        device: build_device(device, num_threads)?,
+        indexing_chunk_size,
+        compression_batch_size,
+        ..FrozenBuildOptions::default()
+    };
+    py.allow_threads(move || indexing::add_from_npy(&embeddings_path, &index_path, &options))
+        .map_err(runtime_error)
+}
+
+/// Replace passages with NPY documents, retaining the supplied IDs.
+#[pyfunction]
+#[pyo3(signature = (embeddings_path, index_path, passage_ids, device="cpu", num_threads=1,
+    indexing_chunk_size=256, compression_batch_size=32768))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn update_from_npy(
+    py: Python<'_>,
+    embeddings_path: PathBuf,
+    index_path: PathBuf,
+    passage_ids: Vec<i64>,
+    device: &str,
+    num_threads: usize,
+    indexing_chunk_size: usize,
+    compression_batch_size: usize,
+) -> PyResult<()> {
+    let options = FrozenBuildOptions {
+        device: build_device(device, num_threads)?,
+        indexing_chunk_size,
+        compression_batch_size,
+        ..FrozenBuildOptions::default()
+    };
+    py.allow_threads(move || {
+        indexing::update_from_npy(&embeddings_path, &index_path, &passage_ids, &options)
+    })
+    .map_err(runtime_error)
+}
+
 /// Physically reclaim tombstoned and superseded postings.
 #[pyfunction]
 pub(super) fn compact_index(py: Python<'_>, index_path: PathBuf) -> PyResult<()> {

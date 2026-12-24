@@ -4,6 +4,7 @@
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,11 +12,13 @@ from pathlib import Path
 import numpy as np
 from xtr_warp_cuda_probe import (
     CpuSearcher,
+    add_from_npy,
     build_from_centroids,
     build_from_codec,
     build_index,
     compact_index,
     delete_passages,
+    update_from_npy,
 )
 
 
@@ -146,7 +149,13 @@ class CpuSearchTests(unittest.TestCase):
                         RuntimeError, "Output index directory already contains"
                     ):
                         build_from_codec(source, codec, output, device=device)
-                    self.check_compaction(output, nbits)
+                    self.check_compaction(
+                        shutil.copytree(
+                            output, output.with_name(output.name + "_compact")
+                        ),
+                        nbits,
+                    )
+                    self.check_disk_mutations(output, device, embeddings)
 
     def check_compaction(self, output, nbits):
         """Reclaim deleted rows, then compact the index down to zero centroids."""
@@ -179,6 +188,62 @@ class CpuSearchTests(unittest.TestCase):
             (0, 8 * nbits // 8),
         )
         self.assertFalse((output / "0.metadata.json").exists())
+
+    def check_disk_mutations(self, output, device, embeddings):
+        """Check coalescing, percentile blending, and successive replacements."""
+        source = output.with_name(output.name + "_new.npy")
+        lengths = source.with_suffix(".doclens.npy")
+        np.save(source, embeddings[[0, 2, 4]].astype(np.float32))
+        np.save(lengths, np.array([1, 0, 2], np.int32))
+
+        unaffected = output / "0.codes.npy"
+        original_inode = unaffected.stat().st_ino
+        # Older indexes may store I32 chunk codes, lengths and IDs.
+        for name in ("1.codes.npy", "doclens.1.npy", "1.passage_ids.npy"):
+            path = output / name
+            np.save(path, np.load(path).astype(np.int32))
+        np.save(output / "cluster_threshold.npy", np.array([0.5], np.float64))
+        ids = add_from_npy(
+            source,
+            output,
+            device=device,
+            indexing_chunk_size=2,
+            compression_batch_size=1,
+        )
+        self.assertEqual(ids, [4, 5, 6])
+        self.assertEqual(unaffected.stat().st_ino, original_inode)
+        np.testing.assert_array_equal(np.load(output / "1.passage_ids.npy"), [3, 4, 5])
+        np.testing.assert_array_equal(np.load(output / "2.passage_ids.npy"), [6])
+        threshold = np.percentile([0.125, 0.25, 0.5], 75)
+        self.assertAlmostEqual(
+            float(np.load(output / "cluster_threshold.npy")),
+            (6 * 0.5 + 3 * threshold) / 9,
+        )
+        with self.assertRaisesRegex(RuntimeError, "must be unique"):
+            update_from_npy(source, output, [0, 0, 3], device=device)
+        delete_passages(output, [0, 2])
+        np.save(source, embeddings[:1])
+        np.save(lengths, np.array([1], np.int64))
+        update_from_npy(source, output, [0], device=device)
+        np.testing.assert_array_equal(np.load(output / "deleted_pids.npy"), [2])
+        np.save(source, embeddings[:2])
+        np.save(lengths, np.array([2, 0], np.int64))
+        update_from_npy(source, output, [0, 3], device=device, compression_batch_size=1)
+        compact_index(output)
+        pids, counts = np.unique(
+            np.load(output / "codes.compacted.npy"), return_counts=True
+        )
+        np.testing.assert_array_equal(pids, [0, 4, 6])
+        np.testing.assert_array_equal(counts, [2, 1, 2])
+        metadata = json.loads((output / "metadata.json").read_text())
+        self.assertEqual(
+            (
+                metadata["num_passages"],
+                metadata["num_embeddings"],
+                metadata["next_passage_id"],
+            ),
+            (6, 5, 7),
+        )
 
     def test_trained_codec_uses_a_bounded_document_sample(self):
         """Train from supplied centroids and encode a document outside the sample."""

@@ -108,6 +108,8 @@ pub(crate) struct MaintenanceFiles {
     pub(crate) incremental_start: Option<usize>,
     pub(crate) centroids: bool,
     pub(crate) codec_stats: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) threshold: bool,
     #[serde(default)]
     pub(crate) publish_codec: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -199,6 +201,7 @@ impl PendingPublication {
                     && self.maintenance.incremental_start.is_none()
                     && !self.maintenance.centroids
                     && !self.maintenance.codec_stats
+                    && !self.maintenance.threshold
                     && !self.maintenance.publish_codec),
             "Maintenance publication requires index metadata"
         );
@@ -321,13 +324,13 @@ impl PendingPublication {
                 )?;
                 files.push("centroids.npy".to_owned());
             }
-            if self.maintenance.codec_stats || publish_codec {
+            if self.maintenance.threshold || self.maintenance.codec_stats || publish_codec {
                 check_npy("cluster_threshold.npy", &floats, &[])?;
+                files.push("cluster_threshold.npy".to_owned());
+            }
+            if self.maintenance.codec_stats || publish_codec {
                 check_npy("avg_residual.npy", &floats, &[i64::try_from(meta.dim)?])?;
-                files.extend([
-                    "cluster_threshold.npy".to_owned(),
-                    "avg_residual.npy".to_owned(),
-                ]);
+                files.push("avg_residual.npy".to_owned());
             }
             if publish_codec {
                 let buckets = 1 << meta.nbits;
