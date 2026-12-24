@@ -108,6 +108,7 @@ class CpuSearchTests(unittest.TestCase):
                         num_threads=2,
                         indexing_chunk_size=3,
                         compression_batch_size=2,
+                        resume=True,
                     )
                     metadata = json.loads((output / "metadata.json").read_text())
                     self.assertEqual(

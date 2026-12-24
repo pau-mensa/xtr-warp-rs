@@ -1,8 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use half::f16;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Write};
 use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
@@ -10,9 +8,7 @@ use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,
     encoding::{packed_width, ResidualEncoder},
 };
-use crate::storage::chunk::{chunk_files, ChunkMetadata};
-use crate::storage::npy::read_integer_vector;
-use crate::storage::sync_dir;
+use crate::storage::chunk::{chunk_files, discard_chunk_markers, ChunkMetadata};
 use crate::utils::maybe_progress;
 
 /// Data from a single chunk, used for coalescing during add.
@@ -332,20 +328,7 @@ fn encode_chunks_inner(
             num_embeddings: chunk_num_embeddings,
             embedding_offset: current_emb_offset,
         };
-        // Flush the payloads before writing the marker, then make the
-        // directory entries durable together.
-        for path in &paths[..4] {
-            OpenOptions::new().write(true).open(path)?.sync_all()?;
-        }
-        let metadata_tmp = paths[4].with_extension("json.tmp");
-        {
-            let mut writer = BufWriter::new(File::create(&metadata_tmp)?);
-            serde_json::to_writer(&mut writer, &metadata)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-        }
-        fs::rename(metadata_tmp, &paths[4])?;
-        sync_dir(index_path)?;
+        metadata.commit(index_path, &paths)?;
 
         chunk_stats.push(ChunkStats {
             embedding_offset: current_emb_offset,
@@ -395,56 +378,26 @@ fn restore_completed_prefix(
 ) -> Result<CompletedPrefix> {
     let mut prefix = CompletedPrefix::default();
     for chunk in chunks {
-        let paths = chunk_files(chunk).map(|name| index_path.join(name));
-        let Ok(metadata) = ChunkMetadata::load(&paths[4]) else {
-            break;
-        };
         let expected_docs = chunk_size.min(num_docs - prefix.passage_offset);
-        ensure!(
-            metadata.passage_offset == prefix.passage_offset
-                && metadata.embedding_offset == prefix.current_emb_offset
-                && metadata.num_passages == expected_docs
-                && expected_docs > 0,
-            "chunk {chunk} is not a contiguous resume checkpoint"
-        );
-        if metadata.validate_payloads(&paths[..4], packed_dim).is_err() {
+        let Some(metadata) = ChunkMetadata::verified(
+            index_path,
+            chunk,
+            expected_docs,
+            (prefix.passage_offset, prefix.current_emb_offset),
+            packed_dim,
+            passage_ids,
+        )? else {
             break;
-        }
-        let end = prefix.passage_offset + expected_docs;
-        let pids = read_integer_vector(&paths[3])?;
-        let matches_pids = if let Some(passage_ids) = passage_ids {
-            pids == passage_ids[prefix.passage_offset..end]
-        } else {
-            pids.iter().copied().eq(i64::try_from(prefix.passage_offset)?..i64::try_from(end)?)
         };
-        if !matches_pids {
-            break;
-        }
         prefix.chunk_stats.push(ChunkStats {
             embedding_offset: metadata.embedding_offset,
             num_embeddings: metadata.num_embeddings,
         });
-        prefix.passage_offset = end;
+        prefix.passage_offset += expected_docs;
         prefix.current_emb_offset = prefix.current_emb_offset.checked_add(metadata.num_embeddings)
             .context("Embedding offset overflow")?;
     }
     Ok(prefix)
-}
-
-pub(super) fn discard_chunk_markers(index_path: &Path, chunks: std::ops::Range<usize>) -> Result<()> {
-    let mut removed = false;
-    for chunk in chunks.rev() {
-        let path = index_path.join(format!("{chunk}.metadata.json"));
-        match fs::remove_file(path) {
-            Ok(()) => removed = true,
-            Err(err) if err.kind() == ErrorKind::NotFound => (),
-            Err(err) => return Err(err.into()),
-        }
-    }
-    if removed {
-        sync_dir(index_path)?;
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]

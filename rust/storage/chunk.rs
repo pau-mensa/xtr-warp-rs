@@ -1,8 +1,9 @@
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
+use super::sync_dir;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::BufReader;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn chunk_files(idx: usize) -> [String; 5] {
@@ -28,6 +29,53 @@ impl ChunkMetadata {
         let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
         serde_json::from_reader(BufReader::new(file))
             .with_context(|| format!("Reading {}", path.display()))
+    }
+
+    pub(crate) fn commit(&self, root: &Path, paths: &[PathBuf; 5]) -> Result<()> {
+        for path in &paths[..4] {
+            OpenOptions::new().write(true).open(path)?.sync_all()?;
+        }
+        let marker = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer(marker.as_file(), self)?;
+        marker.as_file().sync_all()?;
+        marker.persist(&paths[4])?;
+        sync_dir(root)
+    }
+
+    pub(crate) fn verified(
+        root: &Path,
+        chunk: usize,
+        expected_docs: usize,
+        (doc_offset, row_offset): (usize, usize),
+        packed_dim: i64,
+        passage_ids: Option<&[i64]>,
+    ) -> Result<Option<Self>> {
+        let paths = chunk_files(chunk).map(|name| root.join(name));
+        let Ok(metadata) = Self::load(&paths[4]) else {
+            return Ok(None);
+        };
+        ensure!(
+            metadata.passage_offset == doc_offset
+                && metadata.embedding_offset == row_offset
+                && metadata.num_passages == expected_docs
+                && expected_docs > 0,
+            "chunk {chunk} is not a contiguous resume checkpoint"
+        );
+        if metadata.validate_payloads(&paths[..4], packed_dim).is_err() {
+            return Ok(None);
+        }
+        let end = doc_offset
+            .checked_add(expected_docs)
+            .context("Document offset overflow")?;
+        let pids = read_integer_vector(&paths[3])?;
+        let matches_pids = if let Some(passage_ids) = passage_ids {
+            pids == passage_ids[doc_offset..end]
+        } else {
+            pids.iter()
+                .copied()
+                .eq(i64::try_from(doc_offset)?..i64::try_from(end)?)
+        };
+        Ok(matches_pids.then_some(metadata))
     }
 
     pub(crate) fn validate_payloads(&self, paths: &[PathBuf], packed_dim: i64) -> Result<()> {
@@ -57,4 +105,20 @@ impl ChunkMetadata {
         ensure!(actual_rows == rows, "Document lengths do not cover chunk");
         Ok(())
     }
+}
+
+pub(crate) fn discard_chunk_markers(root: &Path, chunks: std::ops::Range<usize>) -> Result<()> {
+    let mut removed = false;
+    for chunk in chunks.rev() {
+        let path = root.join(format!("{chunk}.metadata.json"));
+        match fs::remove_file(path) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if removed {
+        sync_dir(root)?;
+    }
+    Ok(())
 }

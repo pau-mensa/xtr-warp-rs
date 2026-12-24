@@ -93,6 +93,13 @@ pub(crate) fn new_stage(index_path: &Path) -> Result<TempDir> {
         .tempdir_in(index_path)?)
 }
 
+pub(crate) fn stage_file(source: &Path, destination: &Path) -> Result<()> {
+    if fs::hard_link(source, destination).is_err() {
+        fs::copy(source, destination)?;
+    }
+    Ok(())
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct MaintenanceFiles {
     pub(crate) previous_chunks: Option<usize>,

@@ -41,7 +41,9 @@ Use `build_from_codec` to build a new index from the same NPY files and
 `.doclens.npy` sidecars used by the legacy package. Supply an existing index
 for its saved centroids and quantization parameters. The output uses the
 standard chunk and compacted file formats, and can be loaded by either
-package. The CUDA wheel also accepts `device="cuda:0"`.
+package. The CUDA wheel also accepts `device="cuda:0"`. If a build is
+interrupted, rerun it with the same inputs and `resume=True` to continue
+from the verified chunk prefix.
 
 ```python
 from xtr_warp_cuda_probe import CpuSearcher, build_from_codec

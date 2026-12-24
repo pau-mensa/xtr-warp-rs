@@ -10,6 +10,7 @@ const DOCLENS_BLOCK: i64 = 4096;
 pub struct NpyEmbeddingSource {
     files: Vec<EmbeddingFile>,
     num_docs: usize,
+    dim: i64,
 }
 
 struct EmbeddingFile {
@@ -20,6 +21,13 @@ struct EmbeddingFile {
     // Prefix sums at doclens block boundaries. Resume reads at most one
     // partial block of lengths before the first requested embedding row.
     row_checkpoints: Vec<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SourceFileStamp {
+    path: PathBuf,
+    bytes: u64,
+    modified: std::time::SystemTime,
 }
 
 pub struct EmbeddingRows {
@@ -94,11 +102,35 @@ impl NpyEmbeddingSource {
                 .checked_add(usize::try_from(count)?)
                 .context("Document count overflow")?;
         }
-        Ok(Self { files, num_docs })
+        let dim = dimension.context("Missing embedding dimension")?;
+        Ok(Self {
+            files,
+            num_docs,
+            dim,
+        })
     }
 
     pub fn num_docs(&self) -> usize {
         self.num_docs
+    }
+
+    pub(crate) fn dim(&self) -> i64 {
+        self.dim
+    }
+
+    pub(crate) fn file_stamps(&self) -> Result<Vec<SourceFileStamp>> {
+        self.files
+            .iter()
+            .flat_map(|file| [&file.path, &file.doclens_path])
+            .map(|path| {
+                let info = fs::metadata(path)?;
+                Ok(SourceFileStamp {
+                    path: fs::canonicalize(path)?,
+                    bytes: info.len(),
+                    modified: info.modified()?,
+                })
+            })
+            .collect()
     }
 
     /// The yielded chunks retain the requested document boundaries even when

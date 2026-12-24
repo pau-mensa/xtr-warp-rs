@@ -10,7 +10,7 @@ use xtr_warp_rs::storage::tombstones::delete_from_index;
 /// Build a new index from NPY rows and a saved residual codec.
 #[pyfunction]
 #[pyo3(signature = (embeddings_path, codec_index, index_path, device="cpu",
-    num_threads=1, indexing_chunk_size=256, compression_batch_size=32768))]
+    num_threads=1, indexing_chunk_size=256, compression_batch_size=32768, resume=false))]
 pub(super) fn build_from_codec(
     py: Python<'_>,
     embeddings_path: PathBuf,
@@ -20,6 +20,7 @@ pub(super) fn build_from_codec(
     num_threads: usize,
     indexing_chunk_size: usize,
     compression_batch_size: usize,
+    resume: bool,
 ) -> PyResult<()> {
     let device = match device {
         "cpu" => BuildDevice::Cpu { num_threads },
@@ -40,7 +41,11 @@ pub(super) fn build_from_codec(
         ..FrozenBuildOptions::default()
     };
     py.allow_threads(move || {
-        indexing::build_from_codec(&embeddings_path, &codec_index, &index_path, &options)
+        if resume {
+            indexing::resume_build_from_codec(&embeddings_path, &codec_index, &index_path, &options)
+        } else {
+            indexing::build_from_codec(&embeddings_path, &codec_index, &index_path, &options)
+        }
     })
     .map(|_| ())
     .map_err(runtime_error)

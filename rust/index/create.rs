@@ -14,9 +14,10 @@ use super::{compact, source::EmbeddingSource};
 use crate::backend::cpu::{codec_stats, encoding::packed_width};
 use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
 use crate::index::encode::{
-    discard_chunk_markers, encode_chunks, AssignmentBackend, CentroidAssignment, EncodeResult,
+    encode_chunks, AssignmentBackend, CentroidAssignment, EncodeResult,
     CODE_BATCH_SIZE,
 };
+use crate::storage::chunk::discard_chunk_markers;
 use crate::storage::npy::{Dtype, NpyHeader};
 use crate::storage::sync_dir;
 use crate::utils::residual_codec::ResidualCodec;

@@ -12,7 +12,7 @@ use crate::index::compact::{
 use crate::storage::npy::NpyHeader;
 use crate::storage::chunk::{chunk_files, ChunkMetadata};
 use crate::storage::compaction_merge::prepare_incremental_postings;
-use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
+use crate::storage::posting_publish::{new_stage, stage_file, IndexWriter, MaintenanceFiles};
 use crate::storage::tombstones::{load_tombstones, remove_tombstones};
 use crate::index::encode::{
     encode_chunks, encode_chunks_with_norms, read_chunk_data, ChunkData, CHUNK_SIZE,
@@ -454,9 +454,7 @@ fn rewrite_chunks_filtered(
             for (source, dest) in sources[..4].iter().zip(&destinations[..4]) {
                 let source = index_path.join(source);
                 let dest = stage_path.join(dest);
-                if std::fs::hard_link(&source, &dest).is_err() {
-                    std::fs::copy(&source, &dest)?;
-                }
+                stage_file(&source, &dest)?;
             }
             let passages = NpyHeader::open(&stage_path.join(&destinations[2]))?;
             let codes = NpyHeader::open(&stage_path.join(&destinations[0]))?;

@@ -5,22 +5,26 @@ use crate::backend::cpu::{
     encoding::{packed_width, ResidualEncoder},
 };
 use crate::storage::{
-    chunk::{chunk_files, ChunkMetadata},
+    chunk::{chunk_files, discard_chunk_markers, ChunkMetadata},
+    compacted::CompactedLayout,
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
-    embedding_source::{EmbeddingRows, NpyEmbeddingSource},
+    embedding_source::{EmbeddingRows, NpyEmbeddingSource, SourceFileStamp},
     metadata::IndexMetadata,
     npy::{read_floats, write_header, Dtype},
-    posting_publish::{new_stage, read_guard, IndexWriter, MaintenanceFiles},
+    posting_publish::{new_stage, read_guard, stage_file, IndexWriter, MaintenanceFiles},
+    sync_dir,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use half::f16;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::io::{BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum BuildDevice {
     Cpu {
         num_threads: usize,
@@ -104,6 +108,56 @@ impl Encoder {
     }
 }
 
+const CHECKPOINT: &str = ".native-build";
+const PLAN: &str = "plan.json";
+const CODEC_FILES: [&str; 5] = [
+    "centroids.npy",
+    "bucket_weights.npy",
+    "bucket_cutoffs.npy",
+    "avg_residual.npy",
+    "cluster_threshold.npy",
+];
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+struct BuildInputs {
+    source: Vec<SourceFileStamp>,
+    dim: i64,
+    codec_index: PathBuf,
+    device: BuildDevice,
+    indexing_chunk_size: usize,
+    compression_batch_size: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+struct BuildPlan {
+    version: u8,
+    inputs: BuildInputs,
+    codec: IndexMetadata,
+    created_at: String,
+}
+
+impl BuildInputs {
+    fn new(
+        source: &NpyEmbeddingSource,
+        codec_index: PathBuf,
+        options: &FrozenBuildOptions,
+    ) -> Result<Self> {
+        Ok(Self {
+            source: source.file_stamps()?,
+            dim: source.dim(),
+            codec_index,
+            // The thread budget changes execution time, independent of assignments.
+            device: match options.device {
+                BuildDevice::Cpu { .. } => BuildDevice::Cpu { num_threads: 1 },
+                #[cfg(feature = "cuda")]
+                device => device,
+            },
+            indexing_chunk_size: options.indexing_chunk_size,
+            compression_batch_size: options.compression_batch_size,
+        })
+    }
+}
+
 /// Encode an NPY embedding source into a new index using the frozen codec
 /// from an existing index. All published files retain the legacy layout.
 pub fn build_from_codec(
@@ -111,6 +165,26 @@ pub fn build_from_codec(
     codec_index: &Path,
     index_path: &Path,
     options: &FrozenBuildOptions,
+) -> Result<IndexMetadata> {
+    build(embeddings_path, codec_index, index_path, options, false)
+}
+
+/// Continue from the verified prefix of an interrupted frozen-codec build.
+pub fn resume_build_from_codec(
+    embeddings_path: &Path,
+    codec_index: &Path,
+    index_path: &Path,
+    options: &FrozenBuildOptions,
+) -> Result<IndexMetadata> {
+    build(embeddings_path, codec_index, index_path, options, true)
+}
+
+fn build(
+    embeddings_path: &Path,
+    codec_index: &Path,
+    index_path: &Path,
+    options: &FrozenBuildOptions,
+    resume: bool,
 ) -> Result<IndexMetadata> {
     ensure!(
         options.indexing_chunk_size > 0,
@@ -124,73 +198,135 @@ pub fn build_from_codec(
         options.partition_bytes > 0,
         "Partition byte budget must be positive"
     );
+    match options.device {
+        BuildDevice::Cpu { num_threads } => {
+            ensure!(num_threads > 0, "Assignment thread count must be positive")
+        },
+        #[cfg(feature = "cuda")]
+        BuildDevice::Cuda { .. } => (),
+    }
     let source = NpyEmbeddingSource::open(embeddings_path)?;
     ensure!(source.num_docs() > 0, "No embeddings provided");
     fs::create_dir_all(index_path)?;
+    let codec_index = fs::canonicalize(codec_index)?;
     ensure!(
-        fs::canonicalize(codec_index)? != fs::canonicalize(index_path)?,
+        codec_index != fs::canonicalize(index_path)?,
         "Output and codec index must differ"
     );
 
-    // Snapshot the saved codec before taking the output writer lock.
-    let stage = new_stage(index_path)?;
-    let stage_path = stage.path().to_path_buf();
-    let codec = {
-        let _publication = read_guard(codec_index)?;
-        let metadata = IndexMetadata::load(codec_index)?;
-        for name in [
-            "centroids.npy",
-            "bucket_weights.npy",
-            "bucket_cutoffs.npy",
-            "avg_residual.npy",
-            "cluster_threshold.npy",
-        ] {
-            fs::copy(codec_index.join(name), stage_path.join(name))
-                .with_context(|| format!("Copying saved codec {name}"))?;
-        }
-        metadata
+    let inputs = BuildInputs::new(&source, codec_index, options)?;
+    let checkpoint = index_path.join(CHECKPOINT);
+    // Acquire the source read lock before the output lock. The staged copy
+    // remains immutable for the duration of this build and later resumes.
+    let snapshot = if checkpoint.try_exists()? {
+        None
+    } else {
+        Some(prepare_checkpoint(index_path, &inputs)?)
     };
-    packed_width(codec.dim, codec.nbits)?;
     let writer = IndexWriter::lock(index_path)?;
-    for item in fs::read_dir(index_path)? {
-        let item = item?;
-        let name = item.file_name();
-        let name = name.to_string_lossy();
+    if checkpoint.try_exists()? {
+        ensure!(resume, "An interrupted build exists. Resume to continue it");
         ensure!(
-            name == ".compaction.lock"
-                || (name.starts_with(".compaction-") && item.file_type()?.is_dir()),
-            "Output index directory already contains {}",
-            item.path().display()
+            fs::symlink_metadata(&checkpoint)?.is_dir(),
+            "Invalid native build checkpoint"
         );
+    } else {
+        ensure_empty_directory(index_path)?;
+        let snapshot =
+            snapshot.context("Native build checkpoint changed while acquiring the writer lock")?;
+        fs::rename(snapshot.path(), &checkpoint)?;
+        sync_dir(index_path)?;
     }
 
-    let mut encoder = Encoder::new(&codec, &stage_path, options.device)?;
+    let plan: BuildPlan =
+        serde_json::from_reader(BufReader::new(File::open(checkpoint.join(PLAN))?))
+            .context("Reading native build checkpoint")?;
+    ensure!(
+        plan.version == 1,
+        "Unsupported native build checkpoint version"
+    );
+    ensure!(
+        plan.inputs.source == inputs.source,
+        "Embedding source changed since the checkpoint"
+    );
+    ensure!(
+        plan.inputs == inputs,
+        "Build configuration changed since the checkpoint"
+    );
+    if index_path.join("metadata.json").try_exists()? {
+        // A crash after publication may leave only the checkpoint cleanup.
+        let metadata = CompactedLayout::open_locked(index_path)?.metadata;
+        ensure!(
+            metadata.created_at == plan.created_at && metadata.num_passages == source.num_docs(),
+            "Published index does not match the checkpoint"
+        );
+        let _ = fs::remove_dir_all(&checkpoint);
+        return Ok(metadata);
+    }
+    ensure_empty_directory(index_path)?;
+    let codec = plan.codec;
+    let packed_dim = i64::try_from(packed_width(codec.dim, codec.nbits)?)?;
+    let docs = source.num_docs();
+    let chunk_size = options.indexing_chunk_size;
+    let num_chunks = docs.div_ceil(chunk_size);
     let mut doc_offset = 0usize;
     let mut row_offset = 0usize;
-    let mut num_chunks = 0;
-    for (chunk, blocks) in source.chunks(options.indexing_chunk_size, 0)?.enumerate() {
-        let stats = write_chunk(
-            &stage_path,
+    let mut completed = 0usize;
+    for chunk in 0..num_chunks {
+        let expected_docs = chunk_size.min(docs - doc_offset);
+        let Some(stats) = ChunkMetadata::verified(
+            &checkpoint,
             chunk,
-            blocks?,
-            &mut encoder,
-            &codec,
-            options.compression_batch_size,
+            expected_docs,
             (doc_offset, row_offset),
-        )?;
-        doc_offset = doc_offset
-            .checked_add(stats.num_passages)
-            .context("Document offset overflow")?;
+            packed_dim,
+            None,
+        )?
+        else {
+            break;
+        };
+        doc_offset += stats.num_passages;
         row_offset = row_offset
             .checked_add(stats.num_embeddings)
             .context("Embedding offset overflow")?;
-        num_chunks += 1;
+        completed += 1;
     }
-    drop(encoder);
+    discard_chunk_markers(&checkpoint, completed..num_chunks)?;
+    if completed < num_chunks {
+        let mut encoder = Encoder::new(&codec, &checkpoint, options.device)?;
+        for (chunk, blocks) in (completed..num_chunks).zip(source.chunks(chunk_size, doc_offset)?) {
+            let stats = write_chunk(
+                &checkpoint,
+                chunk,
+                blocks?,
+                &mut encoder,
+                &codec,
+                options.compression_batch_size,
+                (doc_offset, row_offset),
+            )?;
+            doc_offset = doc_offset
+                .checked_add(stats.num_passages)
+                .context("Document offset overflow")?;
+            row_offset = row_offset
+                .checked_add(stats.num_embeddings)
+                .context("Embedding offset overflow")?;
+        }
+    }
     ensure!(
-        doc_offset == source.num_docs(),
-        "Embedding source document count changed"
+        doc_offset == docs && source.file_stamps()? == plan.inputs.source,
+        "Embedding source changed during the build"
     );
+
+    let stage = new_stage(index_path)?;
+    let stage_path = stage.path().to_path_buf();
+    for name in CODEC_FILES {
+        stage_file(&checkpoint.join(name), &stage_path.join(name))?;
+    }
+    for chunk in 0..num_chunks {
+        for name in chunk_files(chunk) {
+            stage_file(&checkpoint.join(&name), &stage_path.join(name))?;
+        }
+    }
     let prepared = prepare_postings(
         &stage_path,
         stage,
@@ -220,7 +356,7 @@ pub fn build_from_codec(
         next_passage_id: i64::try_from(doc_offset)?,
         num_centroids: codec.num_centroids,
         dim: codec.dim,
-        created_at: Utc::now().to_rfc3339(),
+        created_at: plan.created_at,
     };
     prepared.publish(
         &writer,
@@ -231,7 +367,54 @@ pub fn build_from_codec(
             ..MaintenanceFiles::default()
         },
     )?;
+    let _ = fs::remove_dir_all(&checkpoint);
     Ok(metadata)
+}
+
+fn prepare_checkpoint(index_path: &Path, inputs: &BuildInputs) -> Result<TempDir> {
+    let snapshot = new_stage(index_path)?;
+    let _publication = read_guard(&inputs.codec_index)?;
+    let codec = IndexMetadata::load(&inputs.codec_index)?;
+    packed_width(codec.dim, codec.nbits)?;
+    ensure!(
+        i64::try_from(codec.dim)? == inputs.dim,
+        "Embedding dimension does not match the saved codec"
+    );
+    for name in CODEC_FILES {
+        let destination = snapshot.path().join(name);
+        fs::copy(inputs.codec_index.join(name), &destination)
+            .with_context(|| format!("Copying saved codec {name}"))?;
+        File::open(destination)?.sync_all()?;
+    }
+    let file = File::create(snapshot.path().join(PLAN))?;
+    serde_json::to_writer(
+        &file,
+        &BuildPlan {
+            version: 1,
+            inputs: inputs.clone(),
+            codec,
+            created_at: Utc::now().to_rfc3339(),
+        },
+    )?;
+    file.sync_all()?;
+    sync_dir(snapshot.path())?;
+    Ok(snapshot)
+}
+
+fn ensure_empty_directory(index_path: &Path) -> Result<()> {
+    for item in fs::read_dir(index_path)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        ensure!(
+            name == ".compaction.lock"
+                || ((name.starts_with(".compaction-") || name == CHECKPOINT)
+                    && item.file_type()?.is_dir()),
+            "Output index directory already contains {}",
+            item.path().display()
+        );
+    }
+    Ok(())
 }
 
 fn write_chunk(
@@ -302,9 +485,7 @@ fn write_chunk(
         num_embeddings: rows,
         embedding_offset: row_offset,
     };
-    let mut file = BufWriter::new(File::create(&paths[4])?);
-    serde_json::to_writer(&mut file, &metadata)?;
-    file.flush()?;
+    metadata.commit(stage, &paths)?;
     Ok(metadata)
 }
 
@@ -331,5 +512,138 @@ fn decode_half_values(dtype: Dtype, bytes: &[u8]) -> Vec<f16> {
             .chunks_exact(8)
             .map(|v| f16::from_f64(f64::from_ne_bytes(v.try_into().unwrap())))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::npy::read_integer_vector;
+    use std::fs::OpenOptions;
+
+    fn array(root: &Path, name: &str, dtype: Dtype, shape: &[usize], bytes: &[u8]) -> Result<()> {
+        let mut file = File::create(root.join(name))?;
+        write_header(&mut file, dtype, shape)?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn fixture(root: &Path) -> Result<(PathBuf, PathBuf)> {
+        let codec = root.join("codec");
+        fs::create_dir(&codec)?;
+        let metadata = IndexMetadata {
+            num_chunks: 0,
+            nbits: 2,
+            num_partitions: 2,
+            num_embeddings: 0,
+            avg_doclen: 0.0,
+            num_passages: 0,
+            next_passage_id: 0,
+            num_centroids: 2,
+            dim: 8,
+            created_at: String::new(),
+        };
+        metadata.save(&codec)?;
+        let mut centers = [0f32; 16];
+        centers[0] = 1.0;
+        centers[9] = 1.0;
+        array(
+            &codec,
+            "centroids.npy",
+            Dtype::F32,
+            &[2, 8],
+            &centers.map(f32::to_le_bytes).concat(),
+        )?;
+        array(&codec, "bucket_weights.npy", Dtype::F32, &[4], &[0; 16])?;
+        array(&codec, "bucket_cutoffs.npy", Dtype::F32, &[3], &[0; 12])?;
+        array(&codec, "avg_residual.npy", Dtype::F32, &[8], &[0; 32])?;
+        array(&codec, "cluster_threshold.npy", Dtype::F32, &[], &[0; 4])?;
+
+        let mut embeddings = [0u8; 56];
+        for row in 0..7 {
+            embeddings[row * 8 + row % 2] = 1;
+        }
+        array(root, "docs.npy", Dtype::U8, &[7, 8], &embeddings)?;
+        let doclens = [2i32, 1, 1, 2, 1];
+        array(
+            root,
+            "docs.doclens.npy",
+            Dtype::I32,
+            &[5],
+            &doclens.map(i32::to_le_bytes).concat(),
+        )?;
+        Ok((root.join("docs.npy"), codec.canonicalize()?))
+    }
+
+    #[test]
+    fn resumes_after_a_damaged_payload_and_preserves_the_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let (embeddings, codec_index) = fixture(root)?;
+        let output = root.join("resumed");
+        fs::create_dir(&output)?;
+        let options = FrozenBuildOptions {
+            indexing_chunk_size: 2,
+            compression_batch_size: 1,
+            ..FrozenBuildOptions::default()
+        };
+        let source = NpyEmbeddingSource::open(&embeddings)?;
+        let inputs = BuildInputs::new(&source, codec_index.clone(), &options)?;
+        let stage = prepare_checkpoint(&output, &inputs)?;
+        let checkpoint = output.join(CHECKPOINT);
+        fs::rename(stage.path(), &checkpoint)?;
+        let codec = IndexMetadata::load(&codec_index)?;
+        let mut encoder = Encoder::new(&codec, &checkpoint, options.device)?;
+        let mut offsets = (0, 0);
+        for (chunk, data) in source.chunks(2, 0)?.enumerate() {
+            let metadata =
+                write_chunk(&checkpoint, chunk, data?, &mut encoder, &codec, 1, offsets)?;
+            offsets.0 += metadata.num_passages;
+            offsets.1 += metadata.num_embeddings;
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(checkpoint.join("1.residuals.npy"))?
+            .set_len(6)?;
+        let prefix_file = checkpoint.join("0.codes.npy");
+        let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(31);
+        OpenOptions::new()
+            .write(true)
+            .open(&prefix_file)?
+            .set_modified(timestamp)?;
+        let original = fs::read(&prefix_file)?;
+
+        let incompatible = FrozenBuildOptions {
+            compression_batch_size: 2,
+            ..options
+        };
+        let changed = resume_build_from_codec(&embeddings, &codec_index, &output, &incompatible);
+        assert!(format!("{:#}", changed.unwrap_err()).contains("configuration changed"));
+        let doclens = embeddings.with_extension("doclens.npy");
+        let doclens_file = OpenOptions::new().write(true).open(doclens)?;
+        let original_mtime = doclens_file.metadata()?.modified()?;
+        doclens_file.set_modified(timestamp)?;
+        let changed = resume_build_from_codec(&embeddings, &codec_index, &output, &options);
+        assert!(format!("{:#}", changed.unwrap_err()).contains("Embedding source changed"));
+        doclens_file.set_modified(original_mtime)?;
+
+        let resumed = resume_build_from_codec(&embeddings, &codec_index, &output, &options)?;
+        let clean = root.join("clean");
+        build_from_codec(&embeddings, &codec_index, &clean, &options)?;
+        assert_eq!(resumed.num_embeddings, 7);
+        assert_eq!(resumed.num_passages, 5);
+        assert_eq!(fs::read(output.join("0.codes.npy"))?, original);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(output.join("0.codes.npy"))?.modified()?,
+            timestamp
+        );
+        assert_eq!(read_integer_vector(&output.join("2.passage_ids.npy"))?, [4]);
+        for name in ["codes", "sizes", "offsets", "residuals"] {
+            let name = format!("{name}.compacted.npy");
+            assert_eq!(fs::read(output.join(&name))?, fs::read(clean.join(name))?);
+        }
+        assert!(!checkpoint.exists());
+        Ok(())
     }
 }
