@@ -57,6 +57,12 @@ the residual codec and builds the index in the same resumable pipeline.
 Set `codec_sample_max_tokens` to cap the sample and `seed` to reproduce
 sample selection.
 
+To build from embeddings alone, use `build_index(embeddings_path,
+index_path, seed=42, num_threads=4)`. It trains centroids on CPU using
+bounded data and centroid tiles, then fits and applies the codec. The
+CUDA wheel can use CUDA assignment and residual encoding during the
+codec and posting stages.
+
 For the CPU centroid experiment, pass `centroid_layout="panels"` at load
 time. It prepares 64-centroid FP32 panels, uses AVX-512F when supported, and
 has a portable fallback. The contiguous row layout is the default.

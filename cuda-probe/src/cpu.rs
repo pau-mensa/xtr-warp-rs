@@ -4,7 +4,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use xtr_warp_rs::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
-use xtr_warp_rs::indexing::{self, BuildDevice, CodecTrainingOptions, FrozenBuildOptions};
+use xtr_warp_rs::indexing::{
+    self, BuildDevice, CodecTrainingOptions, FrozenBuildOptions, KMeansOptions,
+};
 use xtr_warp_rs::storage::tombstones::delete_from_index;
 
 /// Build a new index from NPY rows and a saved residual codec.
@@ -78,6 +80,69 @@ pub(super) fn build_from_centroids(
             &index_path,
             &options,
             training,
+            resume,
+        )
+    })
+    .map(|_| ())
+    .map_err(runtime_error)
+}
+
+/// Train centroids on CPU, fit the codec, and build from NPY embeddings.
+#[pyfunction]
+#[pyo3(signature = (embeddings_path, index_path, device="cpu", nbits=4, seed=None,
+    num_partitions=None, n_samples_kmeans=None, kmeans_niters=4,
+    max_points_per_centroid=256, kmeans_sample_max_bytes=2147483648,
+    kmeans_data_chunk_size=32768, kmeans_centroid_chunk_size=8192,
+    codec_sample_max_tokens=1000000, num_threads=1, indexing_chunk_size=256,
+    compression_batch_size=32768, resume=false))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_index(
+    py: Python<'_>,
+    embeddings_path: PathBuf,
+    index_path: PathBuf,
+    device: &str,
+    nbits: u8,
+    seed: Option<u64>,
+    num_partitions: Option<usize>,
+    n_samples_kmeans: Option<usize>,
+    kmeans_niters: usize,
+    max_points_per_centroid: usize,
+    kmeans_sample_max_bytes: usize,
+    kmeans_data_chunk_size: usize,
+    kmeans_centroid_chunk_size: usize,
+    codec_sample_max_tokens: usize,
+    num_threads: usize,
+    indexing_chunk_size: usize,
+    compression_batch_size: usize,
+    resume: bool,
+) -> PyResult<()> {
+    let options = FrozenBuildOptions {
+        device: build_device(device, num_threads)?,
+        indexing_chunk_size,
+        compression_batch_size,
+        ..FrozenBuildOptions::default()
+    };
+    let training = CodecTrainingOptions {
+        nbits,
+        codec_sample_max_tokens,
+        seed,
+    };
+    let clustering = KMeansOptions {
+        num_partitions,
+        n_samples_kmeans,
+        kmeans_niters,
+        max_points_per_centroid,
+        kmeans_sample_max_bytes,
+        kmeans_data_chunk_size,
+        kmeans_centroid_chunk_size,
+    };
+    py.allow_threads(move || {
+        indexing::build_index(
+            &embeddings_path,
+            &index_path,
+            &options,
+            training,
+            clustering,
             resume,
         )
     })

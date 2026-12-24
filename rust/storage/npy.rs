@@ -298,7 +298,21 @@ pub(crate) fn read_floats(path: &Path, shape: &[i64]) -> Result<Vec<f32>> {
         "Array layout changed during load: {}",
         path.display()
     );
-    let values = match header.dtype {
+    ensure!(
+        matches!(header.dtype, Dtype::F16 | Dtype::F32 | Dtype::F64),
+        "Expected floating-point dtype: {}", path.display()
+    );
+    let values = decode_f32(header.dtype, &bytes);
+    ensure!(
+        values.iter().all(|v| v.is_finite()),
+        "Non-finite index values: {}",
+        path.display()
+    );
+    Ok(values)
+}
+
+pub(crate) fn decode_f32(dtype: Dtype, bytes: &[u8]) -> Vec<f32> {
+    match dtype {
         Dtype::F16 => bytes
             .chunks_exact(2)
             .map(|row| half::f16::from_bits(u16::from_ne_bytes(row.try_into().unwrap())).to_f32())
@@ -311,14 +325,10 @@ pub(crate) fn read_floats(path: &Path, shape: &[i64]) -> Result<Vec<f32>> {
             .chunks_exact(8)
             .map(|row| f64::from_ne_bytes(row.try_into().unwrap()) as f32)
             .collect(),
-        _ => anyhow::bail!("Expected floating-point dtype: {}", path.display()),
-    };
-    ensure!(
-        values.iter().all(|v| v.is_finite()),
-        "Non-finite index values: {}",
-        path.display()
-    );
-    Ok(values)
+        Dtype::U8 => bytes.iter().map(|&value| f32::from(value)).collect(),
+        Dtype::I32 => bytes.chunks_exact(4).map(|value| i32::from_ne_bytes(value.try_into().unwrap()) as f32).collect(),
+        Dtype::I64 => bytes.chunks_exact(8).map(|value| i64::from_ne_bytes(value.try_into().unwrap()) as f32).collect(),
+    }
 }
 
 #[cfg(test)]

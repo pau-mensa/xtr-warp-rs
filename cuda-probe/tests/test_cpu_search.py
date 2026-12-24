@@ -12,6 +12,7 @@ import numpy as np
 from xtr_warp_cuda_probe import (
     CpuSearcher,
     build_from_centroids,
+    build_index,
     build_from_codec,
     delete_passages,
 )
@@ -187,6 +188,39 @@ class CpuSearchTests(unittest.TestCase):
             )
             self.assertEqual(len(np.load(output / "codes.compacted.npy")), 30)
             self.assertEqual(CpuSearcher(output).dim, 8)
+
+    def test_build_index_trains_seeded_centroids_from_embeddings(self):
+        """Train a complete index and check that tiling preserves the result."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "embeddings.npy"
+            vectors = np.eye(8, dtype=np.float32)[:2]
+            np.save(source, np.tile(vectors, (12, 1)))
+            np.save(source.with_suffix(".doclens.npy"), np.full(12, 2, dtype=np.int32))
+            outputs = [root / "small-tiles", root / "wide-tiles"]
+            for output, tile in zip(outputs, [1, 16], strict=True):
+                build_index(
+                    source,
+                    output,
+                    num_partitions=2,
+                    seed=3,
+                    kmeans_sample_max_bytes=8 * 4 * 16,
+                    kmeans_data_chunk_size=tile,
+                    kmeans_centroid_chunk_size=tile,
+                    indexing_chunk_size=3,
+                    compression_batch_size=5,
+                    num_threads=2,
+                )
+                centers = np.load(output / "centroids.npy")
+                np.testing.assert_array_equal(
+                    centers[np.argmax(centers, axis=1).argsort()], vectors
+                )
+                scores = CpuSearcher(output).search(vectors[:1], 1)
+                self.assertEqual(scores, [[(0, 1.0)]])
+            for output in outputs[0].glob("*.npy"):
+                np.testing.assert_array_equal(
+                    np.load(output), np.load(outputs[1] / output.name)
+                )
 
     def test_persistent_deletes(self):
         """A reloaded CPU searcher reads the native writer's int64 snapshot."""

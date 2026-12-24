@@ -5,5 +5,6 @@ pub use dense::CentroidLayout;
 pub mod encoding;
 pub mod index;
 pub(crate) mod int8_simd;
+pub(crate) mod kmeans;
 pub mod residual;
 pub mod search;

@@ -44,8 +44,6 @@ pub(super) fn train(
     options: CodecTrainingOptions,
     device: BuildDevice,
 ) -> Result<IndexMetadata> {
-    let dim = usize::try_from(source.dim())?;
-    packed_width(dim, options.nbits)?;
     let header = NpyHeader::open(centroids_path)?;
     let [count, width] = header.shape[..] else {
         anyhow::bail!("Expected a centroid matrix");
@@ -54,14 +52,34 @@ pub(super) fn train(
         count > 0 && width == source.dim(),
         "Centroid dimension does not match the embedding source"
     );
-    let centroids: Vec<_> = read_floats(centroids_path, &[count, width])?
-        .into_iter()
-        .map(f16::from_f32)
-        .collect();
+    fit(
+        source,
+        read_floats(centroids_path, &[count, width])?,
+        snapshot,
+        options,
+        device,
+    )
+}
+
+pub(super) fn fit(
+    source: &NpyEmbeddingSource,
+    centroids: Vec<f32>,
+    snapshot: &Path,
+    options: CodecTrainingOptions,
+    device: BuildDevice,
+) -> Result<IndexMetadata> {
+    let dim = usize::try_from(source.dim())?;
+    packed_width(dim, options.nbits)?;
+    let centroids: Vec<_> = centroids.into_iter().map(f16::from_f32).collect();
+    ensure!(
+        !centroids.is_empty() && centroids.len() % dim == 0,
+        "Invalid centroid layout"
+    );
     ensure!(
         centroids.iter().all(|value| value.is_finite()),
         "Centroids must be finite in FP16"
     );
+    let count = centroids.len() / dim;
     let heldout = heldout_embeddings(source, options.codec_sample_max_tokens, options.seed)?;
     let codes = match device {
         BuildDevice::Cpu { num_threads } => {
@@ -100,7 +118,6 @@ pub(super) fn train(
     let buckets = residual_buckets(&mut residuals, options.nbits)?;
     let threshold = nearest_rank_75(&mut norms)?;
 
-    let count = usize::try_from(count)?;
     let mut file = BufWriter::new(File::create(snapshot.join("centroids.npy"))?);
     write_header(&mut file, Dtype::F16, &[count, dim])?;
     for value in centroids {

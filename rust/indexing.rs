@@ -1,7 +1,9 @@
 //! Torch-independent indexing from a saved residual codec.
 
 mod codec;
+mod kmeans;
 pub use codec::CodecTrainingOptions;
+pub use kmeans::KMeansOptions;
 
 use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,
@@ -130,6 +132,8 @@ struct BuildInputs {
     #[serde(default)]
     training: Option<CodecTrainingOptions>,
     #[serde(default)]
+    clustering: Option<KMeansOptions>,
+    #[serde(default)]
     centroid_source: Option<SourceFileStamp>,
     device: BuildDevice,
     indexing_chunk_size: usize,
@@ -150,17 +154,19 @@ impl BuildInputs {
         codec_source: PathBuf,
         options: &FrozenBuildOptions,
         training: Option<CodecTrainingOptions>,
+        clustering: Option<KMeansOptions>,
     ) -> Result<Self> {
         Ok(Self {
             source: source.file_stamps()?,
             dim: source.dim(),
-            centroid_source: if training.is_some() {
+            centroid_source: if training.is_some() && clustering.is_none() {
                 Some(SourceFileStamp::read(&codec_source)?)
             } else {
                 None
             },
             codec_source,
             training,
+            clustering,
             // The thread budget changes execution time, independent of assignments.
             device: match options.device {
                 BuildDevice::Cpu { .. } => BuildDevice::Cpu { num_threads: 1 },
@@ -187,6 +193,7 @@ pub fn build_from_codec(
         index_path,
         options,
         None,
+        None,
         false,
     )
 }
@@ -203,6 +210,7 @@ pub fn resume_build_from_codec(
         codec_index,
         index_path,
         options,
+        None,
         None,
         true,
     )
@@ -224,6 +232,27 @@ pub fn build_from_centroids(
         index_path,
         options,
         Some(training),
+        None,
+        resume,
+    )
+}
+
+/// Train centroids and a residual codec, then build directly from NPY embeddings.
+pub fn build_index(
+    embeddings_path: &Path,
+    index_path: &Path,
+    options: &FrozenBuildOptions,
+    training: CodecTrainingOptions,
+    clustering: KMeansOptions,
+    resume: bool,
+) -> Result<IndexMetadata> {
+    build(
+        embeddings_path,
+        embeddings_path,
+        index_path,
+        options,
+        Some(training),
+        Some(clustering),
         resume,
     )
 }
@@ -234,6 +263,7 @@ fn build(
     index_path: &Path,
     options: &FrozenBuildOptions,
     training: Option<CodecTrainingOptions>,
+    clustering: Option<KMeansOptions>,
     resume: bool,
 ) -> Result<IndexMetadata> {
     ensure!(
@@ -264,7 +294,7 @@ fn build(
         "Output and codec index must differ"
     );
 
-    let inputs = BuildInputs::new(&source, codec_source, options, training)?;
+    let inputs = BuildInputs::new(&source, codec_source, options, training, clustering)?;
     let checkpoint = index_path.join(CHECKPOINT);
     // Acquire the source read lock before the output lock. The staged copy
     // remains immutable for the duration of this build and later resumes.
@@ -436,18 +466,24 @@ fn prepare_checkpoint(
 ) -> Result<TempDir> {
     let snapshot = new_stage(index_path)?;
     let codec = if let Some(training) = inputs.training {
-        let metadata = codec::train(
-            source,
-            &inputs.codec_source,
-            snapshot.path(),
-            training,
-            device,
-        )?;
-        ensure!(
-            inputs.centroid_source.as_ref() == Some(&SourceFileStamp::read(&inputs.codec_source)?),
-            "Centroid source changed during training"
-        );
-        metadata
+        if let Some(options) = inputs.clustering {
+            let centers = kmeans::train(source, options, device, training.seed)?;
+            codec::fit(source, centers, snapshot.path(), training, device)?
+        } else {
+            let metadata = codec::train(
+                source,
+                &inputs.codec_source,
+                snapshot.path(),
+                training,
+                device,
+            )?;
+            ensure!(
+                inputs.centroid_source.as_ref()
+                    == Some(&SourceFileStamp::read(&inputs.codec_source)?),
+                "Centroid source changed during training"
+            );
+            metadata
+        }
     } else {
         let _publication = read_guard(&inputs.codec_source)?;
         let metadata = IndexMetadata::load(&inputs.codec_source)?;
@@ -664,7 +700,7 @@ mod tests {
             ..FrozenBuildOptions::default()
         };
         let source = NpyEmbeddingSource::open(&embeddings)?;
-        let inputs = BuildInputs::new(&source, codec_index.clone(), &options, None)?;
+        let inputs = BuildInputs::new(&source, codec_index.clone(), &options, None, None)?;
         let stage = prepare_checkpoint(&output, &inputs, &source, options.device)?;
         let checkpoint = output.join(CHECKPOINT);
         fs::rename(stage.path(), &checkpoint)?;
