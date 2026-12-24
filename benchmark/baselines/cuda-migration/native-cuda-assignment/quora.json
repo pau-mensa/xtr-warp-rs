@@ -1,0 +1,33 @@
+{
+  "dataset": "quora",
+  "input": "First 1024 saved query token rows and the index centroids, cast to FP16",
+  "scope": "Resident codebook, including batch H2D and result D2H. Desktop GPU remains in use.",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "torch_version": "2.11.0+cu130",
+  "rows": 1024,
+  "centroids": 32768,
+  "dim": 96,
+  "mismatches": 0,
+  "torch_fp16_score_gaps": [],
+  "native": {
+    "seconds": [
+      0.000422605,
+      0.000348665,
+      0.000346045
+    ],
+    "setup_seconds": 0.079680869,
+    "median_seconds": 0.000348665,
+    "candidate_scratch_bytes": 4194304
+  },
+  "torch": {
+    "seconds": [
+      0.0003289840001343691,
+      0.00019916299970645923,
+      0.00018551199991634348,
+      0.0001681120002103853,
+      0.0013548670003729057
+    ],
+    "median_seconds": 0.00019916299970645923,
+    "peak_extra_allocated_bytes": 601891328
+  }
+}

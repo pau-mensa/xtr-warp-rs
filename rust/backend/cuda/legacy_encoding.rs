@@ -24,12 +24,12 @@ pub(crate) struct NativeCudaResidualEncoder {
 
 impl NativeCudaResidualEncoder {
     pub(crate) fn new(
-        ordinal: usize,
+        runtime: &NativeDeviceRuntime,
         nbits: u8,
         centroids: &Tensor,
         cutoffs: &Tensor,
     ) -> Result<Self> {
-        let device = Device::Cuda(ordinal);
+        let device = Device::Cuda(runtime.context.ordinal());
         let dims = centroids.size();
         ensure!(
             dims.len() == 2
@@ -41,7 +41,6 @@ impl NativeCudaResidualEncoder {
             "Invalid CUDA encoder codebook"
         );
         let packed_dim = i64::try_from(packed_width(usize::try_from(dims[1])?, nbits)?)?;
-        let runtime = NativeDeviceRuntime::new(ordinal)?;
         Ok(Self {
             context: runtime.context.clone(),
             function: runtime.function(function_name(nbits)?)?,

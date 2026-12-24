@@ -186,11 +186,20 @@ fn encode_chunks_inner(
     };
     #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
     let cuda_encoder = match device {
-        Device::Cuda(ordinal) if native_requested => Some(
-            crate::backend::cuda::legacy_encoding::NativeCudaResidualEncoder::new(
-                ordinal, plan.nbits, &codec.centroids, &bucket_cutoffs,
-            )?,
-        ),
+        Device::Cuda(ordinal) if native_requested => {
+            use crate::backend::cuda::{
+                legacy_encoding::NativeCudaResidualEncoder, legacy_runtime::NativeDeviceRuntime,
+            };
+            let own_runtime;
+            let runtime = match &assignment {
+                CentroidAssignment::Cuda(assigner) => assigner.runtime(),
+                _ => {
+                    own_runtime = NativeDeviceRuntime::new(ordinal)?;
+                    &own_runtime
+                }
+            };
+            Some(NativeCudaResidualEncoder::new(runtime, plan.nbits, &codec.centroids, &bucket_cutoffs)?)
+        }
         _ => None,
     };
     let CompletedPrefix {
@@ -444,14 +453,19 @@ pub(super) enum AssignmentBackend {
     #[default]
     Torch,
     NativeCpu,
+    NativeCuda,
 }
 
 impl AssignmentBackend {
     pub(super) fn select(device: Device) -> Self {
-        if device == Device::Cpu && std::env::var("XTR_WARP_NATIVE_ASSIGNMENT").as_deref() == Ok("1") {
-            Self::NativeCpu
-        } else {
-            Self::Torch
+        if std::env::var("XTR_WARP_NATIVE_ASSIGNMENT").as_deref() != Ok("1") {
+            return Self::Torch;
+        }
+        match device {
+            Device::Cpu => Self::NativeCpu,
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            Device::Cuda(_) => Self::NativeCuda,
+            _ => Self::Torch,
         }
     }
 }
@@ -459,6 +473,8 @@ impl AssignmentBackend {
 pub(super) enum CentroidAssignment<'a> {
     Torch(&'a Tensor),
     Cpu(CpuCentroidAssigner),
+    #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+    Cuda(crate::backend::cuda::legacy_assignment::NativeCudaCentroidAssigner),
 }
 
 impl<'a> CentroidAssignment<'a> {
@@ -474,6 +490,17 @@ impl<'a> CentroidAssignment<'a> {
                 let threads = usize::try_from(tch::get_num_threads().max(1))?.min(max_threads);
                 Ok(Self::Cpu(CpuCentroidAssigner::new(dim, &values, threads)?))
             }
+            AssignmentBackend::NativeCuda => {
+                #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+                if let Device::Cuda(ordinal) = device {
+                    return Ok(Self::Cuda(
+                        crate::backend::cuda::legacy_assignment::NativeCudaCentroidAssigner::new(
+                            ordinal, centroids,
+                        )?,
+                    ));
+                }
+                anyhow::bail!("Native assignment requires a CUDA device and adapter");
+            }
         }
     }
 
@@ -485,6 +512,8 @@ impl<'a> CentroidAssignment<'a> {
                 let codes = assignment.assign(&values)?;
                 Ok(Tensor::from_slice(&codes))
             }
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            Self::Cuda(assignment) => assignment.assign(embeddings),
         }
     }
 }

@@ -1,0 +1,33 @@
+{
+  "dataset": "lotte_lifestyle_dev_search",
+  "input": "First 1024 saved query token rows and the index centroids, cast to FP16",
+  "scope": "Resident codebook, including batch H2D and result D2H. Desktop GPU remains in use.",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "torch_version": "2.11.0+cu130",
+  "rows": 1024,
+  "centroids": 65536,
+  "dim": 128,
+  "mismatches": 0,
+  "torch_fp16_score_gaps": [],
+  "native": {
+    "seconds": [
+      0.000727219,
+      0.000666439,
+      0.000651968
+    ],
+    "setup_seconds": 0.076082443,
+    "median_seconds": 0.000666439,
+    "candidate_scratch_bytes": 8388608
+  },
+  "torch": {
+    "seconds": [
+      0.0004951259998051682,
+      0.0003554549998625589,
+      0.00034083499986081733,
+      0.000334593999923527,
+      0.00033329400002912735
+    ],
+    "median_seconds": 0.00034083499986081733,
+    "peak_extra_allocated_bytes": 669000192
+  }
+}
