@@ -211,3 +211,42 @@ def test_single_file_source_signature_includes_embedding_and_sidecar(
         path.stat().st_size
         for path in (embeddings_path, embeddings_path.with_suffix(".doclens.npy"))
     )
+
+
+@pytest.mark.parametrize("nbits", [2, 4])
+def test_native_cpu_encoding_matches_saved_torch_postings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nbits: int
+) -> None:
+    generator = torch.Generator().manual_seed(727)
+    docs = [torch.randn(7 + idx, 128, generator=generator) for idx in range(10)]
+    new_docs = [torch.randn(14, 128, generator=generator)]
+    options = {
+        "embeddings_source": docs,
+        "device": "cpu",
+        "seed": 11,
+        "num_partitions": 4,
+        "kmeans_niters": 2,
+        "indexing_chunk_size": 6,
+        "compression_batch_size": 15,
+        "show_progress": False,
+        "nbits": nbits,
+    }
+    legacy = tmp_path / "legacy"
+    native = tmp_path / "native"
+    for path in (legacy, native):
+        if path == legacy:
+            monkeypatch.delenv("XTR_WARP_NATIVE_ENCODER", raising=False)
+        else:
+            monkeypatch.setenv("XTR_WARP_NATIVE_ENCODER", "1")
+        index = XTRWarp(str(path))
+        index.create(**options)
+        index.add(new_docs, show_progress=False, reload=False)
+
+    for path in legacy.glob("*.npy"):
+        if path.name != "cluster_threshold.npy":
+            np.testing.assert_array_equal(np.load(path), np.load(native / path.name))
+    np.testing.assert_allclose(
+        np.load(legacy / "cluster_threshold.npy"),
+        np.load(native / "cluster_threshold.npy"),
+        rtol=1e-6,
+    )

@@ -11,6 +11,7 @@ use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
 use super::{compact, source::EmbeddingSource};
+use crate::backend::cpu::encoding::packed_width;
 use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
 use crate::index::encode::{
     compress_into_codes, discard_chunk_markers, encode_chunks, EncodeResult, CODE_BATCH_SIZE,
@@ -30,6 +31,8 @@ pub fn create_index(
     resume: bool,
     show_progress: bool,
 ) -> Result<()> {
+    packed_width(config.embedding_dim as usize, config.nbits)?;
+
     // Create the index directory if it doesn't exist
     std::fs::create_dir_all(&config.index_path)?;
     let writer = IndexWriter::lock(&config.index_path)?;

@@ -1,9 +1,11 @@
 use anyhow::{ensure, Context, Result};
+use half::f16;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
+use crate::backend::cpu::encoding::{packed_width, ResidualEncoder};
 use crate::storage::chunk::{chunk_files, ChunkMetadata};
 use crate::storage::npy::read_integer_vector;
 use crate::storage::sync_dir;
@@ -163,7 +165,21 @@ fn encode_chunks_inner(
     let mut all_norms: Vec<f32> = Vec::new();
 
     let end_chunk = start_chunk_idx.checked_add(plan.num_chunks).context("Chunk index overflow")?;
-    let packed_dim = i64::from(embedding_dim / 8) * i64::from(plan.nbits);
+    let dim = usize::try_from(embedding_dim)?;
+    let packed_dim = i64::try_from(packed_width(dim, plan.nbits)?)?;
+    let bucket_cutoffs = codec.bucket_cutoffs.as_ref().context("Encoding requires bucket cutoffs")?.contiguous();
+    let native_encoder = if device == Device::Cpu
+        && std::env::var("XTR_WARP_NATIVE_ENCODER").as_deref() == Ok("1")
+    {
+        Some(ResidualEncoder::new(
+            dim,
+            plan.nbits,
+            codec.centroids.f_reshape([-1])?.try_into()?,
+            (&bucket_cutoffs).try_into()?,
+        )?)
+    } else {
+        None
+    };
     let CompletedPrefix {
         mut chunk_stats,
         mut passage_offset,
@@ -206,7 +222,21 @@ fn encode_chunks_inner(
         for emb_batch_cpu in chk_embs_tensor.split(compression_batch_size, 0) {
             let emb_batch = emb_batch_cpu.to_device(device);
             let code_batch = compress_into_codes(&emb_batch, &codec.centroids);
-            chk_codes_list.push(code_batch.to_device(Device::Cpu));
+            let codes_cpu = code_batch.to_device(Device::Cpu);
+            if let Some(encoder) = &native_encoder {
+                let embeddings: Vec<f16> = emb_batch_cpu.f_reshape([-1])?.try_into()?;
+                let codes: Vec<i64> = (&codes_cpu).try_into()?;
+                let encoded = encoder.encode(&embeddings, &codes, collect_norms)?;
+                let packed = Tensor::from_slice(&encoded.packed)
+                    .reshape([codes_cpu.size()[0], packed_dim]);
+                chk_res_list.push(packed);
+                chk_codes_list.push(codes_cpu);
+                if let Some(norms) = encoded.norms {
+                    all_norms.extend(norms);
+                }
+                continue;
+            }
+            chk_codes_list.push(codes_cpu);
 
             let mut recon_centroids_batches: Vec<Tensor> = Vec::new();
             for sub_code_batch in code_batch.split(CODE_BATCH_SIZE, 0) {
@@ -225,7 +255,6 @@ fn encode_chunks_inner(
                 all_norms.extend(norms_vec);
             }
 
-            let bucket_cutoffs = codec.bucket_cutoffs.as_ref().unwrap().contiguous();
             res_batch = Tensor::bucketize(&res_batch, &bucket_cutoffs, true, false);
 
             let mut res_shape = res_batch.size();
@@ -239,10 +268,7 @@ fn encode_chunks_inner(
 
             let res_packed = packbits(&res_flat);
 
-            let shape = [
-                res_batch.size()[0],
-                (embedding_dim as i64) / 8 * (plan.nbits as i64),
-            ];
+            let shape = [res_batch.size()[0], packed_dim];
             chk_res_list.push(res_packed.reshape(&shape).to_device(Device::Cpu));
         }
 

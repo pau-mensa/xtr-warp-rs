@@ -1,5 +1,6 @@
 mod dense;
 pub use dense::CentroidLayout;
+pub mod encoding;
 pub mod index;
 pub(crate) mod int8_simd;
 pub mod residual;
