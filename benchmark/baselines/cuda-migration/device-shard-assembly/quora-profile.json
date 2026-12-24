@@ -1,0 +1,51 @@
+{
+  "dataset": "quora",
+  "queries": 32,
+  "threads": 4,
+  "placement": {
+    "cuda:0": 0.5,
+    "cpu": 0.5
+  },
+  "modes": {
+    "host_assembly": {
+      "transfers": {
+        "host_to_device": {
+          "calls": 100,
+          "bytes": 14196036
+        },
+        "device_to_host": {
+          "calls": 228,
+          "bytes": 16303964
+        },
+        "device_to_device": {
+          "calls": 256,
+          "bytes": 27770168
+        }
+      },
+      "runtime_synchronizations": {
+        "cudaDeviceSynchronize_v3020": 2,
+        "cudaStreamSynchronize_v3020": 368
+      }
+    },
+    "device_assembly": {
+      "transfers": {
+        "host_to_device": {
+          "calls": 131,
+          "bytes": 4456536
+        },
+        "device_to_host": {
+          "calls": 162,
+          "bytes": 6548480
+        },
+        "device_to_device": {
+          "calls": 256,
+          "bytes": 27770168
+        }
+      },
+      "runtime_synchronizations": {
+        "cudaDeviceSynchronize_v3020": 1,
+        "cudaStreamSynchronize_v3020": 309
+      }
+    }
+  }
+}

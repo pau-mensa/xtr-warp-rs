@@ -37,6 +37,10 @@ use crate::utils::types::{
     ShardedIndex,
 };
 
+#[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+#[path = "device_assembly.rs"]
+mod device_assembly;
+
 #[cfg(xtr_has_cuda_shim)]
 use crate::utils::cuda_stream::{set_current_stream, SavedStream, StreamPool, DEFAULT_MERGER_STREAMS};
 
@@ -395,23 +399,39 @@ impl PreparedCudaRanges {
     /// Partition in-flight queries by total candidate visits. A query larger
     /// than the budget runs alone; no probes or results are discarded.
     fn waves(&self, active: &[usize], max_rows: u64) -> Vec<std::ops::Range<usize>> {
-        let mut waves = Vec::new();
-        let mut start = 0;
-        let mut rows = 0u64;
-        for (i, &query) in active.iter().enumerate() {
-            let count = self.totals[query] as u64;
-            if i > start && rows.saturating_add(count) > max_rows {
-                waves.push(start..i);
-                start = i;
-                rows = 0;
-            }
-            rows = rows.saturating_add(count);
-        }
-        if start < active.len() {
-            waves.push(start..active.len());
-        }
-        waves
+        candidate_waves(active.iter().map(|&query| self.totals[query] as u64), max_rows)
     }
+}
+
+#[cfg(xtr_has_cuda_shim)]
+fn candidate_waves(totals: impl IntoIterator<Item = u64>, max_rows: u64) -> Vec<std::ops::Range<usize>> {
+    let mut waves = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    let mut rows = 0u64;
+    for (i, count) in totals.into_iter().enumerate() {
+        if i > start && rows.saturating_add(count) > max_rows {
+            waves.push(start..i);
+            start = i;
+            rows = 0;
+        }
+        rows = rows.saturating_add(count);
+        end = i + 1;
+    }
+    if start < end {
+        waves.push(start..end);
+    }
+    waves
+}
+
+fn native_wave_rows() -> Result<u64> {
+    let rows = match std::env::var("XTR_WARP_NATIVE_WAVE_ROWS") {
+        Ok(value) => value.parse::<u64>()?,
+        Err(std::env::VarError::NotPresent) => 4_000_000,
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(rows > 0, "XTR_WARP_NATIVE_WAVE_ROWS must be positive");
+    Ok(rows)
 }
 
 /// Scorer for sharded indices. For single-shard indices, queries flow through
@@ -470,6 +490,7 @@ impl ShardedScorer {
 
         let scoring_device = shared.scoring_device;
         let batch_size = config.batch_size;
+        anyhow::ensure!(batch_size > 0, "batch_size must be positive");
         let gemm_mode = std::env::var("XTR_WARP_NATIVE_GEMM").unwrap_or_default();
         let native_gemm_requested = scoring_device.is_cuda()
             && !matches!(gemm_mode.as_str(), "" | "0");
@@ -723,12 +744,12 @@ impl ShardedScorer {
         c: usize,
         k: usize,
         bar: &ProgressBar,
+        batch_size: usize,
     ) -> Result<PreparedBatch> {
         let shared = &self.index.shared;
         let nprobe = self.config.nprobe as usize;
         let n_queries = query.embeddings.size()[0] as usize;
         let num_shards = self.index.shards.len();
-        let batch_size = self.batch_size as usize;
         let batch_len = batch_size.min(n_queries - c);
 
         let batch_queries_raw = query.embeddings.narrow(0, c as i64, batch_len as i64);
@@ -909,6 +930,29 @@ impl ShardedScorer {
         c: usize,
         batch_len: usize,
     ) -> Result<Vec<(usize, ShardOut)>> {
+        let lanes = self.launch_cuda_shard_lanes(
+            si,
+            #[cfg(xtr_has_cuda_shim)]
+            parallel_pool,
+            per_query,
+            batch_queries,
+            subsets,
+            c,
+            batch_len,
+        )?;
+        batched_d2h_lanes(lanes)
+    }
+
+    fn launch_cuda_shard_lanes(
+        &self,
+        si: usize,
+        #[cfg(xtr_has_cuda_shim)] parallel_pool: Option<&StreamPool>,
+        per_query: &[Option<QueryState>],
+        batch_queries: &Tensor,
+        subsets: Option<&[Vec<i64>]>,
+        c: usize,
+        batch_len: usize,
+    ) -> Result<Vec<ShardLane>> {
         let nprobe = self.config.nprobe as usize;
         let shard = &self.index.shards[si];
 
@@ -1040,11 +1084,7 @@ impl ShardedScorer {
             }
         }
 
-        // Batched D2H for this CUDA shard: one `cat` + one D2H per
-        // column, then split back to per-query ShardOut. Replaces
-        // 5 × batch_len per-query D2Hs in Phase 3 with 4 big transfers.
-        // Ordering is stable (cat preserves input order).
-        batched_d2h_lanes(lanes)
+        Ok(lanes)
     }
 
     /// Runs Phase 0 then Phase 2 GPU sequentially. Used by the cross-batch
@@ -1061,7 +1101,7 @@ impl ShardedScorer {
         k: usize,
         bar: &ProgressBar,
     ) -> Result<PreparedBatch> {
-        let mut prep = self.phase_0_batch(query, masks, subsets, c, k, bar)?;
+        let mut prep = self.phase_0_batch(query, masks, subsets, c, k, bar, self.batch_size as usize)?;
         self.phase_2_gpu_batch(
             &prep.per_query,
             &prep.batch_queries.0,
@@ -1089,6 +1129,18 @@ impl ShardedScorer {
         let n_queries = query.embeddings.size()[0] as usize;
         if n_queries == 0 {
             return Ok(Vec::new());
+        }
+        if self.scoring_device.is_cuda()
+            && std::env::var("XTR_WARP_NATIVE_SHARD_ASSEMBLY").as_deref() == Ok("1")
+        {
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            {
+                anyhow::ensure!(self.merger.native_enabled(),
+                    "XTR_WARP_NATIVE_SHARD_ASSEMBLY=1 requires XTR_WARP_NATIVE_MERGER=1");
+                return self.rank_multi_shard_device_assembly(query, masks, subsets, k, bar);
+            }
+            #[cfg(not(all(feature = "cuda", xtr_has_cuda_shim)))]
+            anyhow::bail!("Native shard assembly requires the CUDA-enabled build with Torch stream shim");
         }
         if (n_queries as i64) <= self.batch_size {
             self.rank_multi_shard_single_batch(query, masks, subsets, k, bar)
@@ -1225,7 +1277,7 @@ impl ShardedScorer {
         let nprobe = self.config.nprobe as usize;
 
         // Phase 0 on main thread (einsum + centroid selection + partitioning).
-        let prep = self.phase_0_batch(query, masks, subsets, 0, k, bar)?;
+        let prep = self.phase_0_batch(query, masks, subsets, 0, k, bar, self.batch_size as usize)?;
 
         // Destructure so the spawn closure can borrow per_query/batch_queries
         // while main borrows &mut shard_outs via phase_2_gpu_batch. As
@@ -1358,14 +1410,26 @@ impl ShardedScorer {
         for lane in 0..active.len().min(pool.len()) {
             pool.get(lane).unwrap().synchronize();
         }
+        self.collect_native_topk(active, topk, batch_results, c, bar)
+    }
+
+    #[cfg(xtr_has_cuda_shim)]
+    fn collect_native_topk(
+        &self,
+        active: &[usize],
+        topk: Vec<DeferredTopK>,
+        batch_results: &mut [Option<SearchResult>],
+        c: usize,
+        bar: &ProgressBar,
+    ) -> Result<()> {
         let pid_tensors: Vec<&Tensor> = topk.iter().map(|t| &t.pids).collect();
         let score_tensors: Vec<&Tensor> = topk.iter().map(|t| &t.scores).collect();
-        let pids: Vec<i64> = Tensor::cat(&pid_tensors, 0)
-            .to_device(Device::Cpu)
+        let pids: Vec<i64> = Tensor::f_cat(&pid_tensors, 0)?
+            .f_to_device(Device::Cpu)?
             .try_into()?;
-        let scores: Vec<f32> = Tensor::cat(&score_tensors, 0)
-            .to_kind(Kind::Float)
-            .to_device(Device::Cpu)
+        let scores: Vec<f32> = Tensor::f_cat(&score_tensors, 0)?
+            .f_to_kind(Kind::Float)?
+            .f_to_device(Device::Cpu)?
             .try_into()?;
         let mut start = 0usize;
         for (&b, result) in active.iter().zip(&topk) {
@@ -1734,13 +1798,7 @@ impl ShardedScorer {
             // across allocations; four million visits keep ordinary waves
             // near a gigabyte while allowing one oversized query to finish.
             let wave_rows = if batch_native {
-                let rows = match std::env::var("XTR_WARP_NATIVE_WAVE_ROWS") {
-                    Ok(value) => value.parse::<u64>()?,
-                    Err(std::env::VarError::NotPresent) => 4_000_000,
-                    Err(error) => return Err(error.into()),
-                };
-                anyhow::ensure!(rows > 0, "XTR_WARP_NATIVE_WAVE_ROWS must be positive");
-                rows
+                native_wave_rows()?
             } else {
                 0
             };

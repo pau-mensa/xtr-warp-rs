@@ -476,6 +476,7 @@ impl ResultMerger {
                 mse_estimates,
                 nprobe,
                 k.max(max_candidates.min(n as usize)),
+                None,
             );
         }
 
@@ -611,6 +612,34 @@ impl ResultMerger {
         let top_pids_gpu = unique_pids_buf.index_select(0, &top_indices);
 
         Ok((top_pids_gpu, top_scores_gpu))
+    }
+
+    /// Reduce concatenated candidate buffers whose cells carry explicit
+    /// global query-token IDs. All shards contribute before the single top-k.
+    #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+    pub(crate) fn merge_mapped_cuda(
+        &self,
+        sizes: &Tensor,
+        pids: &Tensor,
+        scores: &Tensor,
+        cell_tokens: &Tensor,
+        mse: &Tensor,
+        k: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let native = self.native.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("Mapped CUDA assembly requires the native PID merger")
+        })?;
+        if pids.numel() == 0 {
+            return Ok((
+                Tensor::zeros([0], (Kind::Int64, pids.device())),
+                Tensor::zeros([0], (Kind::Float, pids.device())),
+            ));
+        }
+        native.merge(
+            sizes, pids, scores, mse, 1,
+            k.max(self.config.max_candidates.min(pids.numel())),
+            Some(cell_tokens),
+        )
     }
 }
 

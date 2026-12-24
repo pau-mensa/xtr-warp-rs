@@ -23,7 +23,7 @@ def set_mode(name, comparison, gemm_tile="32x64"):
     )
     os.environ["XTR_WARP_NATIVE_MERGER"] = (
         "1"
-        if comparison in {"selector", "prefix", "batch", "gemm"}
+        if comparison in {"selector", "prefix", "batch", "gemm", "shards"}
         or (comparison == "merger" and name == "native")
         else "0"
     )
@@ -34,7 +34,7 @@ def set_mode(name, comparison, gemm_tile="32x64"):
     else:
         os.environ["XTR_WARP_NATIVE_SELECTOR"] = (
             "1"
-            if comparison in {"batch", "gemm"}
+            if comparison in {"batch", "gemm", "shards"}
             or (comparison == "selector" and name == "native")
             else "0"
         )
@@ -45,6 +45,9 @@ def set_mode(name, comparison, gemm_tile="32x64"):
     )
     os.environ["XTR_WARP_NATIVE_GEMM"] = (
         gemm_tile if comparison == "gemm" and name == "native" else "0"
+    )
+    os.environ["XTR_WARP_NATIVE_SHARD_ASSEMBLY"] = (
+        "1" if comparison == "shards" and name == "native" else "0"
     )
 
 
@@ -100,6 +103,7 @@ def main():
     parser.add_argument("--profile-queries", type=int, default=32)
     parser.add_argument("--gemm-tile", choices=["16x32", "32x64"], default="32x64")
     parser.add_argument("--conditions", default="")
+    parser.add_argument("--num-threads", type=int, default=1)
     stages = parser.add_mutually_exclusive_group()
     stages.add_argument(
         "--compare-merger",
@@ -126,9 +130,16 @@ def main():
         action="store_true",
         help="compare FP32 GEMMs with native batched selection, scoring and merging",
     )
+    stages.add_argument(
+        "--compare-shard-assembly",
+        action="store_true",
+        help="compare host and device assembly for a 50/50 CUDA and CPU index",
+    )
     args = parser.parse_args()
     comparison = (
-        "gemm"
+        "shards"
+        if args.compare_shard_assembly
+        else "gemm"
         if args.compare_gemm
         else "batch"
         if args.compare_batch
@@ -140,8 +151,19 @@ def main():
         if args.compare_merger
         else "scorer"
     )
-    if min(args.rounds, args.top_k, args.batch_size, args.profile_queries) <= 0:
-        parser.error("rounds, top-k, batch-size and profile-queries must be positive")
+    if (
+        min(
+            args.rounds,
+            args.top_k,
+            args.batch_size,
+            args.profile_queries,
+            args.num_threads,
+        )
+        <= 0
+    ):
+        parser.error(
+            "rounds, top-k, batch-size, profile-queries and num-threads must be positive"
+        )
     if args.profile_mode is None and args.output is None:
         parser.error("--output is required for paired measurements")
     index_path = Path(".indices") / args.dataset
@@ -156,14 +178,15 @@ def main():
         raise ValueError("Queries and judgments differ in length")
 
     idx = XTRWarp(index=str(index_path))
-    idx.load("cuda", dtype=torch.float32)
+    placement = {"cuda:0": 0.5, "cpu": 0.5} if comparison == "shards" else "cuda"
+    idx.load(placement, dtype=torch.float32)
     bound, nprobe, threshold, budget, t_prime = idx.optimize_hyperparams(
         args.top_k, queries
     )
     options = dict(
         top_k=args.top_k,
         batch_size=args.batch_size,
-        num_threads=1,
+        num_threads=args.num_threads,
         show_progress=False,
         bound=bound,
         nprobe=nprobe,
@@ -247,11 +270,13 @@ def main():
     )
     if comparison == "prefix":
         report["prefix_coverage"] = prefix_coverage(queries, index_path, options)
-    if comparison in {"batch", "gemm"}:
+    if comparison in {"batch", "gemm", "shards"}:
         report["native_wave_rows"] = int(
             os.environ.get("XTR_WARP_NATIVE_WAVE_ROWS", "4000000")
         )
         report["native_token_row_limit"] = 1024
+    if comparison == "shards":
+        report["placement"] = placement
     if comparison == "gemm":
         report["native_gemm_tile"] = args.gemm_tile
     args.output.parent.mkdir(parents=True, exist_ok=True)

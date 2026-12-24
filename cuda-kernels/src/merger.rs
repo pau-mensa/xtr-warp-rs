@@ -6,7 +6,13 @@ const TOKEN_TILE: usize = 32;
 
 // The exclusive cumulative counts may contain equal values for empty cells.
 #[inline(always)]
-unsafe fn token_for_row(row: u64, ends: *const i64, cells: u32, nprobe: u32) -> usize {
+unsafe fn token_for_row(
+    row: u64,
+    ends: *const i64,
+    cell_tokens: *const i64,
+    cells: u32,
+    nprobe: u32,
+) -> usize {
     let mut lo = 0usize;
     let mut hi = cells as usize;
     while lo < hi {
@@ -17,7 +23,14 @@ unsafe fn token_for_row(row: u64, ends: *const i64, cells: u32, nprobe: u32) -> 
             hi = mid;
         }
     }
-    lo / nprobe as usize
+    if lo >= cells as usize {
+        return usize::MAX;
+    }
+    if cell_tokens.is_null() {
+        lo / nprobe as usize
+    } else {
+        unsafe { *cell_tokens.add(lo) as usize }
+    }
 }
 
 // Map finite FP32 scores to signed integer order, with a descending secondary
@@ -34,12 +47,14 @@ fn rank_key(score: f32, position: u32) -> i64 {
     ((ordered as i64) << 32) | (u32::MAX - position) as i64
 }
 
-#[kernel]
-pub unsafe fn xtr_reduce_pid_runs(
+#[inline(always)]
+unsafe fn reduce_pid_runs(
+    position: usize,
     sorted_pids: *const i64,
     sorted_rows: *const i64,
     scores: *const f32,
     cell_ends: *const i64,
+    cell_tokens: *const i64,
     mse: *const f32,
     sum_mse: *const f32,
     output: *mut i64,
@@ -48,7 +63,6 @@ pub unsafe fn xtr_reduce_pid_runs(
     nprobe: u32,
     tokens: u32,
 ) {
-    let position = thread::index_1d().get();
     if position >= rows as usize {
         return;
     }
@@ -70,7 +84,7 @@ pub unsafe fn xtr_reduce_pid_runs(
         let mut maxima = [0.0f32; TOKEN_TILE];
         for sorted_row in position..end {
             let row = unsafe { *sorted_rows.add(sorted_row) } as u64;
-            let token = unsafe { token_for_row(row, cell_ends, cells, nprobe) };
+            let token = unsafe { token_for_row(row, cell_ends, cell_tokens, cells, nprobe) };
             if token >= token_start && token - token_start < tile_len {
                 let delta = unsafe { *scores.add(row as usize) - *mse.add(token) };
                 if delta.is_nan() || delta == f32::INFINITY {
@@ -93,4 +107,71 @@ pub unsafe fn xtr_reduce_pid_runs(
         i64::MIN
     };
     unsafe { *output.add(position) = key };
+}
+
+#[kernel]
+pub unsafe fn xtr_reduce_pid_runs(
+    sorted_pids: *const i64,
+    sorted_rows: *const i64,
+    scores: *const f32,
+    cell_ends: *const i64,
+    mse: *const f32,
+    sum_mse: *const f32,
+    output: *mut i64,
+    rows: u32,
+    cells: u32,
+    nprobe: u32,
+    tokens: u32,
+) {
+    unsafe {
+        reduce_pid_runs(
+            thread::index_1d().get(),
+            sorted_pids,
+            sorted_rows,
+            scores,
+            cell_ends,
+            core::ptr::null(),
+            mse,
+            sum_mse,
+            output,
+            rows,
+            cells,
+            nprobe,
+            tokens,
+        )
+    }
+}
+
+#[kernel]
+pub unsafe fn xtr_reduce_pid_runs_mapped(
+    sorted_pids: *const i64,
+    sorted_rows: *const i64,
+    scores: *const f32,
+    cell_ends: *const i64,
+    cell_tokens: *const i64,
+    mse: *const f32,
+    sum_mse: *const f32,
+    output: *mut i64,
+    rows: u32,
+    cells: u32,
+    nprobe: u32,
+    tokens: u32,
+) {
+    unsafe {
+        reduce_pid_runs(
+            thread::index_1d().get(),
+            sorted_pids,
+            sorted_rows,
+            scores,
+            cell_ends,
+            cell_tokens,
+            mse,
+            sum_mse,
+            output,
+            rows,
+            cells,
+            nprobe,
+            tokens,
+        )
+    }
 }

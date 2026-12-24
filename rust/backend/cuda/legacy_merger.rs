@@ -13,21 +13,25 @@ const BLOCK_SIZE: u32 = 256;
 pub(crate) struct NativePidMerger {
     context: Arc<CudaContext>,
     reduce: Function,
+    reduce_mapped: Function,
     max_grid: u32,
 }
 
 impl NativePidMerger {
     pub(crate) fn new(runtime: &NativeDeviceRuntime) -> Result<Self> {
         let reduce = runtime.function("xtr_reduce_pid_runs")?;
+        let reduce_mapped = runtime.function("xtr_reduce_pid_runs_mapped")?;
         Ok(Self {
             context: runtime.context.clone(),
             reduce,
+            reduce_mapped,
             max_grid: runtime.max_grid.0,
         })
     }
 
-    /// Candidate sizes describe consecutive cells in token-major order. The
-    /// existing selector and candidate assembly guarantee nonnegative sizes
+    /// Candidate sizes describe consecutive cells in token-major order, or
+    /// arbitrary shard order with an explicit token ID per cell. The
+    /// selector and candidate assembly guarantee nonnegative sizes
     /// whose sum is the number of records. Sorting full i64 PIDs keeps all
     /// tokens for a document contiguous without a checked PID/token product.
     pub(crate) fn merge(
@@ -38,6 +42,7 @@ impl NativePidMerger {
         mse_estimates: &Tensor,
         nprobe: usize,
         budget: usize,
+        cell_tokens: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
         let device = Device::Cuda(self.context.ordinal());
         ensure!(
@@ -62,6 +67,19 @@ impl NativePidMerger {
             "Invalid candidate ranges"
         );
         let mut tokens = cells.div_ceil(nprobe);
+        let cell_tokens = if let Some(mapping) = cell_tokens {
+            ensure!(
+                mapping.device() == device
+                    && mapping.size() == sizes.size()
+                    && mapping.kind() == Kind::Int64,
+                "Invalid merger cell token mapping"
+            );
+            tokens = u32::try_from(mse_estimates.numel())?;
+            ensure!(tokens > 0, "Mapped candidate ranges require query tokens");
+            Some(mapping.contiguous())
+        } else {
+            None
+        };
         let grid = rows.div_ceil(BLOCK_SIZE);
         ensure!(
             grid <= self.max_grid,
@@ -83,7 +101,7 @@ impl NativePidMerger {
         let sum_mse = mse.sum(Kind::Float);
         let keys = Tensor::empty([i64::from(rows)], (Kind::Int64, device));
         let stream = borrow_current_stream(&self.context)?;
-        let mut pointers = [
+        let mut pointers = vec![
             sorted_pids.data_ptr(),
             sorted_rows.data_ptr(),
             scores.data_ptr(),
@@ -92,6 +110,12 @@ impl NativePidMerger {
             sum_mse.data_ptr(),
             keys.data_ptr(),
         ];
+        let function = if let Some(mapping) = cell_tokens.as_ref() {
+            pointers.insert(4, mapping.data_ptr());
+            &self.reduce_mapped
+        } else {
+            &self.reduce
+        };
         let mut args: Vec<*mut c_void> = pointers
             .iter_mut()
             .map(|p| std::ptr::from_mut(p).cast())
@@ -106,7 +130,7 @@ impl NativePidMerger {
         // prefix covers every row, and every thread owns its output position.
         let launched = unsafe {
             launch_kernel_on_stream(
-                &self.reduce,
+                function,
                 (grid, 1, 1),
                 (BLOCK_SIZE, 1, 1),
                 0,
@@ -120,10 +144,11 @@ impl NativePidMerger {
                 sorted_rows,
                 scores,
                 cell_ends,
+                cell_tokens,
                 mse,
                 sum_mse,
                 keys.shallow_clone(),
-                self.reduce.clone(),
+                function.clone(),
             ),
             &stream,
         );
@@ -207,7 +232,7 @@ mod tests {
         let mse = Tensor::from_slice(&mse).to_device(device);
         for budget in [1, 2, 5, 12] {
             let (top_pids, top_scores) =
-                native.merge(&sizes, &pids, &scores, &mse, nprobe, budget)?;
+                native.merge(&sizes, &pids, &scores, &mse, nprobe, budget, None)?;
             let top_pids: Vec<i64> = top_pids.to_device(Device::Cpu).try_into()?;
             let top_scores: Vec<f32> = top_scores.to_device(Device::Cpu).try_into()?;
             for (i, (&pid, &score)) in top_pids.iter().zip(&top_scores).enumerate() {

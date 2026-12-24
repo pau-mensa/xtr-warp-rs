@@ -121,3 +121,52 @@ def test_native_microbatch_matches_per_query(tmp_path, monkeypatch):
                 assert dict(a) == pytest.approx(dict(b), abs=1e-4)
     finally:
         idx.free()
+
+
+@pytest.mark.parametrize("cuda_first", [False, True])
+def test_device_shard_assembly_matches_host_assembly(tmp_path, monkeypatch, cuda_first):
+    """Shard-local cells retain their global token IDs through the final merge."""
+    torch.manual_seed(65)
+    dim = 96
+    idx = XTRWarp(index=str(tmp_path / "index"))
+    idx.create(
+        embeddings_source=[
+            torch.nn.functional.normalize(torch.randn(40, dim), dim=-1)
+            for _ in range(32)
+        ],
+        num_partitions=8,
+        kmeans_niters=4,
+        nbits=4,
+        seed=65,
+        device="cpu",
+    )
+    queries = torch.nn.functional.normalize(torch.randn(5, 37, dim), dim=-1)
+    queries[0] = 0
+    queries[1, 13:] = 0
+    placement = [("cuda:0", 0.5), ("cpu", 0.5)]
+    if not cuda_first:
+        placement.reverse()
+    idx.load(dict(placement), dtype=torch.float32)
+    monkeypatch.setenv("XTR_WARP_NATIVE_MERGER", "1")
+    try:
+        for streams, batch_size, wave_rows in [(0, 5, "1"), (4, 3, "4000000")]:
+            for subset in [None, [[0], [], [4, 19], [6, 90], [1, 2, 3]]]:
+                options = {
+                    "top_k": 10,
+                    "nprobe": 8,
+                    "centroid_score_threshold": 0.0,
+                    "batch_size": batch_size,
+                    "num_threads": 2,
+                    "cuda_streams": streams,
+                    "subset": subset,
+                    "show_progress": False,
+                }
+                monkeypatch.setenv("XTR_WARP_NATIVE_SHARD_ASSEMBLY", "0")
+                expected = idx.search(queries, **options)
+                monkeypatch.setenv("XTR_WARP_NATIVE_SHARD_ASSEMBLY", "1")
+                monkeypatch.setenv("XTR_WARP_NATIVE_WAVE_ROWS", wave_rows)
+                actual = idx.search(queries, **options)
+                assert actual == expected
+                assert not actual[0]
+    finally:
+        idx.free()
