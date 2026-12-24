@@ -1,8 +1,11 @@
 use anyhow::Result;
 use std::collections::HashSet;
+use std::fs::File;
 use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
+use crate::backend::cpu::codec_stats;
+use crate::storage::npy::{Dtype, NpyHeader};
 use crate::storage::compaction::{
     prepare_postings, CompactionOptions, PreparedPostings, DEFAULT_PARTITION_BYTES,
 };
@@ -182,6 +185,10 @@ pub(super) fn recalibrate_threshold(
         .to_device(device)
         .to_kind(Kind::Float);
 
+    anyhow::ensure!(matches!(nbits, 2 | 4), "Unsupported residual width");
+    let values_per_byte = 8 / usize::from(nbits);
+    anyhow::ensure!(dim > 0 && dim % values_per_byte == 0, "Invalid residual dimension");
+    let width = i64::try_from(dim / values_per_byte)?;
     let max_sample = 50_000i64;
     let mut all_approx: Vec<Tensor> = Vec::new();
     let mut total_sampled = 0i64;
@@ -195,10 +202,21 @@ pub(super) fn recalibrate_threshold(
         if !res_path.exists() {
             continue;
         }
-        let packed = Tensor::read_npy(&res_path)?.to_device(device);
-        let n = packed.size()[0];
-        let take = (max_sample - total_sampled).min(n);
-        let sample = packed.narrow(0, 0, take);
+        let mut file = File::open(&res_path)?;
+        let header = NpyHeader::read(&mut file)?;
+        let [rows, packed_dim] = header.shape[..] else {
+            anyhow::bail!("Invalid packed residual shape in chunk {chunk_idx}");
+        };
+        anyhow::ensure!(
+            header.dtype == Dtype::U8 && packed_dim == width,
+            "Invalid packed residual layout in chunk {chunk_idx}"
+        );
+        let take = (max_sample - total_sampled).min(rows);
+        if take == 0 {
+            continue;
+        }
+        let bytes = header.read_rows(&mut file, 0, take)?;
+        let sample = Tensor::f_from_data_size(&bytes, &[take, width], Kind::Uint8)?.to_device(device);
 
         let bucket_indices = unpack_residuals(&sample, nbits, dim as i64);
         let approx = bucket_weights
@@ -216,9 +234,13 @@ pub(super) fn recalibrate_threshold(
 
     // Cluster threshold: 75th percentile of L2 norms
     let norms = all_residuals.norm_scalaropt_dim(2, &[1], false);
-    let n = norms.size()[0];
-    let k = ((0.75 * n as f64).ceil() as i64).max(1).min(n);
-    let (threshold, _) = norms.kthvalue(k, 0, false);
+    let threshold = if codec_stats::enabled() {
+        let mut norms: Vec<f32> = norms.try_into()?;
+        Tensor::from(codec_stats::nearest_rank_75(&mut norms)?)
+    } else {
+        let n = norms.size()[0];
+        norms.kthvalue(n - n / 4, 0, false).0
+    };
     threshold
         .to_device(Device::Cpu)
         .write_npy(stage_path.join("cluster_threshold.npy"))?;

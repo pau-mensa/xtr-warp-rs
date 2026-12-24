@@ -11,7 +11,7 @@ use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
 use super::{compact, source::EmbeddingSource};
-use crate::backend::cpu::encoding::packed_width;
+use crate::backend::cpu::{codec_stats, encoding::packed_width};
 use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
 use crate::index::encode::{
     compress_into_codes, discard_chunk_markers, encode_chunks, EncodeResult, CODE_BATCH_SIZE,
@@ -428,10 +428,11 @@ fn train_residual_codec(
     device: Device,
     index_path: &str,
 ) -> Result<ResidualCodec> {
-    let total_samples = sample_embeddings.size()[0] as f64;
-    let heldout_sz = (0.05 * total_samples).min(50_000f64).round() as i64;
+    let total_samples = sample_embeddings.size()[0];
+    anyhow::ensure!(total_samples > 0, "Codec training requires a nonempty sample");
+    let heldout_sz = (0.05 * total_samples as f64).round().clamp(1.0, 50_000.0) as i64;
     let sample_splits =
-        sample_embeddings.split_with_sizes(&[total_samples as i64 - heldout_sz, heldout_sz], 0);
+        sample_embeddings.split_with_sizes(&[total_samples - heldout_sz, heldout_sz], 0);
 
     let heldout_samples = sample_splits[1].shallow_clone();
 
@@ -455,13 +456,18 @@ fn train_residual_codec(
 
     let heldout_res_raw = (&heldout_samples - &heldout_recon_embs).to_kind(Kind::Float);
 
+    let native_stats = codec_stats::enabled();
     // Compute cluster_threshold: 75th percentile of residual L2 norms.
     // Used later by centroid expansion to detect outlier embeddings.
     {
         let residual_norms = heldout_res_raw.norm_scalaropt_dim(2, &[1], false);
-        let n = residual_norms.size()[0];
-        let k = ((0.75 * n as f64).ceil() as i64).max(1).min(n);
-        let (threshold, _) = residual_norms.flatten(0, -1).kthvalue(k, 0, false);
+        let threshold = if native_stats {
+            let mut norms: Vec<f32> = residual_norms.to_device(Device::Cpu).try_into()?;
+            Tensor::from(codec_stats::nearest_rank_75(&mut norms)?)
+        } else {
+            let n = residual_norms.size()[0];
+            residual_norms.kthvalue(n - n / 4, 0, false).0
+        };
         threshold
             .to_device(Device::Cpu)
             .write_npy(Path::new(index_path).join("cluster_threshold.npy"))?;
@@ -472,16 +478,24 @@ fn train_residual_codec(
         .mean_dim(Some(&[0i64][..]), false, Kind::Float)
         .to_device(device);
 
-    let n_options = 2_i32.pow(nbits as u32);
-    let quantiles_base =
-        Tensor::arange_start(0, n_options.into(), (Kind::Float, device)) * (1.0 / n_options as f64);
-    let cutoff_quantiles = quantiles_base.narrow(0, 1, n_options as i64 - 1);
-    let weight_quantiles = &quantiles_base + (0.5 / n_options as f64);
-
-    let heldout_res_flat = heldout_res_raw.flatten(0, -1); // Flatten all residuals
-    let b_cutoffs = heldout_res_flat.quantile(&cutoff_quantiles, None, false, "linear"); // Results in [num_quantiles]
-
-    let b_weights = heldout_res_flat.quantile(&weight_quantiles, None, false, "linear"); // Results in [num_quantiles]
+    let heldout_res_flat = heldout_res_raw.flatten(0, -1);
+    let (b_cutoffs, b_weights) = if native_stats {
+        let mut values: Vec<f32> = heldout_res_flat.to_device(Device::Cpu).try_into()?;
+        let buckets = codec_stats::residual_buckets(&mut values, nbits)?;
+        (
+            Tensor::from_slice(&buckets.cutoffs).to_device(device),
+            Tensor::from_slice(&buckets.weights).to_device(device),
+        )
+    } else {
+        let n_options = 1i64 << nbits;
+        let base = Tensor::arange_start(0, n_options, (Kind::Float, device)) * (1.0 / n_options as f64);
+        let cutoff_quantiles = base.narrow(0, 1, n_options - 1);
+        let weight_quantiles = &base + (0.5 / n_options as f64);
+        (
+            heldout_res_flat.quantile(&cutoff_quantiles, None, false, "linear"),
+            heldout_res_flat.quantile(&weight_quantiles, None, false, "linear"),
+        )
+    };
 
     let final_codec = ResidualCodec::load(
         nbits,

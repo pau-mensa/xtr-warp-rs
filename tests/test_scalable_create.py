@@ -242,11 +242,14 @@ def test_native_encoding_matches_saved_torch_postings(
     for path in (legacy, native):
         if path == legacy:
             monkeypatch.delenv("XTR_WARP_NATIVE_ENCODER", raising=False)
+            monkeypatch.delenv("XTR_WARP_NATIVE_CODEC_STATS", raising=False)
         else:
             monkeypatch.setenv("XTR_WARP_NATIVE_ENCODER", "1")
+            monkeypatch.setenv("XTR_WARP_NATIVE_CODEC_STATS", "1")
         index = XTRWarp(str(path))
         index.create(**options)
         index.add(new_docs, show_progress=False, reload=False)
+        index.delete([0], compact_threshold=None).compact(show_progress=False, reload=False)
 
     for path in legacy.glob("*.npy"):
         if path.name != "cluster_threshold.npy":
