@@ -16,6 +16,7 @@ import glob
 import hashlib
 import json
 import logging
+import math
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -799,13 +800,7 @@ class XTRWarp:
 
         # Single device.
         if device == "auto":
-            device = (
-                "cuda"
-                if torch.cuda.is_available()
-                else "mps"
-                if torch.backends.mps.is_available()
-                else "cpu"
-            )
+            device = "cuda" if torch.cuda.is_available() else "cpu"
 
         if mmap and device != "cpu":
             logger.warning(
@@ -822,9 +817,11 @@ class XTRWarp:
         mmap: bool = True,
     ) -> "XTRWarp":
         """Load the index, optionally sharded across multiple devices."""
+        if any(not math.isfinite(ratio) or ratio < 0 for ratio in ratios.values()):
+            raise ValueError("Device ratios must be finite and nonnegative")
         total = sum(ratios.values())
-        if total <= 0:
-            raise ValueError("Device ratios must sum to a positive number")
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("Device ratios must sum to a finite positive number")
         ratios = {d: r / total for d, r in ratios.items()}
 
         warn_on_vram_overflow(ratios, self.index)

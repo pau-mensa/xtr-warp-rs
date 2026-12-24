@@ -6,6 +6,7 @@ pub mod embedding_source;
 pub mod metadata;
 pub mod npy;
 pub(crate) mod posting_publish;
+pub mod sharding;
 pub mod tombstones;
 
 pub(crate) fn sync_dir(path: &std::path::Path) -> anyhow::Result<()> {

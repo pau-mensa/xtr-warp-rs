@@ -1,5 +1,6 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use memmap2::Mmap;
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use crate::utils::types::{IndexMetadata, IndexShard, ShardedIndex, SharedIndexSt
 use crate::storage::compacted::{residuals_path, CompactedLayout};
 use crate::storage::npy::NpyHeader;
 use crate::storage::posting_publish::read_guard;
+use crate::storage::sharding::shard_boundaries;
 
 /// Compute C-contiguous strides for a given shape.
 fn compute_c_strides(shape: &[i64]) -> Vec<i64> {
@@ -122,7 +124,11 @@ impl IndexLoader {
         scoring_device: Device,
     ) -> Result<ShardedIndex> {
         let index_path = self.index_path.as_path();
+        let unique: HashSet<_> = device_ratios.iter().map(|(device, _)| *device).collect();
+        ensure!(unique.len() == device_ratios.len(), "Duplicate physical devices in shard map");
         let layout = CompactedLayout::open_locked(index_path)?;
+        let ratios: Vec<_> = device_ratios.iter().map(|(_, ratio)| *ratio).collect();
+        let boundaries = shard_boundaries(&layout.offsets, &ratios)?;
 
         // Shared small tensors — always Float32. The per-query ops (topk,
         // index_reduce, etc.) are faster in Float32 even on Blackwell; only
@@ -139,12 +145,11 @@ impl IndexLoader {
             .to_device(scoring_device);
 
         let sizes_compacted = Tensor::from_slice(&layout.sizes);
-        let boundaries = compute_shard_boundaries(&sizes_compacted, device_ratios)?;
 
         let mut shards = Vec::with_capacity(boundaries.len());
-        for (device, start, end) in &boundaries {
-            let start = *start;
-            let end = *end;
+        for ((device, _), cells) in device_ratios.iter().zip(boundaries) {
+            let start = cells.start;
+            let end = cells.end;
             let num_centroids_shard = (end - start) as i64;
 
             let emb_start = layout.offsets[start];
@@ -216,63 +221,6 @@ impl IndexLoader {
             shards,
         ))
     }
-}
-
-/// Compute per-shard centroid boundaries from device ratios.
-///
-/// Splits by **cumulative embedding count** so memory is proportional to ratio.
-/// Returns `(device, start_centroid_inclusive, end_centroid_exclusive)` per shard.
-fn compute_shard_boundaries(
-    sizes: &Tensor,
-    device_ratios: &[(Device, f64)],
-) -> Result<Vec<(Device, usize, usize)>> {
-    let num_centroids = sizes.size()[0] as usize;
-    let total_embeddings: i64 = sizes.sum(Kind::Int64).int64_value(&[]);
-
-    if num_centroids == 0 || total_embeddings == 0 || device_ratios.is_empty() {
-        return Ok(device_ratios
-            .iter()
-            .map(|(d, _)| (*d, 0usize, 0usize))
-            .collect());
-    }
-
-    // Normalize ratios to sum to 1.0
-    let ratio_sum: f64 = device_ratios.iter().map(|(_, r)| r).sum();
-    let ratios: Vec<(Device, f64)> = device_ratios
-        .iter()
-        .map(|(d, r)| (*d, r / ratio_sum))
-        .collect();
-
-    let cumsum = sizes.cumsum(0, Kind::Int64);
-    let cumsum_vec: Vec<i64> = cumsum.try_into()?;
-
-    let mut boundaries = Vec::with_capacity(ratios.len());
-    let mut running_ratio = 0.0;
-    let mut prev_end = 0usize;
-
-    for (i, (device, ratio)) in ratios.iter().enumerate() {
-        let start = prev_end;
-        let is_last = i == ratios.len() - 1;
-
-        if is_last {
-            // Last shard gets everything remaining
-            boundaries.push((*device, start, num_centroids));
-        } else {
-            running_ratio += ratio;
-            let target = (running_ratio * total_embeddings as f64).ceil() as i64;
-            // Find first centroid index where cumsum >= target
-            let end = cumsum_vec
-                .iter()
-                .position(|&cs| cs >= target)
-                .map(|idx| idx + 1) // position is 0-indexed, end is exclusive
-                .unwrap_or(num_centroids);
-            let end = end.max(start); // ensure end >= start
-            boundaries.push((*device, start, end));
-            prev_end = end;
-        }
-    }
-
-    Ok(boundaries)
 }
 
 /// Estimate index memory usage by reading only metadata and NPY headers.

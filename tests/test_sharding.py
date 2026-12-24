@@ -361,6 +361,25 @@ def test_sharded_ratio_normalization():
         _cleanup()
 
 
+def test_invalid_shard_ratios_are_rejected_before_loading(tmp_path):
+    """Reject invalid weights before reaching the index loader."""
+    for value in (float("nan"), float("inf"), -0.5):
+        index = XTRWarp(str(tmp_path))
+        with pytest.raises(ValueError, match="finite and nonnegative"):
+            index.load({"cpu": 1.0, "cuda:0": value})
+
+
+@requires_cuda
+def test_zero_share_cuda_shard_can_run_the_shared_scorer(tmp_path):
+    """The scoring device can run selection even with no local postings."""
+    index, _, queries = _fresh_index(str(tmp_path / "index"), num_docs=24)
+    for placement in ({"cuda:0": 0.0, "cpu": 1.0}, {"cpu": 1.0, "cuda:0": 0.0}):
+        index.load(placement)
+        assert index._searcher.scoring_device == "cuda:0"
+        assert all(len(results) == 10 for results in index.search(queries, **SEARCH_KWARGS))
+        index.free()
+
+
 def test_sharded_small_index():
     """Sharding should work on a very small index (few centroids)."""
     try:
