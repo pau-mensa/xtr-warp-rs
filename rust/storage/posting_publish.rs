@@ -96,6 +96,8 @@ pub(crate) fn new_stage(index_path: &Path) -> Result<TempDir> {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct MaintenanceFiles {
     pub(crate) previous_chunks: Option<usize>,
+    #[serde(default)]
+    pub(crate) incremental_start: Option<usize>,
     pub(crate) centroids: bool,
     pub(crate) codec_stats: bool,
 }
@@ -182,6 +184,7 @@ impl PendingPublication {
         ensure!(
             self.metadata
                 || (self.maintenance.previous_chunks.is_none()
+                    && self.maintenance.incremental_start.is_none()
                     && !self.maintenance.centroids
                     && !self.maintenance.codec_stats),
             "Maintenance publication requires index metadata"
@@ -244,16 +247,26 @@ impl PendingPublication {
                             .context("Embedding dimension overflow")?,
                 "Metadata does not match compacted postings"
             );
-            if let Some(previous) = self.maintenance.previous_chunks {
-                ensure!(meta.num_chunks <= previous, "Invalid compacted chunk count");
+            let full = self.maintenance.previous_chunks;
+            let incremental = self.maintenance.incremental_start;
+            ensure!(
+                full.is_none() || incremental.is_none(),
+                "Conflicting chunk publication modes"
+            );
+            if let Some(start) = full.map(|_| 0).or(incremental) {
+                ensure!(
+                    start <= meta.num_chunks
+                        && full.is_none_or(|previous| meta.num_chunks <= previous),
+                    "Invalid published chunk range"
+                );
                 let mut passages = 0usize;
                 let mut rows = 0usize;
-                for chunk in 0..meta.num_chunks {
+                for chunk in start..meta.num_chunks {
                     let names = chunk_files(chunk);
                     let counts = ChunkMetadata::load(&file(&names[4])?)?;
                     ensure!(
                         counts.passage_offset == passages && counts.embedding_offset == rows,
-                        "Invalid offsets in compacted chunk {chunk}"
+                        "Invalid offsets in published chunk {chunk}"
                     );
                     let payloads = names[..4]
                         .iter()
@@ -268,10 +281,12 @@ impl PendingPublication {
                         .context("Chunk row count overflow")?;
                     files.extend(names);
                 }
-                ensure!(
-                    passages == meta.num_passages && i64::try_from(rows)? == self.rows,
-                    "Compacted chunks do not match index metadata"
-                );
+                if full.is_some() {
+                    ensure!(
+                        passages == meta.num_passages && i64::try_from(rows)? == self.rows,
+                        "Compacted chunks do not match index metadata"
+                    );
+                }
             }
             let floats = [Dtype::F16, Dtype::F32, Dtype::F64];
             if self.maintenance.centroids {
@@ -392,17 +407,26 @@ mod tests {
         Ok(())
     }
 
-    fn interrupt(root: &Path, renamed: usize) -> Result<PathBuf> {
+    fn interrupt(root: &Path, renamed: usize, incremental: bool) -> Result<PathBuf> {
         generation(root, 12, 31, 2)?;
         chunk(root, 0, 12, 0)?;
-        chunk(root, 1, 23, 1)?;
+        if !incremental {
+            chunk(root, 1, 23, 1)?;
+        }
         array(root, "bucket_weights.npy", Dtype::F32, &[4], &[0; 16])?;
         File::create(root.join("residuals.repacked.compacted.npy"))?;
         delete_from_index(&[12], root)?;
 
         let stage = new_stage(root)?;
         generation(stage.path(), 23, 58, 1)?;
-        chunk(stage.path(), 0, 23, 0)?;
+        if incremental {
+            let mut metadata = IndexMetadata::load(stage.path())?;
+            metadata.num_chunks = 2;
+            metadata.save(stage.path())?;
+            chunk(stage.path(), 1, 23, 0)?;
+        } else {
+            chunk(stage.path(), 0, 23, 0)?;
+        }
         let pending = PendingPublication {
             staging_dir: stage
                 .path()
@@ -416,7 +440,8 @@ mod tests {
             packed_dim: 2,
             metadata: true,
             maintenance: MaintenanceFiles {
-                previous_chunks: Some(2),
+                previous_chunks: (!incremental).then_some(2),
+                incremental_start: incremental.then_some(1),
                 centroids: true,
                 codec_stats: false,
             },
@@ -435,7 +460,7 @@ mod tests {
         for renamed in 0..=11 {
             let dir = tempfile::tempdir()?;
             let root = dir.path();
-            let stage = interrupt(root, renamed)?;
+            let stage = interrupt(root, renamed, false)?;
             let previous_fd = File::open(root.join(POSTINGS[1]))?;
             let layout = CompactedLayout::open(root)?;
             assert_eq!(layout.metadata.num_centroids, 1);
@@ -462,10 +487,27 @@ mod tests {
     }
 
     #[test]
+    fn replays_incremental_chunks_without_replacing_the_earlier_prefix() -> Result<()> {
+        for renamed in 0..=11 {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let stage = interrupt(root, renamed, true)?;
+            let layout = CompactedLayout::open(root)?;
+            assert_eq!(layout.metadata.num_chunks, 2);
+            assert_eq!(read_integer_vector(&root.join("0.passage_ids.npy"))?, [12]);
+            assert_eq!(read_integer_vector(&root.join("1.passage_ids.npy"))?, [23]);
+            assert_eq!(read_integer_vector(&layout.codes_path)?, [23]);
+            assert!(!root.join(JOURNAL).exists());
+            assert!(!stage.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refuses_to_replay_an_invalid_stage() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let stage = interrupt(root, 1)?;
+        let stage = interrupt(root, 1, false)?;
         array(&stage, POSTINGS[3], Dtype::I64, &[2], &[0; 16])?;
         assert!(CompactedLayout::open(root).is_err());
         assert!(root.join(JOURNAL).exists());

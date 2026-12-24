@@ -539,6 +539,45 @@ def test_chunk_coalescing():
     _cleanup()
 
 
+def test_failed_coalescing_add_leaves_source_chunk_intact(tmp_path):
+    """Fail after staging the new source chunk, then retry across a chunk boundary."""
+    index_path = tmp_path / "index"
+    idx, _, _ = _fresh_index(index_name=str(index_path), num_docs=10)
+    original = {
+        index_path / name: (index_path / name).read_bytes()
+        for name in (
+            "0.codes.npy",
+            "0.residuals.npy",
+            "doclens.0.npy",
+            "0.passage_ids.npy",
+            "0.metadata.json",
+            "metadata.json",
+        )
+    }
+    offsets = index_path / "offsets.compacted.npy"
+    saved_offsets = offsets.read_bytes()
+    malformed = np.load(offsets)
+    malformed[-1] += 1
+    np.save(offsets, malformed)
+
+    new_docs = [torch.randn(2, DIM) for _ in range(260)]
+    with pytest.raises(RuntimeError, match="Persisted offsets"):
+        idx.add(new_docs, reload=False, show_progress=False)
+
+    assert all(path.read_bytes() == contents for path, contents in original.items())
+    assert not (index_path / "1.metadata.json").exists()
+    assert not (index_path / ".compaction-commit.json").exists()
+    offsets.write_bytes(saved_offsets)
+
+    assert idx.add(new_docs, reload=False, show_progress=False) == list(range(10, 270))
+    first = json.loads((index_path / "0.metadata.json").read_text())
+    second = json.loads((index_path / "1.metadata.json").read_text())
+    assert first["num_passages"] == 266
+    assert second["passage_offset"] == first["num_passages"]
+    assert second["embedding_offset"] == first["num_embeddings"]
+    assert second["num_passages"] == 4
+
+
 def test_multiple_sequential_adds():
     """Several sequential adds should all produce correct metadata and searchable results."""
     idx, _docs, queries = _fresh_index()

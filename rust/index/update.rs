@@ -1,5 +1,7 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use tch::{Device, IndexOp, Kind, Tensor};
 
@@ -8,9 +10,9 @@ use crate::index::compact::{
     recalibrate_threshold,
 };
 use crate::storage::npy::NpyHeader;
-use crate::storage::chunk::chunk_files;
+use crate::storage::chunk::{chunk_files, ChunkMetadata};
 use crate::storage::compaction_merge::prepare_incremental_postings;
-use crate::storage::posting_publish::{ new_stage, IndexWriter, MaintenanceFiles};
+use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
 use crate::storage::tombstones::{load_tombstones, remove_tombstones};
 use crate::index::encode::{
     encode_chunks, encode_chunks_with_norms, read_chunk_data, ChunkData, CHUNK_SIZE,
@@ -35,22 +37,21 @@ pub fn add_to_index(
 ) -> Result<AddResult> {
     let writer = IndexWriter::lock(index_path)?;
     let meta = IndexMetadata::load(index_path)?;
-    let next_pid = meta.next_passage_id;
-
-    let codec = load_codec_from_disk(index_path, meta.nbits, device)?;
-
     let num_new_docs = embeddings.num_docs();
-    let new_passage_ids: Vec<i64> = (next_pid..next_pid + num_new_docs as i64).collect();
-
-    // Check if we should coalesce into the last chunk
+    if num_new_docs == 0 {
+        return Ok(AddResult {
+            new_passage_ids: Vec::new(),
+            residual_norms: Vec::new(),
+            embedding_dim: meta.dim,
+        });
+    }
+    let next_pid = meta.next_passage_id;
+    let new_watermark = next_pid.checked_add(i64::try_from(num_new_docs)?)
+        .context("Passage ID watermark overflow")?;
+    let new_passage_ids: Vec<i64> = (next_pid..new_watermark).collect();
+    let codec = load_codec_from_disk(index_path, meta.nbits, device)?;
     let (start_chunk_idx, coalesce) = should_coalesce(index_path, &meta)?;
-
-    // If coalescing, read old chunk data into memory before encode overwrites it
-    let old_chunk = if coalesce {
-        Some(read_chunk_data(index_path, start_chunk_idx)?)
-    } else {
-        None
-    };
+    let stage = new_stage(index_path)?;
 
     let new_num_chunks = (num_new_docs as f64 / CHUNK_SIZE as f64).ceil().max(1.0) as usize;
     let plan = IndexPlan {
@@ -66,7 +67,7 @@ pub fn add_to_index(
         embeddings,
         &codec.centroids,
         &codec,
-        index_path,
+        stage.path(),
         device,
         meta.dim as u32,
         Some(&new_passage_ids),
@@ -77,12 +78,11 @@ pub fn add_to_index(
         show_progress,
     )?;
 
-    // If coalescing, prepend old data to the first new chunk
-    if let Some(old) = old_chunk {
-        prepend_chunk_data(index_path, start_chunk_idx, &old)?;
-    }
-
     let total_chunks = start_chunk_idx + encode_result.chunk_stats.len();
+    if coalesce {
+        let old = read_chunk_data(index_path, start_chunk_idx)?;
+        prepend_chunk_data(stage.path(), start_chunk_idx, total_chunks, &old)?;
+    }
     let residual_dim = (meta.dim * meta.nbits as usize) / 8;
 
     // Incremental merge: only process NEW embeddings, merge into existing compacted.
@@ -90,7 +90,7 @@ pub fn add_to_index(
     // so we filter to only include the new passage IDs.
     let new_pids_set: HashSet<i64> = new_passage_ids.iter().copied().collect();
     let partial = build_partial_compacted(
-        index_path,
+        stage.path(),
         start_chunk_idx,
         total_chunks,
         meta.num_centroids,
@@ -101,7 +101,7 @@ pub fn add_to_index(
 
     let prepared = prepare_incremental_postings(
         index_path,
-        new_stage(index_path)?,
+        stage,
         &partial,
         &HashSet::new(),
         meta.num_centroids,
@@ -111,9 +111,12 @@ pub fn add_to_index(
         &meta,
         prepared.stats(),
         total_chunks,
-        next_pid + num_new_docs as i64,
+        new_watermark,
     );
-    prepared.publish(&writer, Some(&updated), MaintenanceFiles::default())?;
+    prepared.publish(&writer, Some(&updated), MaintenanceFiles {
+        incremental_start: Some(start_chunk_idx),
+        ..MaintenanceFiles::default()
+    })?;
 
     Ok(AddResult {
         new_passage_ids,
@@ -141,6 +144,10 @@ pub fn update_in_index(
         embeddings.num_docs()
     );
 
+    if passage_ids.is_empty() {
+        return Ok(());
+    }
+
     let writer = IndexWriter::lock(index_path)?;
     let meta = IndexMetadata::load(index_path)?;
 
@@ -162,12 +169,13 @@ pub fn update_in_index(
         nbits: meta.nbits,
     };
 
+    let stage = new_stage(index_path)?;
     let encode_result = encode_chunks(
         &plan,
         embeddings,
         &codec.centroids,
         &codec,
-        index_path,
+        stage.path(),
         device,
         meta.dim as u32,
         Some(passage_ids),
@@ -183,7 +191,7 @@ pub fn update_in_index(
     let residual_dim = (meta.dim * meta.nbits as usize) / 8;
 
     let partial = build_partial_compacted(
-        index_path,
+        stage.path(),
         meta.num_chunks, // start from the first new chunk
         total_chunks,
         meta.num_centroids,
@@ -196,7 +204,7 @@ pub fn update_in_index(
     // We do this by rebuilding: remove old PIDs + merge new data.
     let prepared = prepare_incremental_postings(
         index_path,
-        new_stage(index_path)?,
+        stage,
         &partial,
         &updated_pids_set,
         meta.num_centroids,
@@ -204,7 +212,10 @@ pub fn update_in_index(
     )?;
     // The watermark is unchanged because the PIDs already exist.
     let updated = metadata_from_stats(&meta, prepared.stats(), total_chunks, meta.next_passage_id);
-    prepared.publish(&writer, Some(&updated), MaintenanceFiles::default())?;
+    prepared.publish(&writer, Some(&updated), MaintenanceFiles {
+        incremental_start: Some(meta.num_chunks),
+        ..MaintenanceFiles::default()
+    })?;
 
     // Updated PIDs are now live; preserve tombstones for other passages.
     remove_tombstones(passage_ids.iter().copied(), index_path)?;
@@ -257,6 +268,7 @@ pub fn compact_standalone(index_path: &Path, device: Device, show_progress: bool
     };
     prepared.publish(&writer, Some(&updated), MaintenanceFiles {
         previous_chunks: Some(meta.num_chunks),
+        incremental_start: None,
         centroids: pruned_centroids.is_some(),
         codec_stats,
     })?;
@@ -334,40 +346,40 @@ fn should_coalesce(index_path: &Path, meta: &IndexMetadata) -> Result<(usize, bo
     }
 }
 
-/// Prepend old chunk data to the chunk that `encode_chunks` just wrote.
-fn prepend_chunk_data(index_path: &Path, chunk_idx: usize, old: &ChunkData) -> Result<()> {
-    // Read new data (just written by encode_chunks)
-    let new = read_chunk_data(index_path, chunk_idx)?;
+/// Prepend the old tail chunk and adjust the staged chunk offsets.
+fn prepend_chunk_data(
+    stage: &Path,
+    first_chunk: usize,
+    end_chunk: usize,
+    old: &ChunkData,
+) -> Result<()> {
+    let new = read_chunk_data(stage, first_chunk)?;
+    let paths = chunk_files(first_chunk).map(|name| stage.join(name));
+    Tensor::cat(&[&old.codes, &new.codes], 0).write_npy(&paths[0])?;
+    Tensor::cat(&[&old.residuals, &new.residuals], 0).write_npy(&paths[1])?;
+    let doclens: Vec<i64> = old.doclens.iter().chain(&new.doclens).copied().collect();
+    let pids: Vec<i64> = old.pids.iter().chain(&new.pids).copied().collect();
+    Tensor::from_slice(&doclens).write_npy(&paths[2])?;
+    Tensor::from_slice(&pids).write_npy(&paths[3])?;
 
-    // Concatenate: old first, then new
-    let old_num_embs = old.codes.size()[0];
-    let new_num_embs = new.codes.size()[0];
-    Tensor::cat(&[old.codes.shallow_clone(), new.codes.shallow_clone()], 0)
-        .write_npy(index_path.join(format!("{}.codes.npy", chunk_idx)))?;
-    Tensor::cat(
-        &[old.residuals.shallow_clone(), new.residuals.shallow_clone()],
-        0,
-    )
-    .write_npy(index_path.join(format!("{}.residuals.npy", chunk_idx)))?;
-
-    let combined_doclens: Vec<i64> = old.doclens.iter().chain(&new.doclens).copied().collect();
-    Tensor::from_slice(&combined_doclens)
-        .write_npy(index_path.join(format!("doclens.{}.npy", chunk_idx)))?;
-
-    let combined_pids: Vec<i64> = old.pids.iter().chain(&new.pids).copied().collect();
-    Tensor::from_slice(&combined_pids)
-        .write_npy(index_path.join(format!("{}.passage_ids.npy", chunk_idx)))?;
-
-    // Update chunk metadata
-    let total_embs = old_num_embs + new_num_embs;
-    let chunk_meta = serde_json::json!({
-        "num_passages": combined_doclens.len(),
-        "num_embeddings": total_embs,
-        "embedding_offset": 0,
-    });
-    let meta_f = std::fs::File::create(index_path.join(format!("{}.metadata.json", chunk_idx)))?;
-    serde_json::to_writer(std::io::BufWriter::new(meta_f), &chunk_meta)?;
-
+    let old_rows = usize::try_from(old.codes.size()[0])?;
+    for chunk in first_chunk..end_chunk {
+        let path = stage.join(format!("{chunk}.metadata.json"));
+        let mut metadata = ChunkMetadata::load(&path)?;
+        if chunk == first_chunk {
+            metadata.num_passages = doclens.len();
+            metadata.num_embeddings = metadata.num_embeddings.checked_add(old_rows)
+                .context("Coalesced chunk row count overflow")?;
+        } else {
+            metadata.passage_offset = metadata.passage_offset.checked_add(old.doclens.len())
+                .context("Coalesced chunk passage offset overflow")?;
+            metadata.embedding_offset = metadata.embedding_offset.checked_add(old_rows)
+                .context("Coalesced chunk row offset overflow")?;
+        }
+        let mut file = BufWriter::new(File::create(path)?);
+        serde_json::to_writer(&mut file, &metadata)?;
+        file.flush()?;
+    }
     Ok(())
 }
 
