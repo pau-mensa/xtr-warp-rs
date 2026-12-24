@@ -168,9 +168,8 @@ fn encode_chunks_inner(
     let dim = usize::try_from(embedding_dim)?;
     let packed_dim = i64::try_from(packed_width(dim, plan.nbits)?)?;
     let bucket_cutoffs = codec.bucket_cutoffs.as_ref().context("Encoding requires bucket cutoffs")?.contiguous();
-    let native_encoder = if device == Device::Cpu
-        && std::env::var("XTR_WARP_NATIVE_ENCODER").as_deref() == Ok("1")
-    {
+    let native_requested = std::env::var("XTR_WARP_NATIVE_ENCODER").as_deref() == Ok("1");
+    let native_encoder = if native_requested && device == Device::Cpu {
         Some(ResidualEncoder::new(
             dim,
             plan.nbits,
@@ -179,6 +178,15 @@ fn encode_chunks_inner(
         )?)
     } else {
         None
+    };
+    #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+    let cuda_encoder = match device {
+        Device::Cuda(ordinal) if native_requested => Some(
+            crate::backend::cuda::legacy_encoding::NativeCudaResidualEncoder::new(
+                ordinal, plan.nbits, &codec.centroids, &bucket_cutoffs,
+            )?,
+        ),
+        _ => None,
     };
     let CompletedPrefix {
         mut chunk_stats,
@@ -222,6 +230,18 @@ fn encode_chunks_inner(
         for emb_batch_cpu in chk_embs_tensor.split(compression_batch_size, 0) {
             let emb_batch = emb_batch_cpu.to_device(device);
             let code_batch = compress_into_codes(&emb_batch, &codec.centroids);
+            #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
+            if let Some(encoder) = &cuda_encoder {
+                let (packed, norms) = encoder.encode(&emb_batch, &code_batch, collect_norms)?;
+                chk_codes_list.push(code_batch.to_device(Device::Cpu));
+                chk_res_list.push(packed.to_device(Device::Cpu));
+                if let Some(norms) = norms {
+                    let norms: Vec<f32> = norms.to_device(Device::Cpu).try_into()?;
+                    all_norms.extend(norms);
+                }
+                continue;
+            }
+
             let codes_cpu = code_batch.to_device(Device::Cpu);
             if let Some(encoder) = &native_encoder {
                 let embeddings: Vec<f16> = emb_batch_cpu.f_reshape([-1])?.try_into()?;

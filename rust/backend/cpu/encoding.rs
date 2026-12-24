@@ -15,6 +15,16 @@ pub fn packed_width(dim: usize, nbits: u8) -> Result<usize> {
     Ok(dim / 8 * usize::from(nbits))
 }
 
+pub(crate) fn validate_cutoffs(cutoffs: &[f32], nbits: u8) -> Result<()> {
+    ensure!(
+        matches!(nbits, 2 | 4)
+            && cutoffs.len() == (1 << nbits) - 1
+            && cutoffs.windows(2).all(|pair| pair[0] <= pair[1]),
+        "Invalid or unsorted encoder bucket boundaries"
+    );
+    Ok(())
+}
+
 /// A frozen codebook and its FP32 quantization boundaries. Assignments are
 /// supplied separately so this can serve as the reference for device kernels.
 pub struct ResidualEncoder {
@@ -37,10 +47,7 @@ impl ResidualEncoder {
             !centroids.is_empty() && centroids.len() % dim == 0,
             "Invalid encoder centroid layout"
         );
-        ensure!(
-            cutoffs.len() == (1 << nbits) - 1 && cutoffs.windows(2).all(|pair| pair[0] <= pair[1]),
-            "Invalid or unsorted encoder bucket boundaries"
-        );
+        validate_cutoffs(&cutoffs, nbits)?;
         Ok(Self {
             dim,
             nbits,

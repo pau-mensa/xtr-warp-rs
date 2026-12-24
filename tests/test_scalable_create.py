@@ -214,16 +214,22 @@ def test_single_file_source_signature_includes_embedding_and_sidecar(
 
 
 @pytest.mark.parametrize("nbits", [2, 4])
-def test_native_cpu_encoding_matches_saved_torch_postings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nbits: int
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_native_encoding_matches_saved_torch_postings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nbits: int, device: str
 ) -> None:
+    if device == "cuda" and (
+        not torch.cuda.is_available() or os.environ.get("XTR_WARP_NATIVE_CUDA") != "1"
+    ):
+        pytest.skip("requires the native CUDA adapter and XTR_WARP_NATIVE_CUDA=1")
     generator = torch.Generator().manual_seed(727)
     docs = [torch.randn(7 + idx, 128, generator=generator) for idx in range(10)]
     new_docs = [torch.randn(14, 128, generator=generator)]
     options = {
         "embeddings_source": docs,
-        "device": "cpu",
+        "device": device,
         "seed": 11,
+        "use_triton_kmeans": False,
         "num_partitions": 4,
         "kmeans_niters": 2,
         "indexing_chunk_size": 6,

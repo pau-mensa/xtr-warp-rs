@@ -1,9 +1,11 @@
 //! Device code compiled ahead of time, with an explicit raw CUDA launch ABI.
 
+#![feature(f16)]
 use cuda_device::{kernel, thread};
 
 mod adaptive_selector;
 mod dense;
+mod encoding;
 mod merger;
 mod residual;
 mod selector;

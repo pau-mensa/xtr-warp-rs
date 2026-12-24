@@ -1,12 +1,15 @@
 //! Native CUDA runtime and ahead-of-time compiled kernels.
 
 mod dense;
+mod encoding;
 mod residual;
 mod runtime;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy_dense;
+#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
+pub(crate) mod legacy_encoding;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy_merger;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
@@ -17,5 +20,6 @@ pub(crate) mod legacy_selector;
 pub(crate) mod legacy_transfer;
 
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};
+pub use encoding::CudaResidualEncoder;
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
 pub use runtime::{cuda_device_count, CudaRuntime};
