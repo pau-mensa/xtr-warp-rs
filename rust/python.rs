@@ -579,6 +579,13 @@ fn estimate_gpu_shards(
 #[pymodule]
 #[pyo3(name = "xtr_warp_rs")]
 fn python_module(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(feature = "native-python")]
+    {
+        let native = PyModule::new(_py, "native")?;
+        crate::native_python::register(&native)?;
+        m.add_submodule(&native)?;
+    }
+
     m.add_class::<SearchConfig>()?;
     m.add_class::<SearchResult>()?;
     m.add_class::<ShardedSearcher>()?;

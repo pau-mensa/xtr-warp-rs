@@ -2,6 +2,10 @@
 
 This independent PyO3 wheel exercises the native CPU searcher, CUDA decoder, fused scorer and centroid scoring without installing the production Python package. It uses the `xtr_warp_rs` Rust library with the legacy Torch feature disabled. The CUDA build embeds compiled PTX and dynamically loads the CUDA driver when requested.
 
+The probe and main extension share the Rust `native-python` bindings.
+A main extension built with both `legacy-torch` and `native-python`
+also exposes those operations under `xtr_warp.xtr_warp_rs.native`.
+
 Build from the repository root with CUDA Toolkit 13.0+ headers and libclang installed. The device artifact is generated as described in [cuda-kernels](../cuda-kernels/README.md).
 
 ```bash

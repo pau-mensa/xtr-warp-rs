@@ -17,7 +17,5 @@ default = ["cuda"]
 cuda = ["xtr_warp_rs/cuda"]
 
 [dependencies]
-anyhow = "1"
-numpy = "0.24"
 pyo3 = { version = "0.24.2", features = ["extension-module"] }
-xtr_warp_rs = { path = "..", default-features = false }
+xtr_warp_rs = { path = "..", default-features = false, features = ["native-python"] }

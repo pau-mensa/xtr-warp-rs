@@ -1,13 +1,11 @@
 use super::runtime_error;
+use crate::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
+use crate::indexing::{self, BuildDevice, CodecTrainingOptions, FrozenBuildOptions, KMeansOptions};
+use crate::storage::tombstones::delete_from_index;
 use numpy::{PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::path::PathBuf;
-use xtr_warp_rs::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
-use xtr_warp_rs::indexing::{
-    self, BuildDevice, CodecTrainingOptions, FrozenBuildOptions, KMeansOptions,
-};
-use xtr_warp_rs::storage::tombstones::delete_from_index;
 
 /// Build a new index from NPY rows and a saved residual codec.
 #[pyfunction]
