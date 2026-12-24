@@ -3,7 +3,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
-use crate::storage::compaction::{compact_postings, CompactionOptions, DEFAULT_PARTITION_BYTES};
+use crate::storage::compaction::{
+    prepare_postings, CompactionOptions, PreparedPostings, DEFAULT_PARTITION_BYTES,
+};
+use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
 use crate::storage::compacted::invalidate_repacked_residuals;
 use crate::utils::maybe_progress;
 use crate::utils::types::CompactStats;
@@ -47,8 +50,32 @@ pub fn compact_index(
     deleted_pids: &HashSet<i64>,
     show_progress: bool,
 ) -> Result<CompactStats> {
+    let writer = IndexWriter::lock(index_path)?;
+    prepare_compacted_index(
+        index_path,
+        new_stage(index_path)?,
+        num_chunks,
+        num_centroids,
+        embedding_dim,
+        nbits,
+        deleted_pids,
+        show_progress,
+    )?
+    .publish(&writer, None, MaintenanceFiles::default())
+}
+
+pub(super) fn prepare_compacted_index(
+    chunk_path: &Path,
+    stage: tempfile::TempDir,
+    num_chunks: usize,
+    num_centroids: usize,
+    embedding_dim: usize,
+    nbits: usize,
+    deleted_pids: &HashSet<i64>,
+    show_progress: bool,
+) -> Result<PreparedPostings> {
     let bar = maybe_progress(show_progress, (num_chunks as u64).saturating_mul(2), "Compacting");
-    let result = compact_postings(index_path, &CompactionOptions {
+    let result = prepare_postings(chunk_path, stage, &CompactionOptions {
         num_chunks,
         num_centroids,
         dim: embedding_dim,
@@ -406,8 +433,9 @@ pub fn remove_and_merge_compacted(
 /// Determines which centroids are actually used by scanning chunk codes
 /// directly (not relying on compacted sizes, which may be stale).
 /// Returns the new centroid count, or `None` if no centroids were pruned.
-pub fn prune_empty_centroids(
+pub(super) fn prune_empty_centroids(
     index_path: &Path,
+    stage_path: &Path,
     num_chunks: usize,
     device: Device,
 ) -> Result<Option<usize>> {
@@ -417,7 +445,7 @@ pub fn prune_empty_centroids(
     // Scan chunk codes to find which centroids are actually used
     let mut used = vec![false; old_count];
     for chunk_idx in 0..num_chunks {
-        let codes_path = index_path.join(format!("{}.codes.npy", chunk_idx));
+        let codes_path = stage_path.join(format!("{}.codes.npy", chunk_idx));
         if !codes_path.exists() {
             continue;
         }
@@ -451,12 +479,12 @@ pub fn prune_empty_centroids(
     // Rewrite centroids.npy
     let keep_tensor = Tensor::from_slice(&keep_indices);
     let new_centroids = centroids.index_select(0, &keep_tensor);
-    new_centroids.write_npy(index_path.join("centroids.npy"))?;
+    new_centroids.write_npy(stage_path.join("centroids.npy"))?;
 
     // Rewrite chunk codes with renumbered centroid IDs
     let remap_tensor = Tensor::from_slice(&old_to_new).to_device(device);
     for chunk_idx in 0..num_chunks {
-        let codes_path = index_path.join(format!("{}.codes.npy", chunk_idx));
+        let codes_path = stage_path.join(format!("{}.codes.npy", chunk_idx));
         if !codes_path.exists() {
             continue;
         }
@@ -464,6 +492,8 @@ pub fn prune_empty_centroids(
             .to_device(device)
             .to_kind(Kind::Int64);
         let new_codes = remap_tensor.index_select(0, &codes);
+        // An unchanged staged chunk may be a hard link to the live chunk.
+        std::fs::remove_file(&codes_path)?;
         new_codes.to_device(Device::Cpu).write_npy(&codes_path)?;
     }
 
@@ -476,16 +506,17 @@ pub fn prune_empty_centroids(
 /// via bucket weights, and recomputes:
 /// - `cluster_threshold.npy`: 75th percentile of residual L2 norms
 /// - `avg_residual.npy`: per-dimension mean absolute residual
-pub fn recalibrate_threshold(
+pub(super) fn recalibrate_threshold(
     index_path: &Path,
+    stage_path: &Path,
     num_chunks: usize,
     nbits: u8,
     dim: usize,
     device: Device,
-) -> Result<()> {
+) -> Result<bool> {
     let bucket_weights_path = index_path.join("bucket_weights.npy");
     if !bucket_weights_path.exists() {
-        return Ok(());
+        return Ok(false);
     }
     let bucket_weights = Tensor::read_npy(&bucket_weights_path)?
         .to_device(device)
@@ -500,7 +531,7 @@ pub fn recalibrate_threshold(
             break;
         }
 
-        let res_path = index_path.join(format!("{}.residuals.npy", chunk_idx));
+        let res_path = stage_path.join(format!("{}.residuals.npy", chunk_idx));
         if !res_path.exists() {
             continue;
         }
@@ -517,8 +548,8 @@ pub fn recalibrate_threshold(
         total_sampled += take;
     }
 
-    if all_approx.is_empty() {
-        return Ok(());
+    if total_sampled == 0 {
+        return Ok(false);
     }
 
     let all_residuals = Tensor::cat(&all_approx, 0); // [total_sampled, dim]
@@ -530,7 +561,7 @@ pub fn recalibrate_threshold(
     let (threshold, _) = norms.kthvalue(k, 0, false);
     threshold
         .to_device(Device::Cpu)
-        .write_npy(index_path.join("cluster_threshold.npy"))?;
+        .write_npy(stage_path.join("cluster_threshold.npy"))?;
 
     // Average residual: per-dimension mean absolute value
     let avg_residual = all_residuals
@@ -538,9 +569,9 @@ pub fn recalibrate_threshold(
         .mean_dim(Some(&[0i64][..]), false, Kind::Float);
     avg_residual
         .to_device(Device::Cpu)
-        .write_npy(index_path.join("avg_residual.npy"))?;
+        .write_npy(stage_path.join("avg_residual.npy"))?;
 
-    Ok(())
+    Ok(true)
 }
 
 /// Unpack quantized residuals from packed bytes back to bucket indices.

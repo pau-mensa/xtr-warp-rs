@@ -55,7 +55,8 @@ impl CpuIndex {
         index_path: &Path,
         centroid_layout: CentroidLayout,
     ) -> Result<Self> {
-        let layout = CompactedLayout::open(index_path)?;
+        let _publication = crate::storage::posting_publish::read_guard(index_path)?;
+        let layout = CompactedLayout::open_locked(index_path)?;
         let metadata = layout.metadata;
         let offsets = layout
             .offsets

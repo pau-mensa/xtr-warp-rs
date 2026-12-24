@@ -1,8 +1,9 @@
 //! Bounded compaction of encoded chunk rows into centroid posting lists.
 
 use super::{
-    compacted::invalidate_repacked_residuals,
+    metadata::IndexMetadata,
     npy::{read_integer_vector, write_header, Dtype, NpyHeader},
+    posting_publish::{self, IndexWriter, MaintenanceFiles, POSTINGS as FILES},
 };
 use anyhow::{ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -12,13 +13,6 @@ use std::path::{Path, PathBuf};
 
 const RECORD_HEADER_BYTES: usize = 16;
 const WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-const FILES: [&str; 4] = [
-    "codes.compacted.npy",
-    "residuals.compacted.npy",
-    "sizes.compacted.npy",
-    "offsets.compacted.npy",
-];
-
 pub const DEFAULT_PARTITION_BYTES: usize = 256 * 1024 * 1024;
 
 pub struct CompactStats {
@@ -34,14 +28,62 @@ pub struct CompactionOptions {
     pub partition_bytes: usize,
 }
 
+pub(crate) struct PreparedPostings {
+    stage: tempfile::TempDir,
+    stats: CompactStats,
+    centroids: i64,
+    packed_dim: i64,
+}
+
+impl PreparedPostings {
+    #[cfg(feature = "legacy-torch")]
+    pub(crate) fn stats(&self) -> &CompactStats {
+        &self.stats
+    }
+
+    pub(crate) fn publish(
+        self,
+        writer: &IndexWriter,
+        metadata: Option<&IndexMetadata>,
+        maintenance: MaintenanceFiles,
+    ) -> Result<CompactStats> {
+        posting_publish::publish(
+            writer,
+            self.stage,
+            self.stats.total_embeddings,
+            self.centroids,
+            self.packed_dim,
+            metadata,
+            maintenance,
+        )?;
+        Ok(self.stats)
+    }
+}
+
 /// Rebuild the posting files from the supplied encoded chunks. The caller
 /// resolves superseded document versions and updates index metadata.
 pub fn compact_postings(
     index_path: &Path,
     options: &CompactionOptions,
     deleted: &HashSet<i64>,
-    mut on_chunk: impl FnMut(),
+    on_chunk: impl FnMut(),
 ) -> Result<CompactStats> {
+    let writer = IndexWriter::lock(index_path)?;
+    let stage = posting_publish::new_stage(index_path)?;
+    prepare_postings(index_path, stage, options, deleted, on_chunk)?.publish(
+        &writer,
+        None,
+        MaintenanceFiles::default(),
+    )
+}
+
+pub(crate) fn prepare_postings(
+    chunk_path: &Path,
+    stage: tempfile::TempDir,
+    options: &CompactionOptions,
+    deleted: &HashSet<i64>,
+    mut on_chunk: impl FnMut(),
+) -> Result<PreparedPostings> {
     ensure!(matches!(options.nbits, 2 | 4), "Unsupported residual width");
     ensure!(
         options.partition_bytes > 0,
@@ -62,7 +104,7 @@ pub fn compact_postings(
 
     for chunk in 0..options.num_chunks {
         visit_chunk(
-            index_path,
+            chunk_path,
             chunk,
             options.num_centroids,
             None,
@@ -94,9 +136,6 @@ pub fn compact_postings(
     }
     let rows = *offsets.last().unwrap();
     let total_embeddings = i64::try_from(rows)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".compaction-")
-        .tempdir_in(index_path)?;
     let mut partitions = PartitionWriter {
         root: stage.path(),
         records_per_partition,
@@ -107,7 +146,7 @@ pub fn compact_postings(
     let mut next = offsets[..counts.len()].to_vec();
     for chunk in 0..options.num_chunks {
         visit_chunk(
-            index_path,
+            chunk_path,
             chunk,
             options.num_centroids,
             Some(width),
@@ -140,23 +179,19 @@ pub fn compact_postings(
         residuals.write_all(&residual_bytes)?;
         fs::remove_file(path)?;
     }
-    finish(pids)?;
-    finish(residuals)?;
+    pids.flush()?;
+    residuals.flush()?;
     write_array(&stage.path().join(FILES[2]), &counts)?;
     write_array(&stage.path().join(FILES[3]), &offsets)?;
 
-    // All four files are complete before publication. Replace the old
-    // inodes so readers that have live mappings are never truncated.
-    invalidate_repacked_residuals(index_path)?;
-    for name in FILES {
-        fs::rename(stage.path().join(name), index_path.join(name))?;
-    }
-    #[cfg(unix)]
-    File::open(index_path)?.sync_all()?;
-
-    Ok(CompactStats {
-        total_embeddings,
-        num_active_passages,
+    Ok(PreparedPostings {
+        stage,
+        stats: CompactStats {
+            total_embeddings,
+            num_active_passages,
+        },
+        centroids: i64::try_from(options.num_centroids)?,
+        packed_dim: i64::try_from(width)?,
     })
 }
 
@@ -332,13 +367,7 @@ fn write_array(path: &Path, entries: &[usize]) -> Result<()> {
     for &entry in entries {
         writer.write_all(&i64::try_from(entry)?.to_le_bytes())?;
     }
-    finish(writer)
-}
-
-fn finish(mut writer: BufWriter<File>) -> Result<()> {
-    writer.flush()?;
-    writer.get_ref().sync_all()?;
-    Ok(())
+    Ok(writer.flush()?)
 }
 
 #[cfg(test)]

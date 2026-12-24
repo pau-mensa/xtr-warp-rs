@@ -361,6 +361,8 @@ class XTRWarp:
     @staticmethod
     def _prepare_index_directory(index_path: str, *, resume: bool = False) -> None:
         """Prepare the index directory by cleaning or creating it."""
+        if os.path.isdir(index_path):
+            xtr_warp_rs.recover_compaction(index_path)
         if resume and os.path.isdir(index_path):
             # Keep the chunk checkpoints, but drop anything that is rebuilt
             # by finalization or that only a finished index can own.
@@ -770,8 +772,6 @@ class XTRWarp:
         self.dtype = dtype
         self._mmap = mmap
 
-        _ = self._load_metadata()
-
         # Explicit ratios.
         if isinstance(device, dict):
             return self._load_sharded(device, mmap=True)
@@ -820,6 +820,7 @@ class XTRWarp:
         searcher = xtr_warp_rs.ShardedSearcher(self.index, device_ratios_list, mmap)
         searcher.load()
 
+        self._metadata = json.loads(searcher.metadata_json())
         self._searcher = searcher
         self.devices = list(ratios.keys())
         self.device = self.devices[0]

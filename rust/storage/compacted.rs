@@ -2,6 +2,7 @@
 
 use super::metadata::IndexMetadata;
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
+use super::posting_publish::read_guard;
 use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,11 @@ pub struct CompactedLayout {
 
 impl CompactedLayout {
     pub fn open(index_path: &Path) -> Result<Self> {
+        let _publication = read_guard(index_path)?;
+        Self::open_locked(index_path)
+    }
+
+    pub(crate) fn open_locked(index_path: &Path) -> Result<Self> {
         let metadata = IndexMetadata::load(index_path)?;
         let centroid_count = i64::try_from(metadata.num_centroids)?;
         let dim = i64::try_from(metadata.dim)?;

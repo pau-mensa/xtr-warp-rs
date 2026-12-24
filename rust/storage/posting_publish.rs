@@ -1,0 +1,512 @@
+//! Recoverable publication of complete posting and metadata generations.
+
+use super::compacted::invalidate_repacked_residuals;
+use super::metadata::IndexMetadata;
+use super::npy::{read_integer_vector, Dtype, NpyHeader};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+use tempfile::{NamedTempFile, TempDir};
+
+const JOURNAL: &str = ".compaction-commit.json";
+const LOCK: &str = ".compaction.lock";
+const STAGE_PREFIX: &str = ".compaction-";
+pub(super) const POSTINGS: [&str; 4] = [
+    "codes.compacted.npy",
+    "residuals.compacted.npy",
+    "sizes.compacted.npy",
+    "offsets.compacted.npy",
+];
+
+pub(crate) struct IndexWriter<'a> {
+    index_path: &'a Path,
+    _lock: File,
+}
+
+impl<'a> IndexWriter<'a> {
+    pub(crate) fn lock(index_path: &'a Path) -> Result<Self> {
+        let lock = open_lock(index_path)?;
+        lock.lock()?;
+        if index_path.join(JOURNAL).try_exists()? {
+            let journal = File::open(index_path.join(JOURNAL))?;
+            let pending: PendingPublication = serde_json::from_reader(BufReader::new(journal))?;
+            pending
+                .replay(index_path)
+                .context("Recovering compaction publication")?;
+        }
+        Ok(Self {
+            index_path,
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.index_path
+    }
+}
+
+fn open_lock(index_path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(index_path.join(LOCK))
+}
+
+/// Hold this guard until all files for the snapshot have been opened.
+pub(crate) fn read_guard(index_path: &Path) -> Result<Option<File>> {
+    let path = index_path.join(LOCK);
+    let lock = match File::open(path) {
+        Ok(lock) => lock,
+        Err(err) if err.kind() == ErrorKind::NotFound => match open_lock(index_path) {
+            Ok(lock) => lock,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) && !index_path.join(JOURNAL).try_exists()? =>
+            {
+                return Ok(None);
+            },
+            Err(err) => return Err(err).context("Opening compaction lock"),
+        },
+        Err(err) => return Err(err).context("Opening compaction lock"),
+    };
+    loop {
+        lock.lock_shared()?;
+        if !index_path.join(JOURNAL).try_exists()? {
+            return Ok(Some(lock));
+        }
+        lock.unlock()?;
+        IndexWriter::lock(index_path)?;
+    }
+}
+
+pub(crate) fn new_stage(index_path: &Path) -> Result<TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .tempdir_in(index_path)?)
+}
+
+pub(crate) fn chunk_files(idx: usize) -> [String; 5] {
+    [
+        format!("{idx}.codes.npy"),
+        format!("{idx}.residuals.npy"),
+        format!("doclens.{idx}.npy"),
+        format!("{idx}.passage_ids.npy"),
+        format!("{idx}.metadata.json"),
+    ]
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct MaintenanceFiles {
+    pub(crate) previous_chunks: Option<usize>,
+    pub(crate) centroids: bool,
+    pub(crate) codec_stats: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingPublication {
+    staging_dir: String,
+    rows: i64,
+    centroids: i64,
+    packed_dim: i64,
+    metadata: bool,
+    maintenance: MaintenanceFiles,
+}
+
+pub(crate) fn publish(
+    writer: &IndexWriter,
+    stage: TempDir,
+    rows: i64,
+    centroids: i64,
+    packed_dim: i64,
+    metadata: Option<&IndexMetadata>,
+    maintenance: MaintenanceFiles,
+) -> Result<()> {
+    let index_path = writer.path();
+    if let Some(metadata) = metadata {
+        let mut file = File::create(stage.path().join("metadata.json"))?;
+        serde_json::to_writer_pretty(&mut file, metadata)?;
+    }
+    let pending = PendingPublication {
+        staging_dir: stage
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid compaction staging directory")?
+            .to_owned(),
+        rows,
+        centroids,
+        packed_dim,
+        metadata: metadata.is_some(),
+        maintenance,
+    };
+    let files = pending.validate(index_path, stage.path(), false)?;
+    for name in &files {
+        File::open(stage.path().join(name))?.sync_all()?;
+    }
+    sync_dir(stage.path())?;
+    let journal = NamedTempFile::new_in(index_path)?;
+    serde_json::to_writer(journal.as_file(), &pending)?;
+    journal.as_file().sync_all()?;
+    journal.persist(index_path.join(JOURNAL))?;
+    let staged_path = stage.keep();
+    // The durable journal precedes the first replacement of any live file.
+    sync_dir(index_path)?;
+    pending.finish(index_path, &staged_path, files)
+}
+
+impl PendingPublication {
+    fn replay(&self, index_path: &Path) -> Result<()> {
+        let name = Path::new(&self.staging_dir);
+        ensure!(
+            matches!(name.components().next(), Some(Component::Normal(_)))
+                && name.file_name() == Some(name.as_os_str())
+                && self
+                    .staging_dir
+                    .strip_prefix(STAGE_PREFIX)
+                    .is_some_and(|suffix| !suffix.is_empty()
+                        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())),
+            "Invalid compaction staging directory"
+        );
+        let stage = index_path.join(name);
+        ensure!(
+            fs::symlink_metadata(&stage)?.is_dir(),
+            "Invalid compaction staging directory"
+        );
+        let files = self.validate(index_path, &stage, true)?;
+        self.finish(index_path, &stage, files)
+    }
+
+    fn validate(&self, root: &Path, stage: &Path, replay: bool) -> Result<Vec<String>> {
+        ensure!(
+            self.rows >= 0 && self.centroids >= 0 && self.packed_dim > 0,
+            "Invalid compaction dimensions"
+        );
+        ensure!(
+            self.metadata
+                || (self.maintenance.previous_chunks.is_none()
+                    && !self.maintenance.centroids
+                    && !self.maintenance.codec_stats),
+            "Maintenance publication requires index metadata"
+        );
+        let file = |name: &str| -> Result<PathBuf> {
+            let path = stage.join(name);
+            let path = if replay && !path.try_exists()? {
+                root.join(name)
+            } else {
+                path
+            };
+            ensure!(
+                fs::symlink_metadata(&path)?.is_file(),
+                "Invalid publication file {}",
+                path.display()
+            );
+            Ok(path)
+        };
+        let check_npy = |name: &str, dtypes: &[Dtype], shape: &[i64]| -> Result<()> {
+            let header = NpyHeader::open(&file(name)?)?;
+            ensure!(
+                dtypes.contains(&header.dtype) && header.shape == shape,
+                "Invalid layout for {name} in compaction publication"
+            );
+            Ok(())
+        };
+
+        let boundary_count = self
+            .centroids
+            .checked_add(1)
+            .context("Centroid count overflow")?;
+        check_npy(POSTINGS[0], &[Dtype::I64], &[self.rows])?;
+        check_npy(POSTINGS[1], &[Dtype::U8], &[self.rows, self.packed_dim])?;
+        check_npy(POSTINGS[2], &[Dtype::I64], &[self.centroids])?;
+        check_npy(POSTINGS[3], &[Dtype::I64], &[boundary_count])?;
+        let sizes = read_integer_vector(&file(POSTINGS[2])?)?;
+        let offsets = read_integer_vector(&file(POSTINGS[3])?)?;
+        ensure!(
+            offsets.first() == Some(&0)
+                && offsets.last() == Some(&self.rows)
+                && sizes
+                    .iter()
+                    .zip(offsets.windows(2))
+                    .all(|(&size, pair)| size >= 0 && pair[0].checked_add(size) == Some(pair[1])),
+            "Invalid posting boundaries in compaction publication"
+        );
+
+        let mut files = POSTINGS.map(str::to_owned).to_vec();
+        if self.metadata {
+            let meta: IndexMetadata =
+                serde_json::from_reader(BufReader::new(File::open(file("metadata.json")?)?))?;
+            ensure!(
+                i64::try_from(meta.num_centroids)? == self.centroids
+                    && meta.num_embeddings == self.rows
+                    && matches!(meta.nbits, 2 | 4)
+                    && i64::try_from(meta.dim)?
+                        == self
+                            .packed_dim
+                            .checked_mul(8 / i64::from(meta.nbits))
+                            .context("Embedding dimension overflow")?,
+                "Metadata does not match compacted postings"
+            );
+            if let Some(previous) = self.maintenance.previous_chunks {
+                ensure!(meta.num_chunks <= previous, "Invalid compacted chunk count");
+                let mut passages = 0i64;
+                let mut rows = 0i64;
+                for chunk in 0..meta.num_chunks {
+                    let names = chunk_files(chunk);
+                    let counts: ChunkMetadata =
+                        serde_json::from_reader(BufReader::new(File::open(file(&names[4])?)?))?;
+                    ensure!(
+                        counts.passage_offset == passages
+                            && counts.embedding_offset == rows
+                            && counts.num_passages >= 0
+                            && counts.num_embeddings >= 0,
+                        "Invalid offsets in compacted chunk {chunk}"
+                    );
+                    check_npy(
+                        &names[0],
+                        &[Dtype::I32, Dtype::I64],
+                        &[counts.num_embeddings],
+                    )?;
+                    check_npy(
+                        &names[1],
+                        &[Dtype::U8],
+                        &[counts.num_embeddings, self.packed_dim],
+                    )?;
+                    check_npy(&names[2], &[Dtype::I32, Dtype::I64], &[counts.num_passages])?;
+                    check_npy(&names[3], &[Dtype::I32, Dtype::I64], &[counts.num_passages])?;
+                    passages = passages
+                        .checked_add(counts.num_passages)
+                        .context("Chunk passage count overflow")?;
+                    rows = rows
+                        .checked_add(counts.num_embeddings)
+                        .context("Chunk row count overflow")?;
+                    files.extend(names);
+                }
+                ensure!(
+                    passages == i64::try_from(meta.num_passages)? && rows == self.rows,
+                    "Compacted chunks do not match index metadata"
+                );
+            }
+            let floats = [Dtype::F16, Dtype::F32, Dtype::F64];
+            if self.maintenance.centroids {
+                check_npy(
+                    "centroids.npy",
+                    &floats,
+                    &[self.centroids, i64::try_from(meta.dim)?],
+                )?;
+                files.push("centroids.npy".to_owned());
+            }
+            if self.maintenance.codec_stats {
+                check_npy("cluster_threshold.npy", &floats, &[])?;
+                check_npy("avg_residual.npy", &floats, &[i64::try_from(meta.dim)?])?;
+                files.extend([
+                    "cluster_threshold.npy".to_owned(),
+                    "avg_residual.npy".to_owned(),
+                ]);
+            }
+            files.push("metadata.json".to_owned());
+        }
+        Ok(files)
+    }
+
+    fn finish(&self, root: &Path, stage: &Path, files: Vec<String>) -> Result<()> {
+        invalidate_repacked_residuals(root)?;
+        for name in files {
+            let source = stage.join(&name);
+            if source.try_exists()? {
+                fs::rename(source, root.join(name))?;
+            }
+        }
+        if let Some(previous) = self.maintenance.previous_chunks {
+            let meta = IndexMetadata::load(root)?;
+            for chunk in meta.num_chunks..previous {
+                for name in chunk_files(chunk) {
+                    match fs::remove_file(root.join(name)) {
+                        Ok(()) => (),
+                        Err(err) if err.kind() == ErrorKind::NotFound => (),
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+        sync_dir(root)?;
+        sync_dir(stage)?;
+        fs::remove_file(root.join(JOURNAL))?;
+        sync_dir(root)?;
+        let _ = fs::remove_dir_all(stage);
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct ChunkMetadata {
+    passage_offset: i64,
+    num_passages: i64,
+    num_embeddings: i64,
+    embedding_offset: i64,
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::compacted::CompactedLayout;
+    use crate::storage::npy::write_header;
+    use crate::storage::tombstones::{delete_from_index, load_tombstones};
+    use std::collections::HashSet;
+    use std::io::Write;
+
+    fn array(root: &Path, name: &str, dtype: Dtype, shape: &[usize], bytes: &[u8]) -> Result<()> {
+        let mut file = File::create(root.join(name))?;
+        write_header(&mut file, dtype, shape)?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn generation(root: &Path, pid: i64, packed_byte: u8, centroids: usize) -> Result<()> {
+        let metadata = IndexMetadata {
+            num_chunks: 1,
+            nbits: 2,
+            num_partitions: 2,
+            num_embeddings: 1,
+            avg_doclen: 1.0,
+            num_passages: 1,
+            next_passage_id: 24,
+            num_centroids: centroids,
+            dim: 8,
+            created_at: String::new(),
+        };
+        metadata.save(root)?;
+        array(root, POSTINGS[0], Dtype::I64, &[1], &pid.to_le_bytes())?;
+        array(root, POSTINGS[1], Dtype::U8, &[1, 2], &[packed_byte; 2])?;
+        let mut sizes = vec![0u8; centroids * 8];
+        sizes[0] = 1;
+        let mut offsets = vec![0u8; (centroids + 1) * 8];
+        for offset in offsets[8..].chunks_exact_mut(8) {
+            offset[0] = 1;
+        }
+        array(root, POSTINGS[2], Dtype::I64, &[centroids], &sizes)?;
+        array(root, POSTINGS[3], Dtype::I64, &[centroids + 1], &offsets)?;
+        array(
+            root,
+            "centroids.npy",
+            Dtype::F32,
+            &[centroids, 8],
+            &vec![0; centroids * 32],
+        )?;
+        Ok(())
+    }
+
+    fn chunk(root: &Path, id: usize, pid: i64, doc_offset: i64) -> Result<()> {
+        let names = chunk_files(id);
+        array(root, &names[0], Dtype::I32, &[1], &0i32.to_le_bytes())?;
+        array(root, &names[1], Dtype::U8, &[1, 2], &[0; 2])?;
+        array(root, &names[2], Dtype::I32, &[1], &1i32.to_le_bytes())?;
+        array(root, &names[3], Dtype::I64, &[1], &pid.to_le_bytes())?;
+        serde_json::to_writer(
+            File::create(root.join(&names[4]))?,
+            &serde_json::json!({
+                "passage_offset": doc_offset,
+                "embedding_offset": doc_offset,
+                "num_passages": 1,
+                "num_embeddings": 1
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn interrupt(root: &Path, renamed: usize) -> Result<PathBuf> {
+        generation(root, 12, 31, 2)?;
+        chunk(root, 0, 12, 0)?;
+        chunk(root, 1, 23, 1)?;
+        array(root, "bucket_weights.npy", Dtype::F32, &[4], &[0; 16])?;
+        File::create(root.join("residuals.repacked.compacted.npy"))?;
+        delete_from_index(&[12], root)?;
+
+        let stage = new_stage(root)?;
+        generation(stage.path(), 23, 58, 1)?;
+        chunk(stage.path(), 0, 23, 0)?;
+        let pending = PendingPublication {
+            staging_dir: stage
+                .path()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            rows: 1,
+            centroids: 1,
+            packed_dim: 2,
+            metadata: true,
+            maintenance: MaintenanceFiles {
+                previous_chunks: Some(2),
+                centroids: true,
+                codec_stats: false,
+            },
+        };
+        let files = pending.validate(root, stage.path(), false)?;
+        serde_json::to_writer(File::create(root.join(JOURNAL))?, &pending)?;
+        let stage = stage.keep();
+        for name in files.into_iter().take(renamed) {
+            fs::rename(stage.join(&name), root.join(name))?;
+        }
+        Ok(stage)
+    }
+
+    #[test]
+    fn replays_publication_after_each_replacement() -> Result<()> {
+        for renamed in 0..=11 {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let stage = interrupt(root, renamed)?;
+            let previous_fd = File::open(root.join(POSTINGS[1]))?;
+            let layout = CompactedLayout::open(root)?;
+            assert_eq!(layout.metadata.num_centroids, 1);
+            assert_eq!(layout.offsets, [0, 1]);
+            assert_eq!(read_integer_vector(&layout.codes_path)?, [23]);
+            assert_eq!(read_integer_vector(&root.join("0.passage_ids.npy"))?, [23]);
+            for name in chunk_files(1) {
+                assert!(!root.join(name).exists());
+            }
+            let mut residuals = File::open(layout.residuals_path)?;
+            let header = NpyHeader::read(&mut residuals)?;
+            assert_eq!(header.read_rows(&mut residuals, 0, 1)?, [58, 58]);
+            assert_eq!(load_tombstones(root)?, HashSet::from([12]));
+            assert!(!root.join("residuals.repacked.compacted.npy").exists());
+            assert!(!root.join(JOURNAL).exists());
+            assert!(!stage.exists());
+            let mut previous_fd = previous_fd;
+            let header = NpyHeader::read(&mut previous_fd)?;
+            let byte = if renamed < 2 { 31 } else { 58 };
+            assert_eq!(header.read_rows(&mut previous_fd, 0, 1)?, [byte, byte]);
+            assert_eq!(CompactedLayout::open(root)?.metadata.num_centroids, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_replay_an_invalid_stage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let stage = interrupt(root, 1)?;
+        array(&stage, POSTINGS[3], Dtype::I64, &[2], &[0; 16])?;
+        assert!(CompactedLayout::open(root).is_err());
+        assert!(root.join(JOURNAL).exists());
+        assert!(stage.join(POSTINGS[1]).exists());
+        assert!(root.join("residuals.repacked.compacted.npy").exists());
+        assert_eq!(IndexMetadata::load(root)?.num_centroids, 2);
+        Ok(())
+    }
+}

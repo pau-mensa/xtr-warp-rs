@@ -379,12 +379,21 @@ impl ShardedSearcher {
         }
     }
 
+    fn metadata_json(&self) -> PyResult<String> {
+        let index = self.sharded_index.as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("Index not loaded. Call load() first."))?;
+        serde_json::to_string(&index.shared.metadata)
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to serialize index metadata: {e}")))
+    }
+
     fn load(&mut self) -> PyResult<()> {
+        let _publication = crate::storage::posting_publish::read_guard(Path::new(&self.index_path))
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to open index snapshot: {e:#}")))?;
         let loader = IndexLoader::new(&self.index_path, self.use_mmap)
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to create loader: {}", e)))?;
 
         let sharded_index = loader
-            .load_sharded(&self.device_ratios, self.scoring_device)
+            .load_sharded_locked(&self.device_ratios, self.scoring_device)
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to load index: {}", e)))?;
 
         self.deleted_pids = crate::index::delete::load_tombstones(Path::new(&self.index_path))
@@ -453,6 +462,13 @@ impl ShardedSearcher {
 /// Estimate index memory usage by reading only metadata and NPY headers.
 /// Returns a dict of component name → size in bytes.
 #[pyfunction]
+fn recover_compaction(index: &str) -> PyResult<()> {
+    let _publication = crate::storage::posting_publish::read_guard(Path::new(index))
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to recover index: {e:#}")))?;
+    Ok(())
+}
+
+#[pyfunction]
 fn estimate_index_memory(
     _py: Python<'_>,
     index_path: String,
@@ -482,5 +498,6 @@ fn python_module(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compact, m)?)?;
     m.add_function(wrap_pyfunction!(append_centroids_py, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_index_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(recover_compaction, m)?)?;
     Ok(())
 }

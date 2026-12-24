@@ -11,6 +11,7 @@ use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
 use super::{compact, source::EmbeddingSource};
+use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
 use crate::index::encode::{compress_into_codes, encode_chunks, EncodeResult, CODE_BATCH_SIZE};
 use crate::utils::residual_codec::ResidualCodec;
 use crate::utils::types::{IndexConfig, IndexMetadata, IndexPlan};
@@ -27,6 +28,7 @@ pub fn create_index(
 ) -> Result<()> {
     // Create the index directory if it doesn't exist
     std::fs::create_dir_all(&config.index_path)?;
+    let writer = IndexWriter::lock(&config.index_path)?;
 
     let path_str = config
         .index_path
@@ -116,6 +118,7 @@ pub fn create_index(
         eprintln!("Encoding complete; compacting index with bounded disk partitions");
     }
     finalize_and_compact(
+        &writer,
         config,
         &index_plan,
         &encode_result,
@@ -311,6 +314,7 @@ fn sample_embeddings_bounded(
 }
 
 fn finalize_and_compact(
+    writer: &IndexWriter,
     config: &IndexConfig,
     plan: &IndexPlan,
     encode_result: &EncodeResult,
@@ -338,18 +342,17 @@ fn finalize_and_compact(
         dim: config.embedding_dim as usize,
         created_at: Utc::now().to_rfc3339(),
     };
-    meta.save(&config.index_path)?;
-
-    compact::compact_index(
+    compact::prepare_compacted_index(
         &config.index_path,
+        new_stage(&config.index_path)?,
         plan.num_chunks,
         centroids.size()[0] as usize,
         config.embedding_dim as usize,
         plan.nbits as usize,
-        config.device,
         &std::collections::HashSet::new(),
         show_progress,
-    )?;
+    )?
+    .publish(writer, Some(&meta), MaintenanceFiles::default())?;
 
     Ok(())
 }

@@ -9,6 +9,7 @@ use crate::utils::types::{IndexMetadata, IndexShard, ShardedIndex, SharedIndexSt
 
 use crate::storage::compacted::{residuals_path, CompactedLayout};
 use crate::storage::npy::{Dtype, NpyHeader};
+use crate::storage::posting_publish::read_guard;
 
 fn tensor_kind(dtype: Dtype) -> Kind {
     match dtype {
@@ -121,8 +122,17 @@ impl IndexLoader {
         device_ratios: &[(Device, f64)],
         scoring_device: Device,
     ) -> Result<ShardedIndex> {
+        let _publication = read_guard(&self.index_path)?;
+        self.load_sharded_locked(device_ratios, scoring_device)
+    }
+
+    pub(crate) fn load_sharded_locked(
+        &self,
+        device_ratios: &[(Device, f64)],
+        scoring_device: Device,
+    ) -> Result<ShardedIndex> {
         let index_path = self.index_path.as_path();
-        let layout = CompactedLayout::open(index_path)?;
+        let layout = CompactedLayout::open_locked(index_path)?;
 
         // Shared small tensors — always Float32. The per-query ops (topk,
         // index_reduce, etc.) are faster in Float32 even on Blackwell; only
@@ -278,6 +288,7 @@ fn compute_shard_boundaries(
 /// Estimate index memory usage by reading only metadata and NPY headers.
 /// Returns a map of component name → size in bytes.
 pub fn estimate_index_memory(index_path: &Path) -> Result<std::collections::HashMap<String, u64>> {
+    let _publication = read_guard(index_path)?;
     let metadata = IndexMetadata::load(index_path)?;
     let mut result = std::collections::HashMap::new();
 
