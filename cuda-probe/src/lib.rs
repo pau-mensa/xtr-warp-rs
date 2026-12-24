@@ -290,6 +290,7 @@ fn xtr_warp_cuda_probe(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(cpu::build_index, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::delete_passages, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::compact_index, module)?)?;
+    module.add_function(wrap_pyfunction!(cpu::append_centroids, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::add_from_npy, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::update_from_npy, module)?)?;
     #[cfg(feature = "cuda")]

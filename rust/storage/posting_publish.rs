@@ -16,7 +16,7 @@ use tempfile::{NamedTempFile, TempDir};
 const JOURNAL: &str = ".compaction-commit.json";
 const LOCK: &str = ".compaction.lock";
 const STAGE_PREFIX: &str = ".compaction-";
-pub(super) const POSTINGS: [&str; 4] = [
+pub(crate) const POSTINGS: [&str; 4] = [
     "codes.compacted.npy",
     "residuals.compacted.npy",
     "sizes.compacted.npy",
@@ -107,6 +107,8 @@ pub(crate) struct MaintenanceFiles {
     #[serde(default)]
     pub(crate) incremental_start: Option<usize>,
     pub(crate) centroids: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) centroid_growth: bool,
     pub(crate) codec_stats: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) threshold: bool,
@@ -200,6 +202,7 @@ impl PendingPublication {
                 || (self.maintenance.previous_chunks.is_none()
                     && self.maintenance.incremental_start.is_none()
                     && !self.maintenance.centroids
+                    && !self.maintenance.centroid_growth
                     && !self.maintenance.codec_stats
                     && !self.maintenance.threshold
                     && !self.maintenance.publish_codec),
@@ -238,8 +241,26 @@ impl PendingPublication {
             .centroids
             .checked_add(1)
             .context("Centroid count overflow")?;
-        check_npy(POSTINGS[0], &[Dtype::I64], &[self.rows])?;
-        check_npy(POSTINGS[1], &[Dtype::U8], &[self.rows, self.packed_dim])?;
+        let growth = self.maintenance.centroid_growth;
+        if growth {
+            ensure!(
+                self.maintenance.previous_chunks.is_none()
+                    && self.maintenance.incremental_start.is_none(),
+                "Centroid expansion cannot replace source chunks"
+            );
+            let pids = NpyHeader::open(&root.join(POSTINGS[0]))?;
+            let residuals = NpyHeader::open(&root.join(POSTINGS[1]))?;
+            ensure!(
+                matches!(pids.dtype, Dtype::I32 | Dtype::I64)
+                    && pids.shape == [self.rows]
+                    && residuals.dtype == Dtype::U8
+                    && residuals.shape == [self.rows, self.packed_dim],
+                "Invalid existing posting payloads for centroid expansion"
+            );
+        } else {
+            check_npy(POSTINGS[0], &[Dtype::I64], &[self.rows])?;
+            check_npy(POSTINGS[1], &[Dtype::U8], &[self.rows, self.packed_dim])?;
+        }
         check_npy(POSTINGS[2], &[Dtype::I64], &[self.centroids])?;
         check_npy(POSTINGS[3], &[Dtype::I64], &[boundary_count])?;
         let sizes = read_integer_vector(&file(POSTINGS[2])?)?;
@@ -254,7 +275,10 @@ impl PendingPublication {
             "Invalid posting boundaries in compaction publication"
         );
 
-        let mut files = POSTINGS.map(str::to_owned).to_vec();
+        let mut files: Vec<_> = POSTINGS[if growth { 2 } else { 0 }..]
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
         if self.metadata {
             let meta: IndexMetadata =
                 serde_json::from_reader(BufReader::new(File::open(file("metadata.json")?)?))?;
@@ -316,7 +340,7 @@ impl PendingPublication {
                 }
             }
             let floats = [Dtype::F16, Dtype::F32, Dtype::F64];
-            if self.maintenance.centroids || publish_codec {
+            if self.maintenance.centroids || growth || publish_codec {
                 check_npy(
                     "centroids.npy",
                     &floats,
@@ -558,6 +582,57 @@ mod tests {
             [23]
         );
         assert!(!root.join(JOURNAL).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn replays_centroid_growth_with_legacy_posting_payloads() -> Result<()> {
+        for renamed in 0..=4 {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            generation(root, 12, 31, 2)?;
+            array(root, POSTINGS[0], Dtype::I32, &[1], &12i32.to_le_bytes())?;
+            array(root, "bucket_weights.npy", Dtype::F32, &[4], &[0; 16])?;
+            File::create(root.join("residuals.repacked.compacted.npy"))?;
+
+            let stage = new_stage(root)?;
+            generation(stage.path(), 12, 31, 3)?;
+            for name in &POSTINGS[..2] {
+                fs::remove_file(stage.path().join(name))?;
+            }
+            let pending = PendingPublication {
+                staging_dir: stage
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                rows: 1,
+                centroids: 3,
+                packed_dim: 2,
+                metadata: true,
+                maintenance: MaintenanceFiles {
+                    centroid_growth: true,
+                    ..MaintenanceFiles::default()
+                },
+            };
+            let files = pending.validate(root, stage.path(), false)?;
+            assert_eq!(files.len(), 4);
+            serde_json::to_writer(File::create(root.join(JOURNAL))?, &pending)?;
+            let stage = stage.keep();
+            for name in files.into_iter().take(renamed) {
+                fs::rename(stage.join(&name), root.join(name))?;
+            }
+            let layout = CompactedLayout::open(root)?;
+            assert_eq!(layout.metadata.num_centroids, 3);
+            assert_eq!(layout.sizes, [1, 0, 0]);
+            assert_eq!(layout.offsets, [0, 1, 1, 1]);
+            assert_eq!(NpyHeader::open(&layout.codes_path)?.dtype, Dtype::I32);
+            assert_eq!(read_integer_vector(&layout.codes_path)?, [12]);
+            assert!(!root.join("residuals.repacked.compacted.npy").exists());
+            assert!(!stage.exists());
+        }
         Ok(())
     }
 

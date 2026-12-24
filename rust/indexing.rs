@@ -7,7 +7,7 @@ pub(crate) mod maintenance;
 pub use codec::CodecTrainingOptions;
 pub use incremental::{add_from_npy, update_from_npy};
 pub use kmeans::KMeansOptions;
-pub use maintenance::compact;
+pub use maintenance::{append_centroids, compact};
 
 use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,

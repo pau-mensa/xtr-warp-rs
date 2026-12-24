@@ -4,13 +4,15 @@ use super::codec::write_f32;
 use crate::backend::cpu::{codec_stats::nearest_rank_75, residual::decode_packed_bytes};
 use crate::storage::{
     chunk::{chunk_files, ChunkMetadata},
+    compacted::CompactedLayout,
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
     metadata::IndexMetadata,
     npy::{read_floats, read_integer_vector, write_header, Dtype, NpyHeader},
-    posting_publish::{new_stage, stage_file, IndexWriter, MaintenanceFiles},
+    posting_publish::{new_stage, publish, stage_file, IndexWriter, MaintenanceFiles, POSTINGS},
     tombstones::load_tombstones,
 };
 use anyhow::{ensure, Context, Result};
+use half::f16;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -19,6 +21,78 @@ use std::path::Path;
 
 const ARRAY_BLOCK_ROWS: i64 = 4096;
 const THRESHOLD_SAMPLE_ROWS: i64 = 50_000;
+
+/// Append empty posting lists and their centroids to an existing codebook.
+pub fn append_centroids(index_path: &Path, values: &[f32], dim: usize) -> Result<()> {
+    ensure!(
+        dim > 0 && values.len() % dim == 0,
+        "Invalid new centroid layout"
+    );
+    if values.is_empty() {
+        return Ok(());
+    }
+    let writer = IndexWriter::lock(index_path)?;
+    let CompactedLayout {
+        mut metadata,
+        mut sizes,
+        mut offsets,
+        packed_dim,
+        ..
+    } = CompactedLayout::open_locked_for_mutation(index_path)?;
+    ensure!(
+        metadata.dim == dim,
+        "New centroid dimension does not match the saved codec"
+    );
+    metadata.num_centroids = metadata
+        .num_centroids
+        .checked_add(values.len() / dim)
+        .context("Centroid count overflow")?;
+    let boundaries = metadata
+        .num_centroids
+        .checked_add(1)
+        .context("Centroid count overflow")?;
+    sizes.resize(metadata.num_centroids, 0);
+    offsets.resize(boundaries, metadata.num_embeddings);
+
+    let stage = new_stage(index_path)?;
+    let mut existing = File::open(index_path.join("centroids.npy"))?;
+    let header = NpyHeader::read(&mut existing)?;
+    let mut out = BufWriter::new(File::create(stage.path().join("centroids.npy"))?);
+    write_header(&mut out, header.dtype, &[metadata.num_centroids, dim])?;
+    ensure!(
+        io::copy(&mut existing, &mut out)? == header.data_len,
+        "Truncated existing centroid payload"
+    );
+    for &value in values {
+        let value = f16::from_f32(value);
+        ensure!(
+            value.is_finite(),
+            "New centroid values must be finite in FP16"
+        );
+        match header.dtype {
+            Dtype::F16 => out.write_all(&value.to_bits().to_le_bytes())?,
+            Dtype::F32 => out.write_all(&value.to_f32().to_le_bytes())?,
+            Dtype::F64 => out.write_all(&value.to_f64().to_le_bytes())?,
+            _ => anyhow::bail!("Expected a floating-point centroid table"),
+        }
+    }
+    out.flush()?;
+    drop(out);
+    write_integers(&stage.path().join(POSTINGS[2]), &sizes)?;
+    write_integers(&stage.path().join(POSTINGS[3]), &offsets)?;
+    publish(
+        &writer,
+        stage,
+        metadata.num_embeddings,
+        i64::try_from(metadata.num_centroids)?,
+        packed_dim,
+        Some(&metadata),
+        MaintenanceFiles {
+            centroid_growth: true,
+            ..MaintenanceFiles::default()
+        },
+    )
+}
 
 /// Reclaim tombstoned and superseded passages and republish the index.
 pub fn compact(index_path: &Path) -> Result<()> {

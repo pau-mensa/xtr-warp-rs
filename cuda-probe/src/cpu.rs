@@ -1,5 +1,5 @@
 use super::runtime_error;
-use numpy::{PyReadonlyArrayDyn, PyUntypedArrayMethods};
+use numpy::{PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::path::PathBuf;
@@ -221,6 +221,19 @@ pub(super) fn update_from_npy(
 #[pyfunction]
 pub(super) fn compact_index(py: Python<'_>, index_path: PathBuf) -> PyResult<()> {
     py.allow_threads(move || indexing::compact(&index_path))
+        .map_err(runtime_error)
+}
+
+/// Extend the saved codebook with unassigned centroids.
+#[pyfunction]
+pub(super) fn append_centroids(
+    py: Python<'_>,
+    index_path: PathBuf,
+    centroids: PyReadonlyArray2<'_, f32>,
+) -> PyResult<()> {
+    let dim = centroids.shape()[1];
+    let values = centroids.as_array().iter().copied().collect::<Vec<_>>();
+    py.allow_threads(move || indexing::append_centroids(&index_path, &values, dim))
         .map_err(runtime_error)
 }
 

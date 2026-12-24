@@ -22,6 +22,14 @@ impl CompactedLayout {
     }
 
     pub(crate) fn open_locked(index_path: &Path) -> Result<Self> {
+        Self::open_layout(index_path, residuals_path(index_path))
+    }
+
+    pub(crate) fn open_locked_for_mutation(index_path: &Path) -> Result<Self> {
+        Self::open_layout(index_path, index_path.join("residuals.compacted.npy"))
+    }
+
+    fn open_layout(index_path: &Path, residuals_path: PathBuf) -> Result<Self> {
         let metadata = IndexMetadata::load(index_path)?;
         let centroid_count = i64::try_from(metadata.num_centroids)?;
         let dim = i64::try_from(metadata.dim)?;
@@ -80,7 +88,6 @@ impl CompactedLayout {
         );
 
         let codes_path = index_path.join("codes.compacted.npy");
-        let residuals_path = residuals_path(index_path);
         let codes = NpyHeader::open(&codes_path)?;
         ensure!(
             matches!(codes.dtype, Dtype::I32 | Dtype::I64) && codes.shape == [rows],

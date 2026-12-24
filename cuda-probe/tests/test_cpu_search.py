@@ -13,6 +13,7 @@ import numpy as np
 from xtr_warp_cuda_probe import (
     CpuSearcher,
     add_from_npy,
+    append_centroids,
     build_from_centroids,
     build_from_codec,
     build_index,
@@ -159,6 +160,24 @@ class CpuSearchTests(unittest.TestCase):
 
     def check_compaction(self, output, nbits):
         """Reclaim deleted rows, then compact the index down to zero centroids."""
+        pids = output / "codes.compacted.npy"
+        residuals = output / "residuals.compacted.npy"
+        repacked = output / "residuals.repacked.compacted.npy"
+        repacked.touch()
+        original_inodes = (pids.stat().st_ino, residuals.stat().st_ino)
+        new_centroids = np.eye(8, dtype=np.float32)[2:4]
+        append_centroids(output, new_centroids)
+        np.testing.assert_array_equal(
+            np.load(output / "centroids.npy")[2:], new_centroids
+        )
+        np.testing.assert_array_equal(
+            np.load(output / "sizes.compacted.npy")[-2:], [0, 0]
+        )
+        np.testing.assert_array_equal(
+            np.load(output / "offsets.compacted.npy")[-3:], [6, 6, 6]
+        )
+        self.assertEqual((pids.stat().st_ino, residuals.stat().st_ino), original_inodes)
+        self.assertFalse(repacked.exists())
         delete_passages(output, [0, 3])
         compact_index(output)
         metadata = json.loads((output / "metadata.json").read_text())

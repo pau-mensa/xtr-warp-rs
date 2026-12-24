@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use tch::{Device, IndexOp, Kind, Tensor};
+use tch::{Device, Kind, Tensor};
 
 use crate::index::compact::build_partial_compacted;
 use crate::storage::chunk::{chunk_files, ChunkMetadata};
@@ -241,44 +241,14 @@ pub fn compact_standalone(index_path: &Path, _device: Device, show_progress: boo
 ///
 /// Called from Python after K-means on outlier embeddings produces new centroids.
 pub fn append_centroids(index_path: &Path, new_centroids: &Tensor) -> Result<()> {
-    let k_new = new_centroids.size()[0];
-    if k_new == 0 {
-        return Ok(());
-    }
-
-    let _writer = IndexWriter::lock(index_path)?;
-
-    // Append to centroids.npy
-    let old_centroids = Tensor::read_npy(index_path.join("centroids.npy"))?.to_device(Device::Cpu);
-    let combined = Tensor::cat(
-        &[
-            old_centroids,
-            new_centroids.to_device(Device::Cpu).to_kind(Kind::Half),
-        ],
-        0,
-    );
-    combined.write_npy(index_path.join("centroids.npy"))?;
-
-    // Extend sizes.compacted with zeros
-    let old_sizes =
-        Tensor::read_npy(index_path.join("sizes.compacted.npy"))?.to_device(Device::Cpu);
-    let ext = Tensor::zeros(&[k_new], (old_sizes.kind(), Device::Cpu));
-    Tensor::cat(&[old_sizes, ext], 0).write_npy(index_path.join("sizes.compacted.npy"))?;
-
-    // Extend offsets.compacted: new entries equal to old total
-    let old_offsets =
-        Tensor::read_npy(index_path.join("offsets.compacted.npy"))?.to_device(Device::Cpu);
-    let total = old_offsets.i(-1).int64_value(&[]);
-    let ext_offsets = Tensor::full(&[k_new], total, (old_offsets.kind(), Device::Cpu));
-    Tensor::cat(&[old_offsets, ext_offsets], 0)
-        .write_npy(index_path.join("offsets.compacted.npy"))?;
-
-    // Update metadata
-    let mut meta = IndexMetadata::load(index_path)?;
-    meta.num_centroids += k_new as usize;
-    meta.save(index_path)?;
-
-    Ok(())
+    let (_, dim) = new_centroids.size2()?;
+    let values: Vec<f32> = new_centroids
+        .to_device(Device::Cpu)
+        .to_kind(Kind::Half)
+        .to_kind(Kind::Float)
+        .reshape([-1])
+        .try_into()?;
+    crate::indexing::append_centroids(index_path, &values, usize::try_from(dim)?)
 }
 
 // ── Helpers ──

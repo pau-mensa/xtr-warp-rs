@@ -45,6 +45,9 @@ saved codec and stream the incoming NPY files and existing postings. The
 add path updates the cluster threshold and keeps the existing codebook.
 Reload a searcher after either operation.
 
+Use `append_centroids(index_path, centroids)` with a float32 NumPy matrix to
+extend the codebook with empty posting lists for future additions.
+
 Use `build_from_codec` to build a new index from the same NPY files and
 `.doclens.npy` sidecars used by the legacy package. Supply an existing index
 for its saved centroids and quantization parameters. The output uses the
