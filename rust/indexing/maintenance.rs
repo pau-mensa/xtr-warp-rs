@@ -8,7 +8,7 @@ use crate::storage::{
     metadata::IndexMetadata,
     npy::{read_floats, read_integer_vector, write_header, Dtype, NpyHeader},
     posting_publish::{new_stage, stage_file, IndexWriter, MaintenanceFiles},
-    tombstones::{load_tombstones, remove_tombstones},
+    tombstones::load_tombstones,
 };
 use anyhow::{ensure, Context, Result};
 use std::collections::HashSet;
@@ -85,10 +85,11 @@ pub(crate) fn compact_with_progress(
             previous_chunks: Some(previous_chunks),
             centroids: pruned.is_some(),
             codec_stats,
+            clear_tombstones: deleted.into_iter().collect(),
             ..MaintenanceFiles::default()
         },
     )?;
-    remove_tombstones(deleted, index_path)
+    Ok(())
 }
 
 fn filter_chunks(

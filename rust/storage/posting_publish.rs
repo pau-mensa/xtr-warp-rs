@@ -5,6 +5,7 @@ use super::compacted::invalidate_repacked_residuals;
 use super::metadata::IndexMetadata;
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
 use super::sync_dir;
+use super::tombstones::remove_published_tombstones;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -109,6 +110,8 @@ pub(crate) struct MaintenanceFiles {
     pub(crate) codec_stats: bool,
     #[serde(default)]
     pub(crate) publish_codec: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) clear_tombstones: Vec<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -198,6 +201,12 @@ impl PendingPublication {
                     && !self.maintenance.codec_stats
                     && !self.maintenance.publish_codec),
             "Maintenance publication requires index metadata"
+        );
+        ensure!(
+            self.maintenance.clear_tombstones.is_empty()
+                || self.maintenance.previous_chunks.is_some()
+                || self.maintenance.incremental_start.is_some(),
+            "Tombstone cleanup requires publication of source chunks"
         );
         let file = |name: &str| -> Result<PathBuf> {
             let path = stage.join(name);
@@ -356,6 +365,7 @@ impl PendingPublication {
         }
         sync_dir(root)?;
         sync_dir(stage)?;
+        remove_published_tombstones(self.maintenance.clear_tombstones.iter().copied(), root)?;
         fs::remove_file(root.join(JOURNAL))?;
         sync_dir(root)?;
         let _ = fs::remove_dir_all(stage);
@@ -440,6 +450,9 @@ mod tests {
         array(root, "bucket_weights.npy", Dtype::F32, &[4], &[0; 16])?;
         File::create(root.join("residuals.repacked.compacted.npy"))?;
         delete_from_index(&[12], root)?;
+        if incremental {
+            delete_from_index(&[23], root)?;
+        }
 
         let stage = new_stage(root)?;
         generation(stage.path(), 23, 58, 1)?;
@@ -468,6 +481,7 @@ mod tests {
                 incremental_start: incremental.then_some(1),
                 centroids: true,
                 codec_stats: false,
+                clear_tombstones: if incremental { vec![23] } else { Vec::new() },
                 ..MaintenanceFiles::default()
             },
         };
@@ -522,9 +536,25 @@ mod tests {
             assert_eq!(read_integer_vector(&root.join("0.passage_ids.npy"))?, [12]);
             assert_eq!(read_integer_vector(&root.join("1.passage_ids.npy"))?, [23]);
             assert_eq!(read_integer_vector(&layout.codes_path)?, [23]);
+            assert_eq!(load_tombstones(root)?, HashSet::from([12]));
             assert!(!root.join(JOURNAL).exists());
             assert!(!stage.exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_after_interrupted_update_survives_replay() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        interrupt(root, 11, true)?;
+        delete_from_index(&[23], root)?;
+        assert_eq!(load_tombstones(root)?, HashSet::from([12, 23]));
+        assert_eq!(
+            read_integer_vector(&CompactedLayout::open(root)?.codes_path)?,
+            [23]
+        );
+        assert!(!root.join(JOURNAL).exists());
         Ok(())
     }
 

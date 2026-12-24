@@ -1,6 +1,7 @@
 //! Atomic NPY deletion snapshots shared by the search and maintenance paths.
 
 use super::npy::{read_integer_payload, write_header, Dtype};
+use super::posting_publish::IndexWriter;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -28,6 +29,7 @@ pub fn delete_from_index(passage_ids: &[i64], index_path: &Path) -> Result<()> {
     if passage_ids.is_empty() {
         return Ok(());
     }
+    let _publication = IndexWriter::lock(index_path)?;
     let _lock = lock_writers(index_path)?;
     let mut tombstones = load_tombstones(index_path)?;
     let original = tombstones.len();
@@ -40,6 +42,15 @@ pub fn delete_from_index(passage_ids: &[i64], index_path: &Path) -> Result<()> {
 
 /// Remove specific tombstones after their rows have been replaced or pruned.
 pub fn remove_tombstones(
+    passage_ids: impl IntoIterator<Item = i64>,
+    index_path: &Path,
+) -> Result<()> {
+    let _publication = IndexWriter::lock(index_path)?;
+    remove_published_tombstones(passage_ids, index_path)
+}
+
+/// Called during publication or replay, with the index writer lock held.
+pub(super) fn remove_published_tombstones(
     passage_ids: impl IntoIterator<Item = i64>,
     index_path: &Path,
 ) -> Result<()> {
@@ -61,6 +72,7 @@ pub fn remove_tombstones(
 
 /// Publish a replacement snapshot, or remove the file if the snapshot is empty.
 pub fn save_tombstones(tombstones: &HashSet<i64>, index_path: &Path) -> Result<()> {
+    let _publication = IndexWriter::lock(index_path)?;
     let _lock = lock_writers(index_path)?;
     publish(tombstones, index_path)
 }

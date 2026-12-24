@@ -9,7 +9,7 @@ use crate::index::compact::build_partial_compacted;
 use crate::storage::chunk::{chunk_files, ChunkMetadata};
 use crate::storage::compaction_merge::prepare_incremental_postings;
 use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
-use crate::storage::tombstones::remove_tombstones;
+use crate::storage::tombstones::load_tombstones;
 use crate::index::encode::{
     encode_chunks, encode_chunks_with_norms, read_chunk_data, ChunkData, CHUNK_SIZE,
 };
@@ -208,13 +208,12 @@ pub fn update_in_index(
     )?;
     // The watermark is unchanged because the PIDs already exist.
     let updated = metadata_from_stats(&meta, prepared.stats(), total_chunks, meta.next_passage_id);
+    let tombstones = load_tombstones(index_path)?;
     prepared.publish(&writer, Some(&updated), MaintenanceFiles {
         incremental_start: Some(meta.num_chunks),
+        clear_tombstones: passage_ids.iter().copied().filter(|pid| tombstones.contains(pid)).collect(),
         ..MaintenanceFiles::default()
     })?;
-
-    // Updated PIDs are now live; preserve tombstones for other passages.
-    remove_tombstones(passage_ids.iter().copied(), index_path)?;
 
     Ok(())
 }
