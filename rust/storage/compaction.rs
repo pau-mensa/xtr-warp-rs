@@ -1,0 +1,479 @@
+//! Bounded compaction of encoded chunk rows into centroid posting lists.
+
+use super::{
+    compacted::invalidate_repacked_residuals,
+    npy::{read_integer_vector, write_header, Dtype, NpyHeader},
+};
+use anyhow::{ensure, Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+const RECORD_HEADER_BYTES: usize = 16;
+const WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const FILES: [&str; 4] = [
+    "codes.compacted.npy",
+    "residuals.compacted.npy",
+    "sizes.compacted.npy",
+    "offsets.compacted.npy",
+];
+
+pub const DEFAULT_PARTITION_BYTES: usize = 256 * 1024 * 1024;
+
+pub struct CompactStats {
+    pub total_embeddings: i64,
+    pub num_active_passages: usize,
+}
+
+pub struct CompactionOptions {
+    pub num_chunks: usize,
+    pub num_centroids: usize,
+    pub dim: usize,
+    pub nbits: usize,
+    pub partition_bytes: usize,
+}
+
+/// Rebuild the posting files from the supplied encoded chunks. The caller
+/// resolves superseded document versions and updates index metadata.
+pub fn compact_postings(
+    index_path: &Path,
+    options: &CompactionOptions,
+    deleted: &HashSet<i64>,
+    mut on_chunk: impl FnMut(),
+) -> Result<CompactStats> {
+    ensure!(matches!(options.nbits, 2 | 4), "Unsupported residual width");
+    ensure!(
+        options.partition_bytes > 0,
+        "Partition byte budget must be positive"
+    );
+    let values_per_byte = 8 / options.nbits;
+    ensure!(
+        options.dim > 0 && options.dim % values_per_byte == 0,
+        "Invalid residual dimension"
+    );
+    let width = options.dim / values_per_byte;
+    let record_size = RECORD_HEADER_BYTES
+        .checked_add(width)
+        .context("Compaction record size overflow")?;
+    let records_per_partition = (options.partition_bytes / record_size).max(1);
+    let mut counts = vec![0usize; options.num_centroids];
+    let mut active = HashSet::new();
+
+    for chunk in 0..options.num_chunks {
+        visit_chunk(
+            index_path,
+            chunk,
+            options.num_centroids,
+            None,
+            deleted,
+            |pid| {
+                active.insert(pid);
+            },
+            |_, cell, _| {
+                counts[cell] = counts[cell]
+                    .checked_add(1)
+                    .context("Posting count overflow")?;
+                Ok(())
+            },
+        )?;
+        on_chunk();
+    }
+    let num_active_passages = active.len();
+    drop(active);
+
+    let mut offsets = vec![0usize];
+    for &count in &counts {
+        offsets.push(
+            offsets
+                .last()
+                .unwrap()
+                .checked_add(count)
+                .context("Compacted count overflow")?,
+        );
+    }
+    let rows = *offsets.last().unwrap();
+    let total_embeddings = i64::try_from(rows)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".compaction-")
+        .tempdir_in(index_path)?;
+    let mut partitions = PartitionWriter {
+        root: stage.path(),
+        records_per_partition,
+        flush_bytes: WRITE_BUFFER_BYTES.min(options.partition_bytes),
+        bytes: 0,
+        pending: HashMap::new(),
+    };
+    let mut next = offsets[..counts.len()].to_vec();
+    for chunk in 0..options.num_chunks {
+        visit_chunk(
+            index_path,
+            chunk,
+            options.num_centroids,
+            Some(width),
+            deleted,
+            |_| {},
+            |pid, cell, residual| {
+                let ordinal = next[cell];
+                ensure!(
+                    ordinal < offsets[cell + 1],
+                    "Posting counts changed during compaction"
+                );
+                next[cell] += 1;
+                partitions.push(ordinal, pid, residual)
+            },
+        )?;
+        on_chunk();
+    }
+    ensure!(next == offsets[1..], "Compaction count mismatch");
+    partitions.flush()?;
+
+    let mut pids = BufWriter::new(File::create(stage.path().join(FILES[0]))?);
+    let mut residuals = BufWriter::new(File::create(stage.path().join(FILES[1]))?);
+    write_header(&mut pids, Dtype::I64, &[rows])?;
+    write_header(&mut residuals, Dtype::U8, &[rows, width])?;
+    for (partition, first) in (0..rows).step_by(records_per_partition).enumerate() {
+        let count = records_per_partition.min(rows - first);
+        let path = partition_path(stage.path(), partition);
+        let (pid_bytes, residual_bytes) = scatter_partition(&path, first, count, record_size)?;
+        pids.write_all(&pid_bytes)?;
+        residuals.write_all(&residual_bytes)?;
+        fs::remove_file(path)?;
+    }
+    finish(pids)?;
+    finish(residuals)?;
+    write_array(&stage.path().join(FILES[2]), &counts)?;
+    write_array(&stage.path().join(FILES[3]), &offsets)?;
+
+    // All four files are complete before publication. Replace the old
+    // inodes so readers that have live mappings are never truncated.
+    invalidate_repacked_residuals(index_path)?;
+    for name in FILES {
+        fs::rename(stage.path().join(name), index_path.join(name))?;
+    }
+    #[cfg(unix)]
+    File::open(index_path)?.sync_all()?;
+
+    Ok(CompactStats {
+        total_embeddings,
+        num_active_passages,
+    })
+}
+
+fn visit_chunk(
+    index_path: &Path,
+    chunk: usize,
+    centroids: usize,
+    residual_width: Option<usize>,
+    deleted: &HashSet<i64>,
+    mut visit_document: impl FnMut(i64),
+    mut visit_row: impl FnMut(i64, usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let doclens = read_integer_vector(&index_path.join(format!("doclens.{chunk}.npy")))?;
+    let pids = read_integer_vector(&index_path.join(format!("{chunk}.passage_ids.npy")))?;
+    ensure!(
+        doclens.len() == pids.len(),
+        "Document count mismatch in chunk {chunk}"
+    );
+
+    let codes_path = index_path.join(format!("{chunk}.codes.npy"));
+    let mut codes =
+        File::open(&codes_path).with_context(|| format!("Opening {}", codes_path.display()))?;
+    let header =
+        NpyHeader::read(&mut codes).with_context(|| format!("Reading {}", codes_path.display()))?;
+    ensure!(
+        matches!(header.dtype, Dtype::I32 | Dtype::I64) && header.shape.len() == 1,
+        "Invalid centroid codes in chunk {chunk}"
+    );
+    let code_width = header.dtype.element_size() as usize;
+    let num_rows = doclens.iter().try_fold(0i64, |sum, &len| {
+        ensure!(len >= 0, "Negative document length in chunk {chunk}");
+        sum.checked_add(len)
+            .context("Chunk document lengths overflow")
+    })?;
+    ensure!(
+        header.shape == [num_rows],
+        "Document lengths do not cover chunk {chunk}"
+    );
+    let mut codes = BufReader::new(codes);
+    let mut residuals = if let Some(width) = residual_width {
+        let path = index_path.join(format!("{chunk}.residuals.npy"));
+        let mut file = File::open(&path).with_context(|| format!("Opening {}", path.display()))?;
+        let header =
+            NpyHeader::read(&mut file).with_context(|| format!("Reading {}", path.display()))?;
+        ensure!(
+            header.dtype == Dtype::U8 && header.shape == [num_rows, i64::try_from(width)?],
+            "Invalid packed residual layout in chunk {chunk}"
+        );
+        Some(BufReader::new(file))
+    } else {
+        None
+    };
+
+    let mut code = [0; 8];
+    let mut residual = vec![0; residual_width.unwrap_or(0)];
+    for (pid, len) in pids.into_iter().zip(doclens) {
+        if deleted.contains(&pid) {
+            codes.seek_relative(
+                len.checked_mul(code_width as i64)
+                    .context("Code skip overflow")?,
+            )?;
+            if let Some(reader) = residuals.as_mut() {
+                reader.seek_relative(
+                    len.checked_mul(i64::try_from(residual.len())?)
+                        .context("Residual skip overflow")?,
+                )?;
+            }
+            continue;
+        }
+        visit_document(pid);
+        for _ in 0..len {
+            codes.read_exact(&mut code[..code_width])?;
+            let cell = if code_width == 4 {
+                i64::from(i32::from_ne_bytes(code[..4].try_into().unwrap()))
+            } else {
+                i64::from_ne_bytes(code)
+            };
+            let cell = usize::try_from(cell).context("Negative centroid code")?;
+            ensure!(
+                cell < centroids,
+                "Centroid code {cell} out of range in chunk {chunk}"
+            );
+            if let Some(reader) = residuals.as_mut() {
+                reader.read_exact(&mut residual)?;
+            }
+            visit_row(pid, cell, &residual)?;
+        }
+    }
+    Ok(())
+}
+
+struct PartitionWriter<'a> {
+    root: &'a Path,
+    records_per_partition: usize,
+    flush_bytes: usize,
+    bytes: usize,
+    pending: HashMap<usize, Vec<u8>>,
+}
+
+impl PartitionWriter<'_> {
+    fn push(&mut self, ordinal: usize, pid: i64, residual: &[u8]) -> Result<()> {
+        let partition = ordinal / self.records_per_partition;
+        let buffer = self.pending.entry(partition).or_default();
+        buffer.extend_from_slice(&(ordinal as u64).to_le_bytes());
+        buffer.extend_from_slice(&pid.to_le_bytes());
+        buffer.extend_from_slice(residual);
+        self.bytes += RECORD_HEADER_BYTES + residual.len();
+        if self.bytes >= self.flush_bytes {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        // Only one disk writer is opened at a time. Pending buffers are
+        // released even when the next block targets different partitions.
+        for (partition, buffer) in self.pending.drain() {
+            let path = partition_path(self.root, partition);
+            OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)?
+                .write_all(&buffer)?;
+        }
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+fn partition_path(root: &Path, partition: usize) -> PathBuf {
+    root.join(format!("part-{partition}.bin"))
+}
+
+fn scatter_partition(
+    path: &Path,
+    first: usize,
+    count: usize,
+    record_size: usize,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let file = File::open(path)?;
+    let bytes = count
+        .checked_mul(record_size)
+        .context("Compaction partition size overflow")?;
+    ensure!(
+        file.metadata()?.len() == bytes as u64,
+        "Compaction partition count mismatch"
+    );
+    let width = record_size - RECORD_HEADER_BYTES;
+    let mut pids = vec![0; count * size_of::<i64>()];
+    let mut residuals = vec![0; count * width];
+    let mut seen = vec![false; count];
+    let mut reader = BufReader::new(file);
+    let mut record = vec![0; record_size];
+    for _ in 0..count {
+        reader.read_exact(&mut record)?;
+        let ordinal = usize::try_from(u64::from_le_bytes(record[..8].try_into().unwrap()))?;
+        let local = ordinal
+            .checked_sub(first)
+            .filter(|&local| local < count)
+            .context("Compaction ordinal outside partition")?;
+        ensure!(!seen[local], "Duplicate compaction ordinal {ordinal}");
+        seen[local] = true;
+        pids[local * 8..(local + 1) * 8].copy_from_slice(&record[8..RECORD_HEADER_BYTES]);
+        residuals[local * width..(local + 1) * width]
+            .copy_from_slice(&record[RECORD_HEADER_BYTES..]);
+    }
+    Ok((pids, residuals))
+}
+
+fn write_array(path: &Path, entries: &[usize]) -> Result<()> {
+    let mut writer = BufWriter::new(File::create(path)?);
+    write_header(&mut writer, Dtype::I64, &[entries.len()])?;
+    for &entry in entries {
+        writer.write_all(&i64::try_from(entry)?.to_le_bytes())?;
+    }
+    finish(writer)
+}
+
+fn finish(mut writer: BufWriter<File>) -> Result<()> {
+    writer.flush()?;
+    writer.get_ref().sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Seek;
+
+    fn write_npy(path: &Path, dtype: Dtype, shape: &[usize], bytes: &[u8]) -> Result<()> {
+        let mut file = File::create(path)?;
+        write_header(&mut file, dtype, shape)?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn chunk(
+        root: &Path,
+        idx: usize,
+        codes: &[i32],
+        pids: &[i64],
+        lengths: &[i64],
+        residuals: &[u8],
+    ) -> Result<()> {
+        let ints = |values: &[i64]| {
+            values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let codes_bytes: Vec<_> = codes.iter().flat_map(|x| x.to_le_bytes()).collect();
+        write_npy(
+            &root.join(format!("{idx}.codes.npy")),
+            Dtype::I32,
+            &[codes.len()],
+            &codes_bytes,
+        )?;
+        write_npy(
+            &root.join(format!("{idx}.passage_ids.npy")),
+            Dtype::I64,
+            &[pids.len()],
+            &ints(pids),
+        )?;
+        write_npy(
+            &root.join(format!("doclens.{idx}.npy")),
+            Dtype::I64,
+            &[lengths.len()],
+            &ints(lengths),
+        )?;
+        write_npy(
+            &root.join(format!("{idx}.residuals.npy")),
+            Dtype::U8,
+            &[codes.len(), 2],
+            residuals,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn streams_old_chunks_in_stable_order_with_tombstones_and_small_partitions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let big_pid = 1 << 40;
+        chunk(
+            root,
+            0,
+            &[2, 0, 1, 2, 0, 1],
+            &[big_pid, 7, 9, 10],
+            &[3, 0, 1, 2],
+            &(0..12).collect::<Vec<_>>(),
+        )?;
+        chunk(
+            root,
+            1,
+            &[2, 1, 0, 2],
+            &[big_pid, 11],
+            &[2, 2],
+            &(12..20).collect::<Vec<_>>(),
+        )?;
+        let repacked = root.join("residuals.repacked.compacted.npy");
+        File::create(&repacked)?;
+        let options = CompactionOptions {
+            num_chunks: 2,
+            num_centroids: 3,
+            dim: 8,
+            nbits: 2,
+            partition_bytes: 36,
+        };
+        let mut ticks = 0;
+        let stats = compact_postings(root, &options, &HashSet::from([9]), || ticks += 1)?;
+        assert_eq!(ticks, 4);
+        assert_eq!(stats.total_embeddings, 9);
+        assert_eq!(stats.num_active_passages, 4);
+        assert_eq!(
+            read_integer_vector(&root.join(FILES[0]))?,
+            [big_pid, 10, 11, big_pid, 10, big_pid, big_pid, big_pid, 11]
+        );
+        assert_eq!(read_integer_vector(&root.join(FILES[2]))?, [3, 3, 3]);
+        assert_eq!(read_integer_vector(&root.join(FILES[3]))?, [0, 3, 6, 9]);
+        let mut file = File::open(root.join(FILES[1]))?;
+        let header = NpyHeader::read(&mut file)?;
+        assert_eq!(header.shape, [9, 2]);
+        assert_eq!(
+            header.read_rows(&mut file, 0, 9)?,
+            [2, 3, 8, 9, 16, 17, 4, 5, 10, 11, 14, 15, 0, 1, 12, 13, 18, 19]
+        );
+        assert!(!repacked.exists());
+
+        // A bad second-pass input leaves the published generation intact.
+        let original: Vec<_> = FILES
+            .iter()
+            .map(|name| fs::read(root.join(name)).unwrap())
+            .collect();
+        File::create(&repacked)?;
+        write_npy(&root.join("1.residuals.npy"), Dtype::U8, &[4, 1], &[0; 4])?;
+        assert!(compact_postings(root, &options, &HashSet::new(), || {}).is_err());
+        assert!(repacked.exists());
+        for (name, before) in FILES.iter().zip(original) {
+            assert_eq!(fs::read(root.join(name))?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scatter_rejects_duplicate_out_of_range_and_truncated_ordinals() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        for ordinals in [[5u64, 5], [5, 7]] {
+            file.as_file_mut().set_len(0)?;
+            file.rewind()?;
+            for ordinal in ordinals {
+                file.write_all(&ordinal.to_le_bytes())?;
+                file.write_all(&[0; 10])?;
+            }
+            assert!(scatter_partition(file.path(), 5, 2, 18).is_err());
+        }
+        file.as_file_mut().set_len(35)?;
+        assert!(scatter_partition(file.path(), 5, 2, 18).is_err());
+        Ok(())
+    }
+}

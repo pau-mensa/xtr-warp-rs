@@ -361,11 +361,7 @@ impl TPrimePolicy {
     }
 }
 
-/// Stats from index compaction
-pub struct CompactStats {
-    pub total_embeddings: i64,
-    pub num_active_passages: usize,
-}
+pub use crate::storage::compaction::CompactStats;
 
 /// Result from adding documents to an index
 pub struct AddResult {

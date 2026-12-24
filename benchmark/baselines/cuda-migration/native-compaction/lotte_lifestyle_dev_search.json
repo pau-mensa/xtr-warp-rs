@@ -1,0 +1,94 @@
+{
+  "dataset": "lotte_lifestyle_dev_search",
+  "metadata": {
+    "num_chunks": 11,
+    "nbits": 4,
+    "num_partitions": 65536,
+    "num_embeddings": 42572196,
+    "avg_doclen": 158.32392810523146,
+    "num_passages": 268893,
+    "next_passage_id": 268893,
+    "num_centroids": 65536,
+    "dim": 128,
+    "created_at": "2026-04-09T00:24:07.429887919+00:00"
+  },
+  "parent": "069df75",
+  "runs": [
+    {
+      "mode": "legacy",
+      "seconds": 6.200053407000041,
+      "peak_rss_kib": 1217556,
+      "stats": "42572196 embeddings, 268893 active passages",
+      "matches_saved_index": true
+    },
+    {
+      "mode": "native",
+      "seconds": 3.1537044780000087,
+      "peak_rss_kib": 245900,
+      "stats": "42572196 embeddings, 268893 active passages",
+      "matches_saved_index": true
+    }
+  ],
+  "rebuilt_payloads": {
+    "codes": {
+      "dtype": "<i8",
+      "shape": [
+        42572196
+      ],
+      "payload_sha256": "7dd7e3e3093bd84ddcaf7fd0fe61da7053c48451d955113302af562b2047ebe3"
+    },
+    "sizes": {
+      "dtype": "<i8",
+      "shape": [
+        65536
+      ],
+      "payload_sha256": "a98f98675fcebeb296a67ae9e0005daaa79f64a0277517374e2e2d6758065a35"
+    },
+    "offsets": {
+      "dtype": "<i8",
+      "shape": [
+        65537
+      ],
+      "payload_sha256": "ec0e6ce53ca2b031ec91f171f59ac03629fa415e6c9db8f12572f755553fbc1d"
+    },
+    "residuals": {
+      "dtype": "|u1",
+      "shape": [
+        42572196,
+        64
+      ],
+      "payload_sha256": "e3380ec3f24bb2c3f5c3172b1193c2142162b4e66a23608a253289cbf721191b"
+    }
+  },
+  "saved_payloads": {
+    "codes": {
+      "dtype": "<i8",
+      "shape": [
+        42572196
+      ],
+      "payload_sha256": "7dd7e3e3093bd84ddcaf7fd0fe61da7053c48451d955113302af562b2047ebe3"
+    },
+    "sizes": {
+      "dtype": "<i8",
+      "shape": [
+        65536
+      ],
+      "payload_sha256": "a98f98675fcebeb296a67ae9e0005daaa79f64a0277517374e2e2d6758065a35"
+    },
+    "offsets": {
+      "dtype": "<i8",
+      "shape": [
+        65537
+      ],
+      "payload_sha256": "ec0e6ce53ca2b031ec91f171f59ac03629fa415e6c9db8f12572f755553fbc1d"
+    },
+    "residuals": {
+      "dtype": "|u1",
+      "shape": [
+        42572196,
+        64
+      ],
+      "payload_sha256": "e3380ec3f24bb2c3f5c3172b1193c2142162b4e66a23608a253289cbf721191b"
+    }
+  }
+}

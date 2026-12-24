@@ -1,11 +1,9 @@
 use anyhow::Result;
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
-use crate::storage::npy::{write_header, Dtype};
+use crate::storage::compaction::{compact_postings, CompactionOptions, DEFAULT_PARTITION_BYTES};
 use crate::storage::compacted::invalidate_repacked_residuals;
 use crate::utils::maybe_progress;
 use crate::utils::types::CompactStats;
@@ -49,213 +47,16 @@ pub fn compact_index(
     deleted_pids: &HashSet<i64>,
     show_progress: bool,
 ) -> Result<CompactStats> {
-    // ── Pass 1: count embeddings per centroid, excluding deleted ──
-    let mut centroid_counts = vec![0i64; num_centroids];
-    let mut total_filtered = 0i64;
-    let mut active_pids_set: HashSet<i64> = HashSet::new();
-
-    let bar1 = maybe_progress(show_progress, num_chunks as u64, "Compacting (pass 1)");
-
-    for chunk_idx in 0..num_chunks {
-        let codes = Tensor::read_npy(index_path.join(format!("{}.codes.npy", chunk_idx)))?
-            .to_device(Device::Cpu)
-            .to_kind(Kind::Int64);
-        let doclens = Tensor::read_npy(index_path.join(format!("doclens.{}.npy", chunk_idx)))?
-            .to_device(Device::Cpu)
-            .to_kind(Kind::Int64);
-        let doclens_vec: Vec<i64> = doclens.try_into()?;
-
-        let pids_base: Vec<i64> =
-            Tensor::read_npy(index_path.join(format!("{}.passage_ids.npy", chunk_idx)))?
-                .to_device(Device::Cpu)
-                .to_kind(Kind::Int64)
-                .try_into()?;
-
-        let codes_vec: Vec<i64> = codes.try_into()?;
-        let mut emb_offset = 0usize;
-        for (doc_idx, &doc_len) in doclens_vec.iter().enumerate() {
-            let pid = pids_base[doc_idx];
-            if deleted_pids.contains(&pid) {
-                emb_offset += doc_len as usize;
-                continue;
-            }
-            active_pids_set.insert(pid);
-            for _ in 0..doc_len as usize {
-                let centroid_id = codes_vec[emb_offset] as usize;
-                centroid_counts[centroid_id] += 1;
-                total_filtered += 1;
-                emb_offset += 1;
-            }
-        }
-
-        bar1.inc(1);
-    }
-
-    bar1.finish_and_clear();
-
-    // Build offsets
-    let mut offsets_vec = vec![0i64; num_centroids + 1];
-    for i in 0..num_centroids {
-        offsets_vec[i + 1] = offsets_vec[i] + centroid_counts[i];
-    }
-
-    // Write sizes
-    invalidate_repacked_residuals(index_path)?;
-    let sizes_tensor = Tensor::from_slice(&centroid_counts);
-    sizes_tensor.write_npy(index_path.join("sizes.compacted.npy"))?;
-
-    // ── Pass 2: partition records on disk by their final global ordinal ──
-    let residual_dim = (embedding_dim * nbits) / 8;
-    let record_size = 8 + 8 + residual_dim; // final ordinal u64 + pid i64 + residual
-    let target_partition_bytes = 256 * 1024 * 1024usize;
-    let records_per_partition = (target_partition_bytes / record_size).max(1);
-    let num_partitions = (total_filtered as usize).div_ceil(records_per_partition);
-    let temp_paths: Vec<PathBuf> = (0..num_partitions)
-        .map(|idx| index_path.join(format!(".compact-part-{idx}.tmp")))
-        .collect();
-    for path in &temp_paths {
-        let _ = std::fs::remove_file(path);
-    }
-    let mut temp_writers: Vec<BufWriter<File>> = temp_paths
-        .iter()
-        .map(|path| {
-            OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(path)
-                .map(BufWriter::new)
-        })
-        .collect::<std::io::Result<_>>()?;
-
-    let bar2 = maybe_progress(show_progress, num_chunks as u64, "Compacting (pass 2)");
-    let mut seen_per_centroid = vec![0usize; num_centroids];
-
-    for chunk_idx in 0..num_chunks {
-        let codes = Tensor::read_npy(index_path.join(format!("{}.codes.npy", chunk_idx)))?
-            .to_device(Device::Cpu)
-            .to_kind(Kind::Int64);
-        let residuals = Tensor::read_npy(index_path.join(format!("{}.residuals.npy", chunk_idx)))?
-            .to_device(Device::Cpu)
-            .to_kind(Kind::Uint8)
-            .contiguous();
-        let doclens: Vec<i64> =
-            Tensor::read_npy(index_path.join(format!("doclens.{}.npy", chunk_idx)))?
-                .to_device(Device::Cpu)
-                .to_kind(Kind::Int64)
-                .try_into()?;
-        let pids_base: Vec<i64> =
-            Tensor::read_npy(index_path.join(format!("{}.passage_ids.npy", chunk_idx)))?
-                .to_device(Device::Cpu)
-                .to_kind(Kind::Int64)
-                .try_into()?;
-        let codes_vec: Vec<i64> = codes.try_into()?;
-        let residual_bytes: Vec<u8> = residuals.flatten(0, -1).try_into()?;
-        let mut buffers: Vec<Vec<u8>> = (0..num_partitions).map(|_| Vec::new()).collect();
-
-        let mut embedding_offset = 0usize;
-        for (doc_idx, &doc_len) in doclens.iter().enumerate() {
-            let pid = pids_base[doc_idx];
-            if deleted_pids.contains(&pid) {
-                embedding_offset += doc_len as usize;
-                continue;
-            }
-            for _ in 0..doc_len {
-                let centroid = codes_vec[embedding_offset] as usize;
-                let final_ordinal = offsets_vec[centroid] as usize + seen_per_centroid[centroid];
-                seen_per_centroid[centroid] += 1;
-                let partition = final_ordinal / records_per_partition;
-                let buffer = &mut buffers[partition];
-                buffer.extend_from_slice(&(final_ordinal as u64).to_le_bytes());
-                buffer.extend_from_slice(&pid.to_le_bytes());
-                let residual_start = embedding_offset * residual_dim;
-                buffer.extend_from_slice(
-                    &residual_bytes[residual_start..residual_start + residual_dim],
-                );
-                embedding_offset += 1;
-            }
-        }
-        anyhow::ensure!(
-            embedding_offset == codes_vec.len(),
-            "doclens do not cover all embeddings in chunk {}",
-            chunk_idx
-        );
-        for (writer, buffer) in temp_writers.iter_mut().zip(buffers) {
-            writer.write_all(&buffer)?;
-        }
-
-        bar2.inc(1);
-    }
-
-    bar2.finish_and_clear();
-    anyhow::ensure!(
-        seen_per_centroid
-            .iter()
-            .zip(&centroid_counts)
-            .all(|(&seen, &expected)| seen == expected as usize),
-        "compaction count mismatch"
-    );
-    for writer in &mut temp_writers {
-        writer.flush()?;
-    }
-    drop(temp_writers);
-
-    // Sort one bounded partition at a time, then append it to the final NPY
-    // files. No corpus-sized tensor is allocated on either CPU or GPU.
-    let mut pids_writer = BufWriter::new(File::create(index_path.join("codes.compacted.npy"))?);
-    write_header(&mut pids_writer, Dtype::I64, &[total_filtered as usize])?;
-    let mut residuals_writer =
-        BufWriter::new(File::create(index_path.join("residuals.compacted.npy"))?);
-    write_header(
-        &mut residuals_writer,
-        Dtype::U8,
-        &[total_filtered as usize, residual_dim],
-    )?;
-
-    let mut written_records = 0usize;
-    for path in &temp_paths {
-        let mut records = Vec::new();
-        File::open(path)?.read_to_end(&mut records)?;
-        anyhow::ensure!(
-            records.len() % record_size == 0,
-            "invalid temporary compaction record file {}",
-            path.display()
-        );
-        let num_records = records.len() / record_size;
-        let mut order: Vec<usize> = (0..num_records).collect();
-        order.sort_unstable_by_key(|&idx| {
-            let start = idx * record_size;
-            u64::from_le_bytes(records[start..start + 8].try_into().unwrap())
-        });
-
-        let mut partition_pids = Vec::with_capacity(num_records * 8);
-        let mut partition_residuals = Vec::with_capacity(num_records * residual_dim);
-        for idx in order {
-            let start = idx * record_size;
-            let ordinal =
-                u64::from_le_bytes(records[start..start + 8].try_into().unwrap()) as usize;
-            anyhow::ensure!(ordinal == written_records, "compaction ordinal gap");
-            written_records += 1;
-            partition_pids.extend_from_slice(&records[start + 8..start + 16]);
-            partition_residuals.extend_from_slice(&records[start + 16..start + record_size]);
-        }
-        pids_writer.write_all(&partition_pids)?;
-        residuals_writer.write_all(&partition_residuals)?;
-        std::fs::remove_file(path)?;
-    }
-    pids_writer.flush()?;
-    residuals_writer.flush()?;
-    anyhow::ensure!(
-        written_records == total_filtered as usize,
-        "compaction count mismatch"
-    );
-
-    Tensor::from_slice(&offsets_vec).write_npy(index_path.join("offsets.compacted.npy"))?;
-
-    Ok(CompactStats {
-        total_embeddings: total_filtered,
-        num_active_passages: active_pids_set.len(),
-    })
+    let bar = maybe_progress(show_progress, (num_chunks as u64).saturating_mul(2), "Compacting");
+    let result = compact_postings(index_path, &CompactionOptions {
+        num_chunks,
+        num_centroids,
+        dim: embedding_dim,
+        nbits,
+        partition_bytes: DEFAULT_PARTITION_BYTES,
+    }, deleted_pids, || bar.inc(1));
+    bar.finish_and_clear();
+    result
 }
 
 /// Build per-centroid data from a range of chunks.
