@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, ensure, Context, Result};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -232,6 +232,38 @@ pub fn write_header(writer: &mut impl Write, dtype: Dtype, shape: &[usize]) -> R
     writer.write_all(&header_len.to_le_bytes())?;
     writer.write_all(header.as_bytes())?;
     Ok(())
+}
+
+pub(crate) fn read_integer_vector(path: &Path) -> Result<Vec<i64>> {
+    let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+    read_integer_payload(file).with_context(|| format!("Reading {}", path.display()))
+}
+
+pub(crate) fn read_integer_payload(mut file: File) -> Result<Vec<i64>> {
+    let header = NpyHeader::read(&mut file)?;
+    ensure!(
+        header.shape.len() == 1,
+        "Expected one-dimensional integer array"
+    );
+    let count = usize::try_from(header.shape[0])?;
+    let mut reader = BufReader::new(file);
+    match header.dtype {
+        Dtype::I32 => (0..count)
+            .map(|_| {
+                let mut value = [0; 4];
+                reader.read_exact(&mut value)?;
+                Ok(i32::from_ne_bytes(value) as i64)
+            })
+            .collect(),
+        Dtype::I64 => (0..count)
+            .map(|_| {
+                let mut value = [0; 8];
+                reader.read_exact(&mut value)?;
+                Ok(i64::from_ne_bytes(value))
+            })
+            .collect(),
+        _ => anyhow::bail!("Expected integer NPY dtype"),
+    }
 }
 
 #[cfg(test)]

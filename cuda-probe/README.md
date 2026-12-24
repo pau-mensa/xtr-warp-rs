@@ -32,6 +32,11 @@ queries = np.zeros((2, 32, searcher.dim), dtype=np.float32)
 results = searcher.search(queries, top_k=10, num_threads=4)
 ```
 
+`delete_passages(index_path, passage_ids)` publishes a sorted tombstone
+snapshot without loading the postings. Reload the searcher to use that
+snapshot or apply the same IDs to the loaded instance with
+`update_tombstones(passage_ids)`.
+
 For the CPU centroid experiment, pass `centroid_layout="panels"` at load
 time. It prepares 64-centroid FP32 panels, uses AVX-512F when supported, and
 has a portable fallback. The contiguous row layout is the default.

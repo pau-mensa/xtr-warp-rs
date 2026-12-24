@@ -7,7 +7,7 @@ use crate::index::compact::{
     build_partial_compacted, compact_index, merge_compacted_incremental, prune_empty_centroids,
     recalibrate_threshold, remove_and_merge_compacted,
 };
-use crate::index::delete::{clear_tombstones, load_tombstones, save_tombstones};
+use crate::storage::tombstones::{load_tombstones, remove_tombstones};
 use crate::index::encode::{
     encode_chunks, encode_chunks_with_norms, read_chunk_data, ChunkData, CHUNK_SIZE,
 };
@@ -207,11 +207,7 @@ pub fn update_in_index(
     )?;
 
     // Updated PIDs are now live; preserve tombstones for other passages.
-    let mut tombstones = load_tombstones(index_path)?;
-    for pid in passage_ids {
-        tombstones.remove(pid);
-    }
-    save_tombstones(&tombstones, index_path)?;
+    remove_tombstones(passage_ids.iter().copied(), index_path)?;
 
     Ok(())
 }
@@ -269,7 +265,7 @@ pub fn compact_standalone(index_path: &Path, device: Device, show_progress: bool
         created_at: meta.created_at,
     };
     updated.save(index_path)?;
-    clear_tombstones(index_path)?;
+    remove_tombstones(tombstones, index_path)?;
 
     Ok(())
 }

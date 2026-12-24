@@ -232,11 +232,13 @@ fn create(
     .map_err(|e| PyRuntimeError::new_err(format!("Failed to create index: {}", e)))
 }
 
-/// Delete passages by ID. O(1) tombstone operation — no index rewrite.
+/// Delete passages by ID by publishing a tombstone snapshot.
 /// Search automatically filters deleted passages.
 #[pyfunction]
-fn delete(_py: Python<'_>, index: String, passage_ids: Vec<i64>) -> PyResult<()> {
-    crate::index::delete::delete_from_index(&passage_ids, Path::new(&index))
+fn delete(py: Python<'_>, index: String, passage_ids: Vec<i64>) -> PyResult<()> {
+    py.allow_threads(move || {
+        crate::index::delete::delete_from_index(&passage_ids, Path::new(&index))
+    })
         .map_err(|e| PyRuntimeError::new_err(format!("Failed to delete: {}", e)))
 }
 

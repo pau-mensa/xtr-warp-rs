@@ -285,6 +285,7 @@ impl PackedDecoder {
 fn xtr_warp_cuda_probe(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PackedDecoder>()?;
     module.add_class::<cpu::CpuSearcher>()?;
+    module.add_function(wrap_pyfunction!(cpu::delete_passages, module)?)?;
     #[cfg(feature = "cuda")]
     {
         module.add_class::<PackedScorer>()?;

@@ -4,6 +4,18 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use xtr_warp_rs::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
+use xtr_warp_rs::storage::tombstones::delete_from_index;
+
+/// Persist a deletion without loading the index or any tensor runtime.
+#[pyfunction]
+pub(super) fn delete_passages(
+    py: Python<'_>,
+    index_path: PathBuf,
+    passage_ids: Vec<i64>,
+) -> PyResult<()> {
+    py.allow_threads(move || delete_from_index(&passage_ids, &index_path))
+        .map_err(runtime_error)
+}
 
 /// Torch-independent CPU search over the existing compacted index format.
 #[pyclass]

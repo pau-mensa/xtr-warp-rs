@@ -1,10 +1,8 @@
 //! Validated compacted index layout shared by CPU and accelerator loaders.
 
 use super::metadata::IndexMetadata;
-use super::npy::{Dtype, NpyHeader};
+use super::npy::{read_integer_vector, Dtype, NpyHeader};
 use anyhow::{ensure, Context, Result};
-use std::fs::File;
-use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 pub struct CompactedLayout {
@@ -118,39 +116,11 @@ pub fn invalidate_repacked_residuals(index_path: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn read_integer_vector(path: &Path) -> Result<Vec<i64>> {
-    let mut file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
-    let header = NpyHeader::read(&mut file)?;
-    ensure!(
-        header.shape.len() == 1,
-        "Expected one-dimensional integer array in {}",
-        path.display()
-    );
-    let count = usize::try_from(header.shape[0])?;
-    let mut reader = BufReader::new(file);
-    match header.dtype {
-        Dtype::I32 => (0..count)
-            .map(|_| {
-                let mut value = [0; 4];
-                reader.read_exact(&mut value)?;
-                Ok(i32::from_ne_bytes(value) as i64)
-            })
-            .collect(),
-        Dtype::I64 => (0..count)
-            .map(|_| {
-                let mut value = [0; 8];
-                reader.read_exact(&mut value)?;
-                Ok(i64::from_ne_bytes(value))
-            })
-            .collect(),
-        _ => anyhow::bail!("Expected integer NPY dtype in {}", path.display()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::npy::write_header;
+    use std::fs::File;
     use std::io::Write;
 
     #[test]

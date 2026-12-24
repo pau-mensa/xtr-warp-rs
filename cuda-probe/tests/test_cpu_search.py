@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from xtr_warp_cuda_probe import CpuSearcher
+from xtr_warp_cuda_probe import CpuSearcher, delete_passages
 
 
 class CpuDLPackSource:
@@ -30,6 +30,20 @@ class CpuDLPackSource:
 
 class CpuSearchTests(unittest.TestCase):
     """Exercise native retrieval against explicit decoded embeddings."""
+
+    def test_persistent_deletes(self):
+        """A reloaded CPU searcher reads the native writer's int64 snapshot."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            data = self.make_index(path, 4, np.int64, np.float32)
+            big_pid = int(data[2][0])
+            delete_passages(path, [big_pid, 4, 4])
+            deleted = np.load(path / "deleted_pids.npy")
+            self.assertEqual(deleted.dtype, np.dtype("int64"))
+            np.testing.assert_array_equal(deleted, [3, 4, big_pid])
+            queries = np.array([[1, 0, 0, 0]], dtype=np.float32)
+            result = CpuSearcher(path).search(queries, 10, nprobe=2)
+            self.assertEqual(result, [[(2, 0.5)]])
 
     def make_index(self, path, nbits, pid_dtype, float_dtype):
         """Write tiny postings including a duplicate, a sentinel and a deletion."""

@@ -2,9 +2,10 @@
 
 use super::dense::{CentroidLayout, CentroidTable};
 use crate::storage::{
-    compacted::{read_integer_vector, CompactedLayout},
+    compacted::CompactedLayout,
     metadata::IndexMetadata,
     npy::{Dtype, NpyHeader},
+    tombstones::load_tombstones,
 };
 use anyhow::{ensure, Context, Result};
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -86,12 +87,7 @@ impl CpuIndex {
             &index_path.join("bucket_weights.npy"),
             &[1 << metadata.nbits],
         )?;
-        let deleted_path = index_path.join("deleted_pids.npy");
-        let deleted = if deleted_path.try_exists()? {
-            read_integer_vector(&deleted_path)?.into_iter().collect()
-        } else {
-            HashSet::new()
-        };
+        let deleted = load_tombstones(index_path)?;
 
         Ok(Self {
             metadata,
