@@ -36,11 +36,15 @@ pub(super) struct AssignmentLayout {
     rows_per_window: usize,
 }
 
+#[derive(Default)]
 pub(super) struct AssignmentBuffers {
     pub embeddings: u64,
     pub centroids: u64,
     pub candidates: u64,
     pub output: u64,
+    pub row_norms: u64,
+    pub center_norms: u64,
+    pub scores: u64,
 }
 
 impl AssignmentLayout {
@@ -113,6 +117,31 @@ impl AssignmentLayout {
                 .output
                 .checked_add(output_offset)
                 .context("Assignment pointer overflow")?;
+            let mut row_norms = if buffers.row_norms == 0 {
+                0
+            } else {
+                buffers
+                    .row_norms
+                    .checked_add(
+                        u64::try_from(start)?
+                            .checked_mul(2)
+                            .context("Norm offset overflow")?,
+                    )
+                    .context("Norm pointer overflow")?
+            };
+            let mut center_norms = buffers.center_norms;
+            let mut scores = if buffers.scores == 0 {
+                0
+            } else {
+                buffers
+                    .scores
+                    .checked_add(
+                        u64::try_from(start)?
+                            .checked_mul(4)
+                            .context("Score offset overflow")?,
+                    )
+                    .context("Score pointer overflow")?
+            };
             let mut build_args = [
                 std::ptr::from_mut(&mut embeddings).cast::<c_void>(),
                 std::ptr::from_mut(&mut centroids).cast(),
@@ -121,6 +150,8 @@ impl AssignmentLayout {
                 std::ptr::from_mut(&mut dim).cast(),
                 std::ptr::from_mut(&mut count).cast(),
                 std::ptr::from_mut(&mut tiles).cast(),
+                std::ptr::from_mut(&mut row_norms).cast(),
+                std::ptr::from_mut(&mut center_norms).cast(),
             ];
             unsafe {
                 launch_kernel_on_stream(
@@ -136,6 +167,7 @@ impl AssignmentLayout {
             let mut finish_args = [
                 std::ptr::from_mut(&mut candidates).cast::<c_void>(),
                 std::ptr::from_mut(&mut output).cast(),
+                std::ptr::from_mut(&mut scores).cast(),
                 std::ptr::from_mut(&mut rows).cast(),
                 std::ptr::from_mut(&mut tiles).cast(),
             ];
@@ -220,6 +252,7 @@ impl CudaCentroidAssigner {
             centroids: self.centroids.cu_deviceptr(),
             candidates: scratch.cu_deviceptr(),
             output: result.cu_deviceptr(),
+            ..AssignmentBuffers::default()
         };
         let codes = (|| -> Result<Vec<i64>> {
             // SAFETY: this method supplies private and initialized inputs and

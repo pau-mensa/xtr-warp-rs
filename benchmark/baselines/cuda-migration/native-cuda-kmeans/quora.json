@@ -1,0 +1,30 @@
+{
+  "dataset": "quora",
+  "subset": "First documents and first 32 query embeddings",
+  "num_documents": 2048,
+  "num_embeddings": 30737,
+  "num_queries": 32,
+  "threads": 4,
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "native_cuda_kmeans": true,
+  "training_options": {
+    "seed": 39,
+    "nbits": 4,
+    "num_partitions": 64,
+    "kmeans_niters": 4,
+    "kmeans_data_chunk_size": 4096,
+    "kmeans_centroid_chunk_size": 32,
+    "max_points_per_centroid": 256,
+    "indexing_chunk_size": 128,
+    "compression_batch_size": 4096
+  },
+  "build_seconds": {
+    "legacy": 0.5112629520001519,
+    "native": 0.15323807300001135
+  },
+  "recall_at_10_against_exact_maxsim": {
+    "legacy": 0.81875,
+    "native": 0.784375
+  },
+  "native_legacy_top_10_overlap": 0.7875
+}

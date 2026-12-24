@@ -87,14 +87,14 @@ pub(super) fn build_from_centroids(
     .map_err(runtime_error)
 }
 
-/// Train centroids on CPU, fit the codec, and build from NPY embeddings.
+/// Train centroids, fit the codec, and build from NPY embeddings.
 #[pyfunction]
 #[pyo3(signature = (embeddings_path, index_path, device="cpu", nbits=4, seed=None,
     num_partitions=None, n_samples_kmeans=None, kmeans_niters=4,
     max_points_per_centroid=256, kmeans_sample_max_bytes=2147483648,
     kmeans_data_chunk_size=32768, kmeans_centroid_chunk_size=8192,
     codec_sample_max_tokens=1000000, num_threads=1, indexing_chunk_size=256,
-    compression_batch_size=32768, resume=false))]
+    compression_batch_size=32768, resume=false, cuda_kmeans=false))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_index(
     py: Python<'_>,
@@ -115,6 +115,7 @@ pub(super) fn build_index(
     indexing_chunk_size: usize,
     compression_batch_size: usize,
     resume: bool,
+    cuda_kmeans: bool,
 ) -> PyResult<()> {
     let options = FrozenBuildOptions {
         device: build_device(device, num_threads)?,
@@ -135,6 +136,7 @@ pub(super) fn build_index(
         kmeans_sample_max_bytes,
         kmeans_data_chunk_size,
         kmeans_centroid_chunk_size,
+        cuda_kmeans,
     };
     py.allow_threads(move || {
         indexing::build_index(

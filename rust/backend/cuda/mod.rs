@@ -3,6 +3,7 @@
 mod assignment;
 mod dense;
 mod encoding;
+pub(crate) mod kmeans;
 mod residual;
 mod runtime;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]

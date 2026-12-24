@@ -47,14 +47,27 @@ fn reduce(candidate: Candidate, delta: u32) -> Candidate {
 }
 
 #[inline(always)]
-fn rounded_candidate(score: f32, id: usize, count: usize) -> Candidate {
-    if id < count {
-        Candidate {
-            score: score as f16 as f32,
-            id: id as u32,
-        }
+unsafe fn rounded_candidate(
+    dot: f32,
+    id: usize,
+    count: usize,
+    row_norm: f16,
+    center_norms: *const u16,
+) -> Candidate {
+    if id >= count {
+        return MISSING;
+    }
+    let score = if center_norms.is_null() {
+        dot as f16 as f32
     } else {
-        MISSING
+        let center_norm = unsafe { f16::from_bits(*center_norms.add(id)) };
+        let norm_sum = (row_norm + center_norm) as f32;
+        // Match the half addmm output used for Euclidean Lloyd assignment.
+        -((cuda_device::float::fma_rn_f32(-2.0, dot, norm_sum) as f16) as f32)
+    };
+    Candidate {
+        score,
+        id: id as u32,
     }
 }
 
@@ -85,6 +98,8 @@ pub unsafe fn xtr_assign_centroid_tiles(
     dim: u32,
     count: u32,
     tiles: u32,
+    row_norms: *const u16,
+    center_norms: *const u16,
 ) {
     static mut QUERIES: SharedArray<u32, { QUERY_ROWS * K_PAIRS }> = SharedArray::UNINIT;
     static mut CENTROIDS: SharedArray<u32, { CENTROID_COLS * K_PAIRS }> = SharedArray::UNINIT;
@@ -152,10 +167,17 @@ pub unsafe fn xtr_assign_centroid_tiles(
     for j in [0, 2] {
         let (row, col) = mma_frag::acc_coords(lane, j);
         let id = centroid_start + warp_id * mma_frag::ACC_COLS + col;
-        let candidate = better(
-            rounded_candidate(acc[j], id, count as usize),
-            rounded_candidate(acc[j + 1], id + 1, count as usize),
-        );
+        let row_norm = if !row_norms.is_null() && query_start + row < rows as usize {
+            unsafe { f16::from_bits(*row_norms.add(query_start + row)) }
+        } else {
+            0.0f16
+        };
+        let candidate = unsafe {
+            better(
+                rounded_candidate(acc[j], id, count as usize, row_norm, center_norms),
+                rounded_candidate(acc[j + 1], id + 1, count as usize, row_norm, center_norms),
+            )
+        };
         let candidate = reduce(reduce(candidate, 2), 1);
         if pair == 0 {
             unsafe { *winners.add(row * WARPS + warp_id) = candidate };
@@ -177,6 +199,7 @@ pub unsafe fn xtr_assign_centroid_tiles(
 pub unsafe fn xtr_assign_centroid_finish(
     partial: *const Candidate,
     output: *mut i64,
+    scores: *mut f32,
     rows: u32,
     tiles: u32,
 ) {
@@ -196,5 +219,8 @@ pub unsafe fn xtr_assign_centroid_finish(
     let best = reduce(reduce(reduce(reduce(reduce(best, 16), 8), 4), 2), 1);
     if lane == 0 {
         unsafe { *output.add(row) = i64::from(best.id) };
+        if !scores.is_null() {
+            unsafe { *scores.add(row) = best.score };
+        }
     }
 }

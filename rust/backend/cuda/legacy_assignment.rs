@@ -72,6 +72,7 @@ impl NativeCudaCentroidAssigner {
             centroids: self.centroids.data_ptr() as usize as u64,
             candidates: scratch.data_ptr() as usize as u64,
             output: output.data_ptr() as usize as u64,
+            ..AssignmentBuffers::default()
         };
         let stream = borrow_current_stream(&self.runtime.context)?;
         // SAFETY: all tensors cover the validated row spans on the primary

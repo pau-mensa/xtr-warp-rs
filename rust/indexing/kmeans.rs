@@ -16,6 +16,8 @@ pub struct KMeansOptions {
     pub kmeans_sample_max_bytes: usize,
     pub kmeans_data_chunk_size: usize,
     pub kmeans_centroid_chunk_size: usize,
+    #[serde(default)]
+    pub cuda_kmeans: bool,
 }
 
 impl Default for KMeansOptions {
@@ -28,6 +30,7 @@ impl Default for KMeansOptions {
             kmeans_sample_max_bytes: 2 * 1024 * 1024 * 1024,
             kmeans_data_chunk_size: 32_768,
             kmeans_centroid_chunk_size: 8_192,
+            cuda_kmeans: false,
         }
     }
 }
@@ -51,6 +54,15 @@ pub(super) fn train(
         options.num_partitions != Some(0),
         "num_partitions must be positive"
     );
+    if options.cuda_kmeans {
+        #[cfg(not(feature = "cuda"))]
+        anyhow::bail!("CUDA k-means requires a CUDA build");
+        #[cfg(feature = "cuda")]
+        ensure!(
+            matches!(device, BuildDevice::Cuda { .. }),
+            "CUDA k-means requires a CUDA device"
+        );
+    }
     let dim = usize::try_from(source.dim())?;
     let docs = source.num_docs();
     let default_sample = 1 + (16.0 * (120.0 * docs as f64).sqrt()) as usize;
@@ -175,6 +187,11 @@ pub(super) fn train(
             data_tile: options.kmeans_data_chunk_size,
             centroid_tile: options.kmeans_centroid_chunk_size,
             threads,
+            #[cfg(feature = "cuda")]
+            cuda_ordinal: match device {
+                BuildDevice::Cuda { ordinal } if options.cuda_kmeans => Some(ordinal),
+                _ => None,
+            },
         },
         &mut rng,
     )

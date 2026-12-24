@@ -197,11 +197,20 @@ class CpuSearchTests(unittest.TestCase):
             vectors = np.eye(8, dtype=np.float32)[:2]
             np.save(source, np.tile(vectors, (12, 1)))
             np.save(source.with_suffix(".doclens.npy"), np.full(12, 2, dtype=np.int32))
-            outputs = [root / "small-tiles", root / "wide-tiles"]
-            for output, tile in zip(outputs, [1, 16], strict=True):
+            variants = [("small-tiles", "cpu", 1), ("wide-tiles", "cpu", 16)]
+            if os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1":
+                variants.extend(
+                    [("small-cuda", "cuda:0", 1), ("wide-cuda", "cuda:0", 16)]
+                )
+            outputs = []
+            for name, device, tile in variants:
+                output = root / name
+                outputs.append(output)
                 build_index(
                     source,
                     output,
+                    device=device,
+                    cuda_kmeans=device.startswith("cuda"),
                     num_partitions=2,
                     seed=3,
                     kmeans_sample_max_bytes=8 * 4 * 16,
@@ -217,10 +226,11 @@ class CpuSearchTests(unittest.TestCase):
                 )
                 scores = CpuSearcher(output).search(vectors[:1], 1)
                 self.assertEqual(scores, [[(0, 1.0)]])
-            for output in outputs[0].glob("*.npy"):
-                np.testing.assert_array_equal(
-                    np.load(output), np.load(outputs[1] / output.name)
-                )
+            for expected in outputs[0].glob("*.npy"):
+                for output in outputs[1:]:
+                    np.testing.assert_array_equal(
+                        np.load(expected), np.load(output / expected.name)
+                    )
 
     def test_persistent_deletes(self):
         """A reloaded CPU searcher reads the native writer's int64 snapshot."""
