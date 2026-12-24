@@ -1,8 +1,10 @@
 //! Recoverable publication of complete posting and metadata generations.
 
+use super::chunk::{chunk_files, ChunkMetadata};
 use super::compacted::invalidate_repacked_residuals;
 use super::metadata::IndexMetadata;
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
+use super::sync_dir;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -89,16 +91,6 @@ pub(crate) fn new_stage(index_path: &Path) -> Result<TempDir> {
     Ok(tempfile::Builder::new()
         .prefix(STAGE_PREFIX)
         .tempdir_in(index_path)?)
-}
-
-pub(crate) fn chunk_files(idx: usize) -> [String; 5] {
-    [
-        format!("{idx}.codes.npy"),
-        format!("{idx}.residuals.npy"),
-        format!("doclens.{idx}.npy"),
-        format!("{idx}.passage_ids.npy"),
-        format!("{idx}.metadata.json"),
-    ]
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -254,31 +246,20 @@ impl PendingPublication {
             );
             if let Some(previous) = self.maintenance.previous_chunks {
                 ensure!(meta.num_chunks <= previous, "Invalid compacted chunk count");
-                let mut passages = 0i64;
-                let mut rows = 0i64;
+                let mut passages = 0usize;
+                let mut rows = 0usize;
                 for chunk in 0..meta.num_chunks {
                     let names = chunk_files(chunk);
-                    let counts: ChunkMetadata =
-                        serde_json::from_reader(BufReader::new(File::open(file(&names[4])?)?))?;
+                    let counts = ChunkMetadata::load(&file(&names[4])?)?;
                     ensure!(
-                        counts.passage_offset == passages
-                            && counts.embedding_offset == rows
-                            && counts.num_passages >= 0
-                            && counts.num_embeddings >= 0,
+                        counts.passage_offset == passages && counts.embedding_offset == rows,
                         "Invalid offsets in compacted chunk {chunk}"
                     );
-                    check_npy(
-                        &names[0],
-                        &[Dtype::I32, Dtype::I64],
-                        &[counts.num_embeddings],
-                    )?;
-                    check_npy(
-                        &names[1],
-                        &[Dtype::U8],
-                        &[counts.num_embeddings, self.packed_dim],
-                    )?;
-                    check_npy(&names[2], &[Dtype::I32, Dtype::I64], &[counts.num_passages])?;
-                    check_npy(&names[3], &[Dtype::I32, Dtype::I64], &[counts.num_passages])?;
+                    let payloads = names[..4]
+                        .iter()
+                        .map(|name| file(name))
+                        .collect::<Result<Vec<_>>>()?;
+                    counts.validate_payloads(&payloads, self.packed_dim)?;
                     passages = passages
                         .checked_add(counts.num_passages)
                         .context("Chunk passage count overflow")?;
@@ -288,7 +269,7 @@ impl PendingPublication {
                     files.extend(names);
                 }
                 ensure!(
-                    passages == i64::try_from(meta.num_passages)? && rows == self.rows,
+                    passages == meta.num_passages && i64::try_from(rows)? == self.rows,
                     "Compacted chunks do not match index metadata"
                 );
             }
@@ -341,22 +322,6 @@ impl PendingPublication {
         let _ = fs::remove_dir_all(stage);
         Ok(())
     }
-}
-
-#[derive(Deserialize)]
-struct ChunkMetadata {
-    passage_offset: i64,
-    num_passages: i64,
-    num_embeddings: i64,
-    embedding_offset: i64,
-}
-
-fn sync_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 #[cfg(test)]

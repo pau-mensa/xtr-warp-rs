@@ -5,14 +5,18 @@ use rand::{RngCore, SeedableRng};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BinaryHeap, HashMap};
-use std::fs::File;
-use std::io::{BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, ErrorKind, Write};
 use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
 use super::{compact, source::EmbeddingSource};
 use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
-use crate::index::encode::{compress_into_codes, encode_chunks, EncodeResult, CODE_BATCH_SIZE};
+use crate::index::encode::{
+    compress_into_codes, discard_chunk_markers, encode_chunks, EncodeResult, CODE_BATCH_SIZE,
+};
+use crate::storage::npy::{Dtype, NpyHeader};
+use crate::storage::sync_dir;
 use crate::utils::residual_codec::ResidualCodec;
 use crate::utils::types::{IndexConfig, IndexMetadata, IndexPlan};
 
@@ -40,6 +44,7 @@ pub fn create_index(
     } else {
         None
     };
+    let reuse_chunks = resumed.is_some();
     let (index_plan, codec) = if let Some(resumed) = resumed {
         if show_progress {
             eprintln!(
@@ -60,7 +65,13 @@ pub fn create_index(
             );
         }
 
+        discard_chunk_markers(&config.index_path, 0..index_plan.num_chunks)?;
         let plan_fpath = config.index_path.join("plan.json");
+        match fs::remove_file(&plan_fpath) {
+            Ok(()) => sync_dir(&config.index_path)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
         let plan_data = json!({
             "nbits": index_plan.nbits,
             "num_chunks": index_plan.num_chunks,
@@ -72,9 +83,6 @@ pub fn create_index(
             "compression_batch_size": config.compression_batch_size,
             "codec_sample_max_tokens": config.codec_sample_max_tokens,
         });
-        let mut plan_file = File::create(plan_fpath)?;
-        writeln!(plan_file, "{}", serde_json::to_string_pretty(&plan_data)?)?;
-
         let pids_fpath = Path::new(&path_str).join("pids.npy");
         Tensor::from_slice(&sample_pids).write_npy(&pids_fpath)?;
 
@@ -89,6 +97,18 @@ pub fn create_index(
             config.device,
             &path_str,
         )?;
+        // A saved plan commits the trained codec. Until the plan is published,
+        // a retry starts at document zero with a newly trained codec.
+        for name in CODEC_CHECKPOINT_FILES {
+            OpenOptions::new().write(true).open(config.index_path.join(name))?.sync_all()?;
+        }
+        let plan_tmp = plan_fpath.with_extension("json.tmp");
+        let mut plan_file = File::create(&plan_tmp)?;
+        writeln!(plan_file, "{}", serde_json::to_string_pretty(&plan_data)?)?;
+        plan_file.sync_all()?;
+        drop(plan_file);
+        fs::rename(plan_tmp, plan_fpath)?;
+        sync_dir(&config.index_path)?;
         (index_plan, codec)
     };
 
@@ -110,7 +130,7 @@ pub fn create_index(
         0,    // start chunk index
         config.indexing_chunk_size,
         config.compression_batch_size,
-        resume,
+        reuse_chunks,
         show_progress,
     )?;
 
@@ -133,6 +153,15 @@ pub fn create_index(
     Ok(())
 }
 
+const CODEC_CHECKPOINT_FILES: [&str; 6] = [
+    "pids.npy",
+    "avg_residual.npy",
+    "bucket_cutoffs.npy",
+    "bucket_weights.npy",
+    "centroids.npy",
+    "cluster_threshold.npy",
+];
+
 #[derive(Deserialize)]
 struct StoredPlan {
     nbits: u8,
@@ -151,23 +180,23 @@ fn load_resume_plan_and_codec(
     source: &dyn EmbeddingSource,
     centroids: &Tensor,
 ) -> Result<Option<(IndexPlan, ResidualCodec)>> {
-    let required = [
-        config.index_path.join("plan.json"),
-        config.index_path.join("pids.npy"),
-        config.index_path.join("avg_residual.npy"),
-        config.index_path.join("bucket_cutoffs.npy"),
-        config.index_path.join("bucket_weights.npy"),
-    ];
-    if required.iter().any(|path| !path.is_file()) {
+    let required = CODEC_CHECKPOINT_FILES.map(|name| config.index_path.join(name));
+    let plan_path = config.index_path.join("plan.json");
+    if !plan_path.is_file() || required.iter().any(|path| !path.is_file()) {
         return Ok(None);
     }
 
-    let stored: StoredPlan = serde_json::from_reader(BufReader::new(File::open(&required[0])?))?;
+    let stored: StoredPlan = serde_json::from_reader(BufReader::new(File::open(plan_path)?))?;
     anyhow::ensure!(
         stored.n_docs == source.num_docs(),
         "resume document count changed"
     );
     anyhow::ensure!(stored.nbits == config.nbits, "resume nbits changed");
+    anyhow::ensure!(
+        config.indexing_chunk_size > 0
+            && stored.num_chunks == stored.n_docs.div_ceil(config.indexing_chunk_size),
+        "resume chunk count does not match document count and chunk size"
+    );
     anyhow::ensure!(
         stored.embedding_dim == config.embedding_dim,
         "resume embedding dimension changed"
@@ -185,12 +214,40 @@ fn load_resume_plan_and_codec(
         "resume codec_sample_max_tokens changed"
     );
 
-    let avg_residual = Tensor::read_npy(&required[2])?.to_device(config.device);
-    let bucket_cutoffs = Tensor::read_npy(&required[3])?.to_device(config.device);
-    let bucket_weights = Tensor::read_npy(&required[4])?.to_device(config.device);
+    let dim = i64::from(config.embedding_dim);
+    let buckets = 1i64 << config.nbits;
+    let saved_centroids = NpyHeader::open(&required[4])?;
+    anyhow::ensure!(
+        matches!(saved_centroids.dtype, Dtype::F16 | Dtype::F32 | Dtype::F64)
+            && saved_centroids.shape == centroids.size()
+            && matches!(saved_centroids.shape[..], [count, width] if count > 0 && width == dim),
+        "resume centroid layout changed"
+    );
+    for (path, shape) in [
+        (&required[1], &[dim][..]),
+        (&required[2], &[buckets - 1][..]),
+        (&required[3], &[buckets][..]),
+        (&required[5], &[][..]),
+    ] {
+        let header = NpyHeader::open(path)?;
+        anyhow::ensure!(
+            matches!(header.dtype, Dtype::F16 | Dtype::F32 | Dtype::F64) && header.shape == shape,
+            "invalid resume codec array {}",
+            path.display()
+        );
+    }
+    let saved_centroids = Tensor::read_npy(&required[4])?.to_kind(Kind::Half);
+    anyhow::ensure!(
+        saved_centroids.equal(&centroids.to_device(Device::Cpu).to_kind(Kind::Half)),
+        "resume centroids differ from the saved codebook"
+    );
+
+    let avg_residual = Tensor::read_npy(&required[1])?.to_device(config.device);
+    let bucket_cutoffs = Tensor::read_npy(&required[2])?.to_device(config.device);
+    let bucket_weights = Tensor::read_npy(&required[3])?.to_device(config.device);
     let codec = ResidualCodec::load(
         config.nbits,
-        centroids.to_kind(Kind::Half),
+        saved_centroids,
         avg_residual,
         Some(bucket_cutoffs),
         Some(bucket_weights),

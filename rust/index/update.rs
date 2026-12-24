@@ -8,7 +8,8 @@ use crate::index::compact::{
     recalibrate_threshold, remove_and_merge_compacted,
 };
 use crate::storage::npy::NpyHeader;
-use crate::storage::posting_publish::{chunk_files, new_stage, IndexWriter, MaintenanceFiles};
+use crate::storage::chunk::chunk_files;
+use crate::storage::posting_publish::{ new_stage, IndexWriter, MaintenanceFiles};
 use crate::storage::tombstones::{load_tombstones, remove_tombstones};
 use crate::index::encode::{
     encode_chunks, encode_chunks_with_norms, read_chunk_data, ChunkData, CHUNK_SIZE,

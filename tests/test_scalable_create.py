@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -67,8 +68,11 @@ def test_kmeans_sample_memory_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     assert dim == 8
 
 
-def test_disk_create_resumes_completed_chunk_prefix(tmp_path: Path) -> None:
-    """A retry must preserve completed chunks and rebuild only the suffix."""
+@pytest.mark.parametrize("damage", ["missing", "truncated", "doclens"])
+def test_disk_create_resumes_completed_chunk_prefix(
+    tmp_path: Path, damage: str
+) -> None:
+    """A retry preserves only the verified contiguous prefix."""
     torch.manual_seed(7)
     documents = [
         torch.nn.functional.normalize(torch.randn(9 + idx % 4, 128), dim=-1)
@@ -111,19 +115,26 @@ def test_disk_create_resumes_completed_chunk_prefix(tmp_path: Path) -> None:
         path: _sha256(path) for path in index_path.glob("*.compacted.npy")
     }
 
-    for chunk in (2, 3):
-        for name in (
-            f"{chunk}.codes.npy",
-            f"{chunk}.residuals.npy",
-            f"doclens.{chunk}.npy",
-            f"{chunk}.passage_ids.npy",
-            f"{chunk}.metadata.json",
-        ):
-            (index_path / name).unlink()
+    if damage == "missing":
+        (index_path / "2.residuals.npy").unlink()
+    elif damage == "truncated":
+        with (index_path / "2.residuals.npy").open("r+b") as residuals:
+            residuals.truncate(160)
+    elif damage == "doclens":
+        path = index_path / "doclens.2.npy"
+        doclens = np.load(path)
+        doclens[0] -= 1
+        np.save(path, doclens)
+
+    # A complete marker can survive after the first invalid checkpoint.
+    # Replay rewrites that chunk too because it lies beyond the prefix.
+    next_chunk = index_path / "3.metadata.json"
+    os.utime(next_chunk, (1, 1))
 
     _mark_interrupted_build(index_path)
     index.create(**create_kwargs, resume=True)
 
+    assert next_chunk.stat().st_mtime > 1
     assert all(_sha256(path) == digest for path, digest in prefix_hashes.items())
     assert all(_sha256(path) == digest for path, digest in postings_hashes.items())
     assert np.load(index_path / "codes.compacted.npy").shape == (
@@ -169,6 +180,16 @@ def test_resume_rejects_changed_memory_controls(tmp_path: Path) -> None:
     changed_kwargs = {**kwargs, "kmeans_niters": 2}
     with pytest.raises(ValueError, match="Resume configuration differs"):
         index.create(**changed_kwargs, resume=True)
+
+    # Without a complete saved codec, existing chunk markers cannot be
+    # trusted even if every chunk file is present.
+    codec = tmp_path / "index" / "bucket_cutoffs.npy"
+    codec.unlink()
+    first = tmp_path / "index" / "0.metadata.json"
+    os.utime(first, (1, 1))
+    index.create(**kwargs, resume=True)
+    assert first.stat().st_mtime > 1
+    assert codec.is_file()
 
 
 def test_single_file_source_signature_includes_embedding_and_sidecar(

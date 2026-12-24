@@ -1,10 +1,12 @@
-use anyhow::Result;
-use serde_json::json;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use anyhow::{ensure, Context, Result};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
+use crate::storage::chunk::{chunk_files, ChunkMetadata};
+use crate::storage::npy::read_integer_vector;
+use crate::storage::sync_dir;
 use crate::utils::maybe_progress;
 
 /// Data from a single chunk, used for coalescing during add.
@@ -155,31 +157,34 @@ fn encode_chunks_inner(
     }
 
     let num_centroids = centroids.size()[0] as usize;
-    let mut chunk_stats = Vec::with_capacity(plan.num_chunks);
-    let mut current_emb_offset: usize = 0;
-    let mut total_embeddings: i64 = 0;
-    anyhow::ensure!(chunk_size > 0, "indexing_chunk_size must be positive");
-    anyhow::ensure!(
-        compression_batch_size > 0,
-        "compression_batch_size must be positive"
-    );
+    ensure!(chunk_size > 0, "indexing_chunk_size must be positive");
+    ensure!(compression_batch_size > 0, "compression_batch_size must be positive");
     let mut global_counts = Tensor::zeros(&[num_centroids as i64], (Kind::Int64, Device::Cpu));
-    let mut passage_offset: usize = 0;
     let mut all_norms: Vec<f32> = Vec::new();
 
-    let completed_chunks = if resume {
+    let end_chunk = start_chunk_idx.checked_add(plan.num_chunks).context("Chunk index overflow")?;
+    let packed_dim = i64::from(embedding_dim / 8) * i64::from(plan.nbits);
+    let CompletedPrefix {
+        mut chunk_stats,
+        mut passage_offset,
+        mut current_emb_offset,
+    } = if resume {
         restore_completed_prefix(
             index_path,
-            start_chunk_idx,
-            plan.num_chunks,
-            &mut chunk_stats,
-            &mut passage_offset,
-            &mut current_emb_offset,
-            &mut total_embeddings,
+            start_chunk_idx..end_chunk,
+            source.num_docs(),
+            chunk_size,
+            packed_dim,
+            passage_ids,
         )?
     } else {
-        0
+        CompletedPrefix::default()
     };
+    let completed_chunks = chunk_stats.len();
+    let mut total_embeddings = i64::try_from(current_emb_offset)?;
+    // Remove suffix markers before any payload is rewritten. A second
+    // interruption can only leave markers for the new contiguous prefix.
+    discard_chunk_markers(index_path, start_chunk_idx + completed_chunks..end_chunk)?;
 
     let bar = maybe_progress(show_progress, plan.num_chunks as u64, "Encoding chunks");
     bar.set_position(completed_chunks as u64);
@@ -248,46 +253,39 @@ fn encode_chunks_inner(
         let chunk_counts = chk_codes.bincount::<Tensor>(None, num_centroids as i64);
         global_counts = &global_counts + &chunk_counts;
 
-        let chk_codes_fpath = index_path.join(&format!("{}.codes.npy", chk_idx));
-        chk_codes
-            .to_device(Device::Cpu)
-            .write_npy(&chk_codes_fpath)?;
+        let paths = chunk_files(chk_idx).map(|name| index_path.join(name));
+        chk_codes.to_device(Device::Cpu).write_npy(&paths[0])?;
+        chk_residuals.to_device(Device::Cpu).write_npy(&paths[1])?;
+        Tensor::from_slice(&chk_doclens).write_npy(&paths[2])?;
 
-        let chk_res_fpath = index_path.join(&format!("{}.residuals.npy", chk_idx));
-        chk_residuals
-            .to_device(Device::Cpu)
-            .write_npy(&chk_res_fpath)?;
-
-        let chk_doclens_fpath = index_path.join(format!("doclens.{}.npy", chk_idx));
-        Tensor::from_slice(&chk_doclens).write_npy(chk_doclens_fpath)?;
-
-        // Write explicit passage IDs for this chunk
+        // Write explicit passage IDs for this chunk.
         let chunk_pids: Vec<i64> = if let Some(pids) = passage_ids {
             pids[passage_offset..passage_offset + chk_doclens.len()].to_vec()
         } else {
             (passage_offset as i64..(passage_offset + chk_doclens.len()) as i64).collect()
         };
-        let chunk_pids_fpath = index_path.join(format!("{}.passage_ids.npy", chk_idx));
-        Tensor::from_slice(&chunk_pids).write_npy(&chunk_pids_fpath)?;
+        Tensor::from_slice(&chunk_pids).write_npy(&paths[3])?;
 
-        let chk_meta = json!({
-            "passage_offset": passage_offset,
-            "num_passages": chk_doclens.len(),
-            "num_embeddings": chunk_num_embeddings,
-            "embedding_offset": current_emb_offset,
-        });
-        // The metadata file marks the chunk as a complete checkpoint, so it is
-        // written last and atomically (temp + rename): a crash mid-write must
-        // not leave a truncated file that looks like a finished chunk.
-        let chk_meta_fpath = index_path.join(format!("{}.metadata.json", chk_idx));
-        let chk_meta_tmp_fpath = index_path.join(format!("{}.metadata.json.tmp", chk_idx));
-        {
-            let mut buf_writer_meta = BufWriter::new(File::create(&chk_meta_tmp_fpath)?);
-            serde_json::to_writer(&mut buf_writer_meta, &chk_meta)?;
-            buf_writer_meta.flush()?;
-            buf_writer_meta.get_ref().sync_all()?;
+        let metadata = ChunkMetadata {
+            passage_offset,
+            num_passages: chk_doclens.len(),
+            num_embeddings: chunk_num_embeddings,
+            embedding_offset: current_emb_offset,
+        };
+        // Flush the payloads before writing the marker, then make the
+        // directory entries durable together.
+        for path in &paths[..4] {
+            OpenOptions::new().write(true).open(path)?.sync_all()?;
         }
-        std::fs::rename(&chk_meta_tmp_fpath, &chk_meta_fpath)?;
+        let metadata_tmp = paths[4].with_extension("json.tmp");
+        {
+            let mut writer = BufWriter::new(File::create(&metadata_tmp)?);
+            serde_json::to_writer(&mut writer, &metadata)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+        }
+        fs::rename(metadata_tmp, &paths[4])?;
+        sync_dir(index_path)?;
 
         chunk_stats.push(ChunkStats {
             embedding_offset: current_emb_offset,
@@ -320,60 +318,73 @@ fn encode_chunks_inner(
     })
 }
 
-#[derive(serde::Deserialize)]
-struct StoredChunkMetadata {
+#[derive(Default)]
+struct CompletedPrefix {
+    chunk_stats: Vec<ChunkStats>,
     passage_offset: usize,
-    num_passages: usize,
-    num_embeddings: usize,
-    embedding_offset: usize,
+    current_emb_offset: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn restore_completed_prefix(
     index_path: &Path,
-    start_chunk_idx: usize,
-    num_chunks: usize,
-    chunk_stats: &mut Vec<ChunkStats>,
-    passage_offset: &mut usize,
-    embedding_offset: &mut usize,
-    total_embeddings: &mut i64,
-) -> Result<usize> {
-    let mut completed = 0usize;
-    for local_idx in 0..num_chunks {
-        let chunk_idx = start_chunk_idx + local_idx;
-        let required = [
-            index_path.join(format!("{}.codes.npy", chunk_idx)),
-            index_path.join(format!("{}.residuals.npy", chunk_idx)),
-            index_path.join(format!("doclens.{}.npy", chunk_idx)),
-            index_path.join(format!("{}.passage_ids.npy", chunk_idx)),
-            index_path.join(format!("{}.metadata.json", chunk_idx)),
-        ];
-        if required.iter().any(|path| !path.is_file()) {
+    chunks: std::ops::Range<usize>,
+    num_docs: usize,
+    chunk_size: usize,
+    packed_dim: i64,
+    passage_ids: Option<&[i64]>,
+) -> Result<CompletedPrefix> {
+    let mut prefix = CompletedPrefix::default();
+    for chunk in chunks {
+        let paths = chunk_files(chunk).map(|name| index_path.join(name));
+        let Ok(metadata) = ChunkMetadata::load(&paths[4]) else {
+            break;
+        };
+        let expected_docs = chunk_size.min(num_docs - prefix.passage_offset);
+        ensure!(
+            metadata.passage_offset == prefix.passage_offset
+                && metadata.embedding_offset == prefix.current_emb_offset
+                && metadata.num_passages == expected_docs
+                && expected_docs > 0,
+            "chunk {chunk} is not a contiguous resume checkpoint"
+        );
+        if metadata.validate_payloads(&paths[..4], packed_dim).is_err() {
             break;
         }
-        // An unreadable metadata file means the chunk never finished; stop the
-        // completed prefix here and re-encode from this chunk on.
-        let metadata: StoredChunkMetadata =
-            match serde_json::from_reader(BufReader::new(File::open(&required[4])?)) {
-                Ok(metadata) => metadata,
-                Err(_) => break,
-            };
-        anyhow::ensure!(
-            metadata.passage_offset == *passage_offset
-                && metadata.embedding_offset == *embedding_offset,
-            "chunk {} is not a contiguous resume checkpoint",
-            chunk_idx
-        );
-        chunk_stats.push(ChunkStats {
+        let end = prefix.passage_offset + expected_docs;
+        let pids = read_integer_vector(&paths[3])?;
+        let matches_pids = if let Some(passage_ids) = passage_ids {
+            pids == passage_ids[prefix.passage_offset..end]
+        } else {
+            pids.iter().copied().eq(i64::try_from(prefix.passage_offset)?..i64::try_from(end)?)
+        };
+        if !matches_pids {
+            break;
+        }
+        prefix.chunk_stats.push(ChunkStats {
             embedding_offset: metadata.embedding_offset,
             num_embeddings: metadata.num_embeddings,
         });
-        *passage_offset += metadata.num_passages;
-        *embedding_offset += metadata.num_embeddings;
-        *total_embeddings += metadata.num_embeddings as i64;
-        completed += 1;
+        prefix.passage_offset = end;
+        prefix.current_emb_offset = prefix.current_emb_offset.checked_add(metadata.num_embeddings)
+            .context("Embedding offset overflow")?;
     }
-    Ok(completed)
+    Ok(prefix)
+}
+
+pub(super) fn discard_chunk_markers(index_path: &Path, chunks: std::ops::Range<usize>) -> Result<()> {
+    let mut removed = false;
+    for chunk in chunks.rev() {
+        let path = index_path.join(format!("{chunk}.metadata.json"));
+        match fs::remove_file(path) {
+            Ok(()) => removed = true,
+            Err(err) if err.kind() == ErrorKind::NotFound => (),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if removed {
+        sync_dir(index_path)?;
+    }
+    Ok(())
 }
 
 pub fn compress_into_codes(embs: &Tensor, centroids: &Tensor) -> Tensor {
