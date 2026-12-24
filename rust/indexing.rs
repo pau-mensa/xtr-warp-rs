@@ -1,5 +1,8 @@
 //! Torch-independent indexing from a saved residual codec.
 
+mod codec;
+pub use codec::CodecTrainingOptions;
+
 use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,
     encoding::{packed_width, ResidualEncoder},
@@ -122,7 +125,12 @@ const CODEC_FILES: [&str; 5] = [
 struct BuildInputs {
     source: Vec<SourceFileStamp>,
     dim: i64,
-    codec_index: PathBuf,
+    #[serde(alias = "codec_index")]
+    codec_source: PathBuf,
+    #[serde(default)]
+    training: Option<CodecTrainingOptions>,
+    #[serde(default)]
+    centroid_source: Option<SourceFileStamp>,
     device: BuildDevice,
     indexing_chunk_size: usize,
     compression_batch_size: usize,
@@ -139,13 +147,20 @@ struct BuildPlan {
 impl BuildInputs {
     fn new(
         source: &NpyEmbeddingSource,
-        codec_index: PathBuf,
+        codec_source: PathBuf,
         options: &FrozenBuildOptions,
+        training: Option<CodecTrainingOptions>,
     ) -> Result<Self> {
         Ok(Self {
             source: source.file_stamps()?,
             dim: source.dim(),
-            codec_index,
+            centroid_source: if training.is_some() {
+                Some(SourceFileStamp::read(&codec_source)?)
+            } else {
+                None
+            },
+            codec_source,
+            training,
             // The thread budget changes execution time, independent of assignments.
             device: match options.device {
                 BuildDevice::Cpu { .. } => BuildDevice::Cpu { num_threads: 1 },
@@ -166,7 +181,14 @@ pub fn build_from_codec(
     index_path: &Path,
     options: &FrozenBuildOptions,
 ) -> Result<IndexMetadata> {
-    build(embeddings_path, codec_index, index_path, options, false)
+    build(
+        embeddings_path,
+        codec_index,
+        index_path,
+        options,
+        None,
+        false,
+    )
 }
 
 /// Continue from the verified prefix of an interrupted frozen-codec build.
@@ -176,14 +198,42 @@ pub fn resume_build_from_codec(
     index_path: &Path,
     options: &FrozenBuildOptions,
 ) -> Result<IndexMetadata> {
-    build(embeddings_path, codec_index, index_path, options, true)
+    build(
+        embeddings_path,
+        codec_index,
+        index_path,
+        options,
+        None,
+        true,
+    )
+}
+
+/// Train a residual codec from a supplied centroid matrix and encode an index.
+/// Resume reuses the saved parameters and verifies the centroid source.
+pub fn build_from_centroids(
+    embeddings_path: &Path,
+    centroids_path: &Path,
+    index_path: &Path,
+    options: &FrozenBuildOptions,
+    training: CodecTrainingOptions,
+    resume: bool,
+) -> Result<IndexMetadata> {
+    build(
+        embeddings_path,
+        centroids_path,
+        index_path,
+        options,
+        Some(training),
+        resume,
+    )
 }
 
 fn build(
     embeddings_path: &Path,
-    codec_index: &Path,
+    codec_source: &Path,
     index_path: &Path,
     options: &FrozenBuildOptions,
+    training: Option<CodecTrainingOptions>,
     resume: bool,
 ) -> Result<IndexMetadata> {
     ensure!(
@@ -208,20 +258,25 @@ fn build(
     let source = NpyEmbeddingSource::open(embeddings_path)?;
     ensure!(source.num_docs() > 0, "No embeddings provided");
     fs::create_dir_all(index_path)?;
-    let codec_index = fs::canonicalize(codec_index)?;
+    let codec_source = fs::canonicalize(codec_source)?;
     ensure!(
-        codec_index != fs::canonicalize(index_path)?,
+        codec_source != fs::canonicalize(index_path)?,
         "Output and codec index must differ"
     );
 
-    let inputs = BuildInputs::new(&source, codec_index, options)?;
+    let inputs = BuildInputs::new(&source, codec_source, options, training)?;
     let checkpoint = index_path.join(CHECKPOINT);
     // Acquire the source read lock before the output lock. The staged copy
     // remains immutable for the duration of this build and later resumes.
     let snapshot = if checkpoint.try_exists()? {
         None
     } else {
-        Some(prepare_checkpoint(index_path, &inputs)?)
+        Some(prepare_checkpoint(
+            index_path,
+            &inputs,
+            &source,
+            options.device,
+        )?)
     };
     let writer = IndexWriter::lock(index_path)?;
     if checkpoint.try_exists()? {
@@ -373,20 +428,42 @@ fn build(
     Ok(metadata)
 }
 
-fn prepare_checkpoint(index_path: &Path, inputs: &BuildInputs) -> Result<TempDir> {
+fn prepare_checkpoint(
+    index_path: &Path,
+    inputs: &BuildInputs,
+    source: &NpyEmbeddingSource,
+    device: BuildDevice,
+) -> Result<TempDir> {
     let snapshot = new_stage(index_path)?;
-    let _publication = read_guard(&inputs.codec_index)?;
-    let codec = IndexMetadata::load(&inputs.codec_index)?;
-    packed_width(codec.dim, codec.nbits)?;
-    ensure!(
-        i64::try_from(codec.dim)? == inputs.dim,
-        "Embedding dimension does not match the saved codec"
-    );
+    let codec = if let Some(training) = inputs.training {
+        let metadata = codec::train(
+            source,
+            &inputs.codec_source,
+            snapshot.path(),
+            training,
+            device,
+        )?;
+        ensure!(
+            inputs.centroid_source.as_ref() == Some(&SourceFileStamp::read(&inputs.codec_source)?),
+            "Centroid source changed during training"
+        );
+        metadata
+    } else {
+        let _publication = read_guard(&inputs.codec_source)?;
+        let metadata = IndexMetadata::load(&inputs.codec_source)?;
+        packed_width(metadata.dim, metadata.nbits)?;
+        ensure!(
+            i64::try_from(metadata.dim)? == inputs.dim,
+            "Embedding dimension does not match the saved codec"
+        );
+        for name in CODEC_FILES {
+            fs::copy(inputs.codec_source.join(name), snapshot.path().join(name))
+                .with_context(|| format!("Copying saved codec {name}"))?;
+        }
+        metadata
+    };
     for name in CODEC_FILES {
-        let destination = snapshot.path().join(name);
-        fs::copy(inputs.codec_index.join(name), &destination)
-            .with_context(|| format!("Copying saved codec {name}"))?;
-        File::open(destination)?.sync_all()?;
+        File::open(snapshot.path().join(name))?.sync_all()?;
     }
     let file = File::create(snapshot.path().join(PLAN))?;
     serde_json::to_writer(
@@ -587,8 +664,8 @@ mod tests {
             ..FrozenBuildOptions::default()
         };
         let source = NpyEmbeddingSource::open(&embeddings)?;
-        let inputs = BuildInputs::new(&source, codec_index.clone(), &options)?;
-        let stage = prepare_checkpoint(&output, &inputs)?;
+        let inputs = BuildInputs::new(&source, codec_index.clone(), &options, None)?;
+        let stage = prepare_checkpoint(&output, &inputs, &source, options.device)?;
         let checkpoint = output.join(CHECKPOINT);
         fs::rename(stage.path(), &checkpoint)?;
         let codec = IndexMetadata::load(&codec_index)?;

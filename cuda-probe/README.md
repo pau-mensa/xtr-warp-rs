@@ -52,6 +52,11 @@ build_from_codec("embeddings/", ".indices/quora", "new-index/", num_threads=4)
 searcher = CpuSearcher("new-index/")
 ```
 
+If you have a centroid matrix in an NPY file, `build_from_centroids` fits
+the residual codec and builds the index in the same resumable pipeline.
+Set `codec_sample_max_tokens` to cap the sample and `seed` to reproduce
+sample selection.
+
 For the CPU centroid experiment, pass `centroid_layout="panels"` at load
 time. It prepares 64-centroid FP32 panels, uses AVX-512F when supported, and
 has a portable fallback. The contiguous row layout is the default.

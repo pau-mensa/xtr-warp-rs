@@ -25,6 +25,10 @@ pub(crate) fn validate_cutoffs(cutoffs: &[f32], nbits: u8) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn half_residual(embedding: f16, centroid: f16) -> f32 {
+    f16::from_f32(embedding.to_f32() - centroid.to_f32()).to_f32()
+}
+
 /// A frozen codebook and its FP32 quantization boundaries. Assignments are
 /// supplied separately so this can serve as the reference for device kernels.
 pub struct ResidualEncoder {
@@ -106,7 +110,7 @@ impl ResidualEncoder {
         {
             let mut byte = 0u8;
             for (&emb, &cent) in embs.iter().zip(cents) {
-                let residual = f16::from_f32(emb.to_f32() - cent.to_f32()).to_f32();
+                let residual = half_residual(emb, cent);
                 let bucket = if residual.is_nan() {
                     self.cutoffs.len()
                 } else {

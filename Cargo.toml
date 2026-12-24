@@ -14,7 +14,7 @@ default = ["legacy-torch"]
 cuda = ["dep:cuda-core"]
 legacy-torch = [
     "dep:tch", "dep:torch-sys", "dep:pyo3", "dep:pyo3-tch", "dep:cc",
-    "dep:itertools", "dep:libc", "dep:indicatif", "dep:rand",
+    "dep:itertools", "dep:libc", "dep:indicatif",
     "dep:memmap2", "dep:winapi",
 ]
 
@@ -29,7 +29,7 @@ libc = { version = "0.2.184", optional = true }
 indicatif = { version = "0.18.4", optional = true }
 pyo3 = { version = "0.24.2", features = ["extension-module"], optional = true }
 pyo3-tch = { version = "0.20.0", optional = true }
-rand = { version = "0.9.1", optional = true }
+rand = "0.9.1"
 chrono = { version = "0.4", default-features = false, features = ["now"] }
 memmap2 = { version = "0.9.10", optional = true }
 rayon = "1.11.0"

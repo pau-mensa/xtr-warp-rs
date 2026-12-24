@@ -30,6 +30,17 @@ pub(crate) struct SourceFileStamp {
     modified: std::time::SystemTime,
 }
 
+impl SourceFileStamp {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        let info = fs::metadata(path)?;
+        Ok(Self {
+            path: fs::canonicalize(path)?,
+            bytes: info.len(),
+            modified: info.modified()?,
+        })
+    }
+}
+
 pub struct EmbeddingRows {
     pub dtype: Dtype,
     pub shape: [i64; 2],
@@ -67,6 +78,19 @@ impl EmbeddingRange {
                 i64::try_from(count)?,
             )
         }))
+    }
+
+    pub(crate) fn read_rows(&self, offset: usize, count: usize) -> Result<Vec<u8>> {
+        let limit = usize::try_from(self.shape[0])?;
+        ensure!(
+            offset <= limit && count <= limit - offset,
+            "Embedding range overrun"
+        );
+        self.header.read_rows(
+            &mut self.open()?,
+            self.start_row + i64::try_from(offset)?,
+            i64::try_from(count)?,
+        )
     }
 
     fn open(&self) -> Result<File> {
@@ -179,15 +203,37 @@ impl NpyEmbeddingSource {
         self.files
             .iter()
             .flat_map(|file| [&file.path, &file.doclens_path])
-            .map(|path| {
-                let info = fs::metadata(path)?;
-                Ok(SourceFileStamp {
-                    path: fs::canonicalize(path)?,
-                    bytes: info.len(),
-                    modified: info.modified()?,
-                })
-            })
+            .map(|path| SourceFileStamp::read(path))
             .collect()
+    }
+
+    pub(crate) fn visit_doc_lengths(
+        &self,
+        mut visit: impl FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        for source in &self.files {
+            let mut file = File::open(&source.doclens_path)?;
+            let header = NpyHeader::read(&mut file)?;
+            ensure!(
+                header.shape == [source.num_docs],
+                "Embedding source document count changed"
+            );
+            for start in (0..source.num_docs).step_by(DOCLENS_BLOCK as usize) {
+                let lengths = header.read_integer_rows(
+                    &mut file,
+                    start,
+                    DOCLENS_BLOCK.min(source.num_docs - start),
+                )?;
+                let first = source.start_doc + usize::try_from(start)?;
+                for (offset, len) in lengths.into_iter().enumerate() {
+                    visit(
+                        first + offset,
+                        usize::try_from(len).context("Negative document length")?,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The yielded chunks retain the requested document boundaries even when

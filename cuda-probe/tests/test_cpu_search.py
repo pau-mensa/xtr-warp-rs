@@ -9,7 +9,12 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from xtr_warp_cuda_probe import CpuSearcher, build_from_codec, delete_passages
+from xtr_warp_cuda_probe import (
+    CpuSearcher,
+    build_from_centroids,
+    build_from_codec,
+    delete_passages,
+)
 
 
 class CpuDLPackSource:
@@ -139,6 +144,49 @@ class CpuSearchTests(unittest.TestCase):
                         RuntimeError, "Output index directory already contains"
                     ):
                         build_from_codec(source, codec, output, device=device)
+
+    def test_trained_codec_uses_a_bounded_document_sample(self):
+        """Train from supplied centroids and encode a document outside the sample budget."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "embeddings.npy"
+            centroids = root / "centroids.npy"
+            output = root / "index"
+            values = np.ones((30, 8), dtype=np.float32)
+            values[-1] = [1, 0.125, -0.25, 0.5, -1, 2, 0, 1]
+            np.save(source, values)
+            np.save(source.with_suffix(".doclens.npy"), np.array([20, 10], np.int32))
+            np.save(centroids, np.eye(8, dtype=np.float16)[:2])
+            build_from_centroids(
+                source,
+                centroids,
+                output,
+                nbits=2,
+                seed=39,
+                codec_sample_max_tokens=12,
+                indexing_chunk_size=1,
+                compression_batch_size=3,
+            )
+
+            # Only the second document fits the 12-token sample budget, and
+            # the last row is the held-out token used to train the codec.
+            heldout = values[-1] - np.eye(8, dtype=np.float32)[0]
+            np.testing.assert_array_equal(
+                np.load(output / "bucket_cutoffs.npy"),
+                np.quantile(heldout, [0.25, 0.5, 0.75]),
+            )
+            np.testing.assert_array_equal(
+                np.load(output / "bucket_weights.npy"),
+                np.quantile(heldout, [0.125, 0.375, 0.625, 0.875]),
+            )
+            np.testing.assert_array_equal(
+                np.load(output / "avg_residual.npy"), np.abs(heldout)
+            )
+            np.testing.assert_allclose(
+                np.load(output / "cluster_threshold.npy"), np.linalg.norm(heldout)
+            )
+            self.assertEqual(len(np.load(output / "codes.compacted.npy")), 30)
+            self.assertEqual(CpuSearcher(output).dim, 8)
 
     def test_persistent_deletes(self):
         """A reloaded CPU searcher reads the native writer's int64 snapshot."""
