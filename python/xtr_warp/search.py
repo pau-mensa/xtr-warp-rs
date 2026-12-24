@@ -986,9 +986,9 @@ class XTRWarp:
             error = f"Expected 2D or 3D tensor, got {queries_embeddings.dim()}D tensor"
             raise ValueError(error)
 
-        device = self.devices[0].split(":")[0]
+        device = self._searcher.scoring_device
 
-        if device != queries_embeddings.device.type:
+        if torch.device(device) != queries_embeddings.device:
             queries_embeddings = queries_embeddings.to(device)
 
         if self.dtype != queries_embeddings.dtype:

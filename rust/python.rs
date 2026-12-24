@@ -354,7 +354,8 @@ impl ShardedSearcher {
             .iter()
             .find(|(d, _)| d.is_cuda())
             .map(|(d, _)| *d)
-            .unwrap_or(parsed[0].0);
+            .or_else(|| parsed.first().map(|(d, _)| *d))
+            .ok_or_else(|| PyValueError::new_err("At least one device is required"))?;
 
         Ok(Self {
             sharded_index: None,
@@ -364,6 +365,16 @@ impl ShardedSearcher {
             use_mmap,
             deleted_pids: HashSet::new(),
         })
+    }
+
+    #[getter]
+    fn scoring_device(&self) -> PyResult<String> {
+        match self.scoring_device {
+            Device::Cpu => Ok("cpu".into()),
+            Device::Cuda(ordinal) => Ok(format!("cuda:{ordinal}")),
+            Device::Mps => Ok("mps".into()),
+            _ => Err(PyValueError::new_err("Unsupported scoring device")),
+        }
     }
 
     fn load(&mut self) -> PyResult<()> {

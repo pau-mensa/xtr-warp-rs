@@ -504,12 +504,16 @@ def test_cuda_single_shard_equivalence():
 
 
 @requires_cuda
-def test_cuda_cpu_hybrid_returns_valid_results():
-    """Splitting the index 60/40 across cuda and cpu should produce valid results."""
+@pytest.mark.parametrize("cuda_first", [False, True])
+def test_cuda_cpu_hybrid_returns_valid_results(cuda_first):
+    """A hybrid map uses the CUDA scoring device in either shard order."""
     try:
         idx, _, queries = _fresh_index()
 
-        idx.load({"cuda:0": 0.6, "cpu": 0.4})
+        placement = [("cuda:0", 0.6), ("cpu", 0.4)]
+        if not cuda_first:
+            placement.reverse()
+        idx.load(dict(placement))
         results = idx.search(queries_embeddings=queries, **SEARCH_KWARGS)
         idx.free()
 
