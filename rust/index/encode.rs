@@ -1,11 +1,15 @@
 use anyhow::{ensure, Context, Result};
 use half::f16;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::Path;
 use tch::{Device, Kind, Tensor};
 
-use crate::backend::cpu::encoding::{packed_width, ResidualEncoder};
+use crate::backend::cpu::{
+    assignment::CpuCentroidAssigner,
+    encoding::{packed_width, ResidualEncoder},
+};
 use crate::storage::chunk::{chunk_files, ChunkMetadata};
 use crate::storage::npy::read_integer_vector;
 use crate::storage::sync_dir;
@@ -168,6 +172,7 @@ fn encode_chunks_inner(
     let dim = usize::try_from(embedding_dim)?;
     let packed_dim = i64::try_from(packed_width(dim, plan.nbits)?)?;
     let bucket_cutoffs = codec.bucket_cutoffs.as_ref().context("Encoding requires bucket cutoffs")?.contiguous();
+    let assignment = CentroidAssignment::new(&codec.centroids, device)?;
     let native_requested = std::env::var("XTR_WARP_NATIVE_ENCODER").as_deref() == Ok("1");
     let native_encoder = if native_requested && device == Device::Cpu {
         Some(ResidualEncoder::new(
@@ -229,7 +234,7 @@ fn encode_chunks_inner(
 
         for emb_batch_cpu in chk_embs_tensor.split(compression_batch_size, 0) {
             let emb_batch = emb_batch_cpu.to_device(device);
-            let code_batch = compress_into_codes(&emb_batch, &codec.centroids);
+            let code_batch = assignment.assign(&emb_batch)?;
             #[cfg(all(feature = "cuda", xtr_has_cuda_shim))]
             if let Some(encoder) = &cuda_encoder {
                 let (packed, norms) = encoder.encode(&emb_batch, &code_batch, collect_norms)?;
@@ -431,6 +436,57 @@ pub(super) fn discard_chunk_markers(index_path: &Path, chunks: std::ops::Range<u
         sync_dir(index_path)?;
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AssignmentBackend {
+    #[default]
+    Torch,
+    NativeCpu,
+}
+
+impl AssignmentBackend {
+    pub(super) fn select(device: Device) -> Self {
+        if device == Device::Cpu && std::env::var("XTR_WARP_NATIVE_ASSIGNMENT").as_deref() == Ok("1") {
+            Self::NativeCpu
+        } else {
+            Self::Torch
+        }
+    }
+}
+
+pub(super) enum CentroidAssignment<'a> {
+    Torch(&'a Tensor),
+    Cpu(CpuCentroidAssigner),
+}
+
+impl<'a> CentroidAssignment<'a> {
+    pub(super) fn new(centroids: &'a Tensor, device: Device) -> Result<Self> {
+        match AssignmentBackend::select(device) {
+            AssignmentBackend::Torch => Ok(Self::Torch(centroids)),
+            AssignmentBackend::NativeCpu => {
+                let shape = centroids.size();
+                ensure!(shape.len() == 2, "Invalid assignment centroid layout");
+                let dim = usize::try_from(shape[1])?;
+                let values: Vec<f16> = centroids.f_reshape([-1])?.try_into()?;
+                let max_threads = std::thread::available_parallelism().map_or(1, |count| count.get());
+                let threads = usize::try_from(tch::get_num_threads().max(1))?.min(max_threads);
+                Ok(Self::Cpu(CpuCentroidAssigner::new(dim, &values, threads)?))
+            }
+        }
+    }
+
+    pub(super) fn assign(&self, embeddings: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Torch(centroids) => Ok(compress_into_codes(embeddings, centroids)),
+            Self::Cpu(assignment) => {
+                let values: Vec<f16> = embeddings.f_reshape([-1])?.try_into()?;
+                let codes = assignment.assign(&values)?;
+                Ok(Tensor::from_slice(&codes))
+            }
+        }
+    }
 }
 
 pub fn compress_into_codes(embs: &Tensor, centroids: &Tensor) -> Tensor {

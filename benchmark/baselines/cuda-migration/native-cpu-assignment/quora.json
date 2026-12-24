@@ -1,0 +1,28 @@
+{
+  "dataset": "quora",
+  "input": "First 1024 saved query token rows and the index centroids, cast to FP16",
+  "threads": 4,
+  "rows": 1024,
+  "centroids": 32768,
+  "dim": 96,
+  "torch_version": "2.11.0+cu130",
+  "mismatches": 0,
+  "torch_fp16_score_gaps": [],
+  "native": {
+    "seconds": [
+      0.011524943,
+      0.010683621,
+      0.010151113
+    ],
+    "setup_seconds": 0.004100998,
+    "median_seconds": 0.010683621
+  },
+  "torch": {
+    "seconds": [
+      0.21070249600006719,
+      0.21153174700020827,
+      0.21355840599971998
+    ],
+    "median_seconds": 0.21153174700020827
+  }
+}

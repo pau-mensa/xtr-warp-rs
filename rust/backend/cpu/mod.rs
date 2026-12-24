@@ -1,3 +1,4 @@
+pub mod assignment;
 pub mod codec_stats;
 mod dense;
 pub use dense::CentroidLayout;

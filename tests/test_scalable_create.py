@@ -152,7 +152,9 @@ def test_disk_create_resumes_completed_chunk_prefix(
     )
 
 
-def test_resume_rejects_changed_memory_controls(tmp_path: Path) -> None:
+def test_resume_rejects_changed_memory_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A retry with incompatible chunk boundaries must fail clearly."""
     documents = [torch.randn(8, 128) for _ in range(6)]
     embeddings_path = tmp_path / "embeddings"
@@ -180,6 +182,12 @@ def test_resume_rejects_changed_memory_controls(tmp_path: Path) -> None:
     changed_kwargs = {**kwargs, "kmeans_niters": 2}
     with pytest.raises(ValueError, match="Resume configuration differs"):
         index.create(**changed_kwargs, resume=True)
+
+    with monkeypatch.context() as environment:
+        was_native = os.environ.get("XTR_WARP_NATIVE_ASSIGNMENT") == "1"
+        environment.setenv("XTR_WARP_NATIVE_ASSIGNMENT", "0" if was_native else "1")
+        with pytest.raises(RuntimeError, match="resume centroid assignment backend changed"):
+            index.create(**kwargs, resume=True)
 
     # Without a complete saved codec, existing chunk markers cannot be
     # trusted even if every chunk file is present.
@@ -243,9 +251,11 @@ def test_native_encoding_matches_saved_torch_postings(
         if path == legacy:
             monkeypatch.delenv("XTR_WARP_NATIVE_ENCODER", raising=False)
             monkeypatch.delenv("XTR_WARP_NATIVE_CODEC_STATS", raising=False)
+            monkeypatch.delenv("XTR_WARP_NATIVE_ASSIGNMENT", raising=False)
         else:
             monkeypatch.setenv("XTR_WARP_NATIVE_ENCODER", "1")
             monkeypatch.setenv("XTR_WARP_NATIVE_CODEC_STATS", "1")
+            monkeypatch.setenv("XTR_WARP_NATIVE_ASSIGNMENT", "1")
         index = XTRWarp(str(path))
         index.create(**options)
         index.add(new_docs, show_progress=False, reload=False)

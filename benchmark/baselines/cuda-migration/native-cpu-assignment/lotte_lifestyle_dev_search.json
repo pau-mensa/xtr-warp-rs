@@ -1,0 +1,28 @@
+{
+  "dataset": "lotte_lifestyle_dev_search",
+  "input": "First 1024 saved query token rows and the index centroids, cast to FP16",
+  "threads": 4,
+  "rows": 1024,
+  "centroids": 65536,
+  "dim": 128,
+  "torch_version": "2.11.0+cu130",
+  "mismatches": 0,
+  "torch_fp16_score_gaps": [],
+  "native": {
+    "seconds": [
+      0.045910349,
+      0.046486587,
+      0.047394869
+    ],
+    "setup_seconds": 0.010345876,
+    "median_seconds": 0.046486587
+  },
+  "torch": {
+    "seconds": [
+      0.46449947900009647,
+      0.46176788900038446,
+      0.46522413699995013
+    ],
+    "median_seconds": 0.46449947900009647
+  }
+}

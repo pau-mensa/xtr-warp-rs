@@ -14,7 +14,8 @@ use super::{compact, source::EmbeddingSource};
 use crate::backend::cpu::{codec_stats, encoding::packed_width};
 use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
 use crate::index::encode::{
-    compress_into_codes, discard_chunk_markers, encode_chunks, EncodeResult, CODE_BATCH_SIZE,
+    discard_chunk_markers, encode_chunks, AssignmentBackend, CentroidAssignment, EncodeResult,
+    CODE_BATCH_SIZE,
 };
 use crate::storage::npy::{Dtype, NpyHeader};
 use crate::storage::sync_dir;
@@ -85,6 +86,7 @@ pub fn create_index(
             "indexing_chunk_size": config.indexing_chunk_size,
             "compression_batch_size": config.compression_batch_size,
             "codec_sample_max_tokens": config.codec_sample_max_tokens,
+            "assignment_backend": AssignmentBackend::select(config.device),
         });
         let pids_fpath = Path::new(&path_str).join("pids.npy");
         Tensor::from_slice(&sample_pids).write_npy(&pids_fpath)?;
@@ -176,6 +178,8 @@ struct StoredPlan {
     indexing_chunk_size: usize,
     compression_batch_size: i64,
     codec_sample_max_tokens: usize,
+    #[serde(default)]
+    assignment_backend: AssignmentBackend,
 }
 
 fn load_resume_plan_and_codec(
@@ -195,6 +199,10 @@ fn load_resume_plan_and_codec(
         "resume document count changed"
     );
     anyhow::ensure!(stored.nbits == config.nbits, "resume nbits changed");
+    anyhow::ensure!(
+        stored.assignment_backend == AssignmentBackend::select(config.device),
+        "resume centroid assignment backend changed"
+    );
     anyhow::ensure!(
         config.indexing_chunk_size > 0
             && stored.num_chunks == stored.n_docs.div_ceil(config.indexing_chunk_size),
@@ -446,7 +454,8 @@ fn train_residual_codec(
         device,
     )?;
 
-    let heldout_codes = compress_into_codes(&heldout_samples, &initial_codec.centroids);
+    let assignment = CentroidAssignment::new(&initial_codec.centroids, device)?;
+    let heldout_codes = assignment.assign(&heldout_samples)?;
 
     let mut recon_embs_vec = Vec::new();
     for code_batch_idxs in heldout_codes.split(CODE_BATCH_SIZE, 0) {
