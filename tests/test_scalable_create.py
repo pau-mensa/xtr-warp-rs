@@ -25,7 +25,7 @@ def _write_embeddings(
         np.save(path / f"embeddings_{chunk}.npy", torch.cat(batch).numpy())
         np.save(
             path / f"embeddings_{chunk}.doclens.npy",
-            np.asarray([len(document) for document in batch], dtype=np.int64),
+            np.asarray([len(document) for document in batch], dtype=np.int32),
         )
 
 
@@ -74,6 +74,9 @@ def test_disk_create_resumes_completed_chunk_prefix(tmp_path: Path) -> None:
         torch.nn.functional.normalize(torch.randn(9 + idx % 4, 128), dim=-1)
         for idx in range(11)
     ]
+    # The first document encoded on resume exceeds the compression batch
+    # and codec sample limits. It still belongs to one indexing chunk.
+    documents[6] = torch.nn.functional.normalize(torch.randn(16_384, 128), dim=-1)
     embeddings_path = tmp_path / "embeddings"
     _write_embeddings(embeddings_path, documents, batch_size=4)
 
@@ -104,6 +107,9 @@ def test_disk_create_resumes_completed_chunk_prefix(tmp_path: Path) -> None:
         )
     ]
     prefix_hashes = {path: _sha256(path) for path in prefix_files}
+    postings_hashes = {
+        path: _sha256(path) for path in index_path.glob("*.compacted.npy")
+    }
 
     for chunk in (2, 3):
         for name in (
@@ -119,6 +125,7 @@ def test_disk_create_resumes_completed_chunk_prefix(tmp_path: Path) -> None:
     index.create(**create_kwargs, resume=True)
 
     assert all(_sha256(path) == digest for path, digest in prefix_hashes.items())
+    assert all(_sha256(path) == digest for path, digest in postings_hashes.items())
     assert np.load(index_path / "codes.compacted.npy").shape == (
         sum(map(len, documents)),
     )

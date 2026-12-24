@@ -5,22 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tch::{Device, Kind, Tensor};
 
+use crate::utils::tensor_kind;
 use crate::utils::types::{IndexMetadata, IndexShard, ShardedIndex, SharedIndexState};
 
 use crate::storage::compacted::{residuals_path, CompactedLayout};
-use crate::storage::npy::{Dtype, NpyHeader};
+use crate::storage::npy::NpyHeader;
 use crate::storage::posting_publish::read_guard;
-
-fn tensor_kind(dtype: Dtype) -> Kind {
-    match dtype {
-        Dtype::U8 => Kind::Uint8,
-        Dtype::I32 => Kind::Int,
-        Dtype::I64 => Kind::Int64,
-        Dtype::F16 => Kind::Half,
-        Dtype::F32 => Kind::Float,
-        Dtype::F64 => Kind::Double,
-    }
-}
 
 /// Compute C-contiguous strides for a given shape.
 fn compute_c_strides(shape: &[i64]) -> Vec<i64> {

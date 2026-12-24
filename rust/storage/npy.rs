@@ -173,6 +173,18 @@ impl NpyHeader {
         Ok(start..end)
     }
 
+    pub(crate) fn read_integer_rows(
+        &self,
+        file: &mut File,
+        start: i64,
+        count: i64,
+    ) -> Result<Vec<i64>> {
+        ensure!(self.shape.len() == 1, "Expected one-dimensional integer array");
+        let range = self.row_range(start, count)?;
+        file.seek(SeekFrom::Start(range.start))?;
+        read_integer_values(BufReader::new(file), self.dtype, usize::try_from(count)?)
+    }
+
     /// Read only the payload rows requested by the caller.
     pub fn read_rows(&self, file: &mut File, start: i64, count: i64) -> Result<Vec<u8>> {
         let range = self.row_range(start, count)?;
@@ -245,9 +257,11 @@ pub(crate) fn read_integer_payload(mut file: File) -> Result<Vec<i64>> {
         header.shape.len() == 1,
         "Expected one-dimensional integer array"
     );
-    let count = usize::try_from(header.shape[0])?;
-    let mut reader = BufReader::new(file);
-    match header.dtype {
+    read_integer_values(BufReader::new(file), header.dtype, usize::try_from(header.shape[0])?)
+}
+
+fn read_integer_values(mut reader: impl Read, dtype: Dtype, count: usize) -> Result<Vec<i64>> {
+    match dtype {
         Dtype::I32 => (0..count)
             .map(|_| {
                 let mut value = [0; 4];

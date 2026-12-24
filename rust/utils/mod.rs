@@ -20,3 +20,17 @@ pub fn maybe_progress(show: bool, len: u64, msg: &str) -> ProgressBar {
         ProgressBar::hidden()
     }
 }
+
+pub(crate) fn tensor_kind(dtype: crate::storage::npy::Dtype) -> tch::Kind {
+    use crate::storage::npy::Dtype;
+    use tch::Kind;
+
+    match dtype {
+        Dtype::U8 => Kind::Uint8,
+        Dtype::I32 => Kind::Int,
+        Dtype::I64 => Kind::Int64,
+        Dtype::F16 => Kind::Half,
+        Dtype::F32 => Kind::Float,
+        Dtype::F64 => Kind::Double,
+    }
+}
