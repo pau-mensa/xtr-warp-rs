@@ -204,6 +204,8 @@ each CUDA device. The workspace estimate uses two batches of sixteen
 64-token queries with four probes per token. Actual search memory varies
 with the request and its selected posting lists.
 
+Large CUDA posting arrays upload in 16 MiB host blocks during load.
+
 CUDA search treats the requested batch size and stream count as upper bounds.
 Its default dense score tile target is 128 MiB, configurable with
 `XTR_WARP_CUDA_SCORE_TILE_BYTES`. A query whose score matrix exceeds the

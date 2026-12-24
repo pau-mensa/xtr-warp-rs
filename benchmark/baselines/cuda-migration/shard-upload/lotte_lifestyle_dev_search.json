@@ -1,0 +1,34 @@
+{
+  "dataset": "lotte_lifestyle_dev_search",
+  "parent": "4d8bad5",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "placement": "cuda:0",
+  "mmap": false,
+  "upload_block_bytes": 16777216,
+  "search_options": {
+    "top_k": 10,
+    "nprobe": 4,
+    "bound": 128,
+    "t_prime": 8000,
+    "cuda_streams": 0
+  },
+  "rss_scope": "Entire worker process, including Torch initialization, load, and 16 searches",
+  "rankings_and_scores_equal": true,
+  "results_sha256": "7ad0a72f673cce3ce058375f9dc6fac22409935e299cebc5b83eb59300d49a18",
+  "runs": [
+    {
+      "load_seconds": 1.0529767939997328,
+      "queries": 16,
+      "allocated_device_bytes": 3108846592,
+      "process_peak_rss_kib": 6245932,
+      "mode": "baseline"
+    },
+    {
+      "load_seconds": 0.48290218600004664,
+      "queries": 16,
+      "allocated_device_bytes": 3108846592,
+      "process_peak_rss_kib": 1907644,
+      "mode": "bounded"
+    }
+  ]
+}

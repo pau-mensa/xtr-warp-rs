@@ -14,6 +14,8 @@ use crate::storage::npy::NpyHeader;
 use crate::storage::posting_publish::read_guard;
 use crate::storage::sharding::shard_boundaries;
 
+const UPLOAD_BLOCK_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Compute C-contiguous strides for a given shape.
 fn compute_c_strides(shape: &[i64]) -> Vec<i64> {
     let mut strides = vec![1i64; shape.len()];
@@ -49,8 +51,8 @@ impl IndexLoader {
         })
     }
 
-    /// Load a contiguous row slice from an NPY file into a tensor on
-    /// `target_device`. Reads only the needed bytes from disk.
+    /// Load a contiguous NPY row slice, staging large accelerator uploads
+    /// in bounded host blocks.
     fn load_tensor_npy_slice(
         &self,
         path: &Path,
@@ -61,11 +63,28 @@ impl IndexLoader {
         let mut file = File::open(path)
             .with_context(|| format!("Failed to open {:?} for slice read", path))?;
         let header = NpyHeader::read(&mut file).with_context(|| format!("Reading {:?}", path))?;
-        let buf = header.read_rows(&mut file, row_start, row_count)?;
-        let mut sliced_shape = header.shape;
+        let region = header.row_range(row_start, row_count)?;
+        let bytes = region.end - region.start;
+        let mut sliced_shape = header.shape.clone();
         sliced_shape[0] = row_count;
-        let cpu_tensor = Tensor::from_data_size(&buf, &sliced_shape, tensor_kind(header.dtype));
-        Ok(cpu_tensor.to_device(target_device))
+        let kind = tensor_kind(header.dtype);
+        if target_device == Device::Cpu || bytes <= UPLOAD_BLOCK_BYTES {
+            let buf = header.read_rows(&mut file, row_start, row_count)?;
+            let cpu_tensor = Tensor::f_from_data_size(&buf, &sliced_shape, kind)?;
+            return Ok(cpu_tensor.f_to_device(target_device)?);
+        }
+
+        let row_bytes = bytes / u64::try_from(row_count)?;
+        let block_rows = (UPLOAD_BLOCK_BYTES / row_bytes).max(1);
+        let tensor = Tensor::f_empty(&sliced_shape, (kind, target_device))?;
+        for start in (0..row_count).step_by(usize::try_from(block_rows)?) {
+            let count = i64::try_from(block_rows)?.min(row_count - start);
+            let buf = header.read_rows(&mut file, row_start + start, count)?;
+            sliced_shape[0] = count;
+            let cpu_tensor = Tensor::f_from_data_size(&buf, &sliced_shape, kind)?;
+            tensor.f_narrow(0, start, count)?.f_copy_(&cpu_tensor)?;
+        }
+        Ok(tensor)
     }
 
     /// Memory-map a contiguous row slice from an NPY file (zero-copy, CPU only).
