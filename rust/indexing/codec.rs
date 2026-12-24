@@ -219,7 +219,7 @@ fn heldout_embeddings(
     Ok(values)
 }
 
-fn write_f32(root: &Path, name: &str, shape: &[usize], values: &[f32]) -> Result<()> {
+pub(super) fn write_f32(root: &Path, name: &str, shape: &[usize], values: &[f32]) -> Result<()> {
     let mut writer = BufWriter::new(File::create(root.join(name))?);
     write_header(&mut writer, Dtype::F32, shape)?;
     for value in values {

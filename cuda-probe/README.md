@@ -35,7 +35,8 @@ results = searcher.search(queries, top_k=10, num_threads=4)
 `delete_passages(index_path, passage_ids)` publishes a sorted tombstone
 snapshot without loading the postings. Reload the searcher to use that
 snapshot or apply the same IDs to the loaded instance with
-`update_tombstones(passage_ids)`.
+`update_tombstones(passage_ids)`. Use `compact_index(index_path)` to
+remove tombstoned and superseded passages from the on-disk files.
 
 Use `build_from_codec` to build a new index from the same NPY files and
 `.doclens.npy` sidecars used by the legacy package. Supply an existing index

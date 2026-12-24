@@ -94,7 +94,7 @@ pub(crate) fn new_stage(index_path: &Path) -> Result<TempDir> {
 }
 
 pub(crate) fn stage_file(source: &Path, destination: &Path) -> Result<()> {
-    if fs::hard_link(source, destination).is_err() {
+    if !fs::symlink_metadata(source)?.is_file() || fs::hard_link(source, destination).is_err() {
         fs::copy(source, destination)?;
     }
     Ok(())

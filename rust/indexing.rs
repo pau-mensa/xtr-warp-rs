@@ -2,8 +2,10 @@
 
 mod codec;
 mod kmeans;
+pub(crate) mod maintenance;
 pub use codec::CodecTrainingOptions;
 pub use kmeans::KMeansOptions;
+pub use maintenance::compact;
 
 use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,

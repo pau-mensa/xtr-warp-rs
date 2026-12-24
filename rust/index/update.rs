@@ -5,15 +5,11 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use tch::{Device, IndexOp, Kind, Tensor};
 
-use crate::index::compact::{
-    build_partial_compacted, prepare_compacted_index, prune_empty_centroids,
-    recalibrate_threshold,
-};
-use crate::storage::npy::NpyHeader;
+use crate::index::compact::build_partial_compacted;
 use crate::storage::chunk::{chunk_files, ChunkMetadata};
 use crate::storage::compaction_merge::prepare_incremental_postings;
-use crate::storage::posting_publish::{new_stage, stage_file, IndexWriter, MaintenanceFiles};
-use crate::storage::tombstones::{load_tombstones, remove_tombstones};
+use crate::storage::posting_publish::{new_stage, IndexWriter, MaintenanceFiles};
+use crate::storage::tombstones::remove_tombstones;
 use crate::index::encode::{
     encode_chunks, encode_chunks_with_norms, read_chunk_data, ChunkData, CHUNK_SIZE,
 };
@@ -228,54 +224,18 @@ pub fn update_in_index(
 /// Rewrites chunk files to remove deleted data, prunes empty centroids,
 /// rebuilds compacted structures, and recalibrates the cluster threshold.
 /// Single-pass: no redundant recompaction.
-pub fn compact_standalone(index_path: &Path, device: Device, show_progress: bool) -> Result<()> {
-    let writer = IndexWriter::lock(index_path)?;
-    let meta = IndexMetadata::load(index_path)?;
-    let tombstones = load_tombstones(index_path)?;
-    let stage = new_stage(index_path)?;
-    let staged_path = stage.path().to_path_buf();
-    let num_chunks = rewrite_chunks_filtered(index_path, &staged_path, meta.num_chunks, &tombstones)?;
-    let pruned_centroids = prune_empty_centroids(index_path, &staged_path, num_chunks, device)?;
-    let num_centroids = pruned_centroids.unwrap_or(meta.num_centroids);
-    let codec_stats = recalibrate_threshold(index_path, &staged_path, num_chunks, meta.nbits, meta.dim, device)?;
-    let prepared = prepare_compacted_index(
-        &staged_path,
-        stage,
-        num_chunks,
-        num_centroids,
-        meta.dim,
-        meta.nbits as usize,
-        &HashSet::new(), // staged chunks are already clean
-        show_progress,
-    )?;
-    let stats = prepared.stats();
-
-    let updated = IndexMetadata {
-        num_chunks,
-        num_centroids,
-        num_embeddings: stats.total_embeddings,
-        num_passages: stats.num_active_passages,
-        avg_doclen: if stats.num_active_passages > 0 {
-            stats.total_embeddings as f64 / stats.num_active_passages as f64
-        } else {
-            0.0
-        },
-        next_passage_id: meta.next_passage_id,
-        nbits: meta.nbits,
-        num_partitions: meta.num_partitions,
-        dim: meta.dim,
-        created_at: meta.created_at,
-    };
-    prepared.publish(&writer, Some(&updated), MaintenanceFiles {
-        previous_chunks: Some(meta.num_chunks),
-        incremental_start: None,
-        centroids: pruned_centroids.is_some(),
-        codec_stats,
-        ..MaintenanceFiles::default()
-    })?;
-    remove_tombstones(tombstones, index_path)?;
-
-    Ok(())
+pub fn compact_standalone(index_path: &Path, _device: Device, show_progress: bool) -> Result<()> {
+    let mut bar = None;
+    let result = crate::indexing::maintenance::compact_with_progress(index_path, |chunks| {
+        let bar = bar.get_or_insert_with(|| {
+            crate::utils::maybe_progress(show_progress, (chunks as u64).saturating_mul(2), "Compacting")
+        });
+        bar.inc(1);
+    });
+    if let Some(bar) = bar {
+        bar.finish_and_clear();
+    }
+    result
 }
 
 /// Append new centroids to the codebook and extend compacted structures.
@@ -407,126 +367,6 @@ fn metadata_from_stats(
         dim: meta.dim,
         created_at: meta.created_at.clone(),
     }
-}
-
-/// Rewrite chunk files, removing deleted and superseded passages and empty chunks.
-///
-/// Keep only document-level removal indices between passes; embedding data
-/// and gather indices are held for one chunk at a time.
-fn rewrite_chunks_filtered(
-    index_path: &Path,
-    stage_path: &Path,
-    num_chunks: usize,
-    deleted_pids: &HashSet<i64>,
-) -> Result<usize> {
-    use serde_json::json;
-    use std::io::BufWriter;
-
-    // Updates append new chunks, and coalescing appends documents within a
-    // chunk. Scan backwards so the first occurrence of a live PID is its
-    // latest version, including indexes written by earlier releases.
-    let mut seen_pids = HashSet::new();
-    let mut removed_docs = vec![Vec::new(); num_chunks];
-    for chunk_idx in (0..num_chunks).rev() {
-        let pids_vec: Vec<i64> =
-            Tensor::read_npy(index_path.join(format!("{}.passage_ids.npy", chunk_idx)))?
-                .to_device(Device::Cpu)
-                .to_kind(Kind::Int64)
-                .try_into()?;
-
-        for (doc_idx, &pid) in pids_vec.iter().enumerate().rev() {
-            if deleted_pids.contains(&pid) || !seen_pids.insert(pid) {
-                removed_docs[chunk_idx].push(doc_idx);
-            }
-        }
-    }
-    drop(seen_pids);
-
-    // Pass 2: stream each surviving chunk — load heavy data, filter, write temp, drop.
-    let mut passage_offset: usize = 0;
-    let mut emb_offset: usize = 0;
-    let mut new_count = 0;
-
-    for (old_idx, mut removed) in removed_docs.into_iter().enumerate() {
-        let destinations = chunk_files(new_count);
-        let (num_passages, num_embs) = if removed.is_empty() {
-            let sources = chunk_files(old_idx);
-            for (source, dest) in sources[..4].iter().zip(&destinations[..4]) {
-                let source = index_path.join(source);
-                let dest = stage_path.join(dest);
-                stage_file(&source, &dest)?;
-            }
-            let passages = NpyHeader::open(&stage_path.join(&destinations[2]))?;
-            let codes = NpyHeader::open(&stage_path.join(&destinations[0]))?;
-            let [passages] = passages.shape[..] else {
-                anyhow::bail!("Invalid document lengths in chunk {old_idx}");
-            };
-            let [rows] = codes.shape[..] else {
-                anyhow::bail!("Invalid codes in chunk {old_idx}");
-            };
-            (usize::try_from(passages)?, usize::try_from(rows)?)
-        } else {
-            let chunk = read_chunk_data(index_path, old_idx)?;
-            anyhow::ensure!(
-                chunk.doclens.len() == chunk.pids.len(),
-                "PID and doclens count mismatch in chunk {old_idx}"
-            );
-            let mut keep_doclens = Vec::new();
-            let mut keep_pids = Vec::new();
-            let mut keep_emb_indices = Vec::new();
-            let mut row_offset = 0i64;
-            for (doc_idx, (&pid, &len)) in chunk.pids.iter().zip(&chunk.doclens).enumerate() {
-                anyhow::ensure!(len >= 0, "Negative document length in chunk {old_idx}");
-                if removed.last() == Some(&doc_idx) {
-                    removed.pop();
-                } else {
-                    keep_pids.push(pid);
-                    keep_doclens.push(len);
-                    keep_emb_indices.extend(row_offset..row_offset + len);
-                }
-                row_offset += len;
-            }
-            anyhow::ensure!(
-                removed.is_empty()
-                    && row_offset == chunk.codes.size()[0]
-                    && row_offset == chunk.residuals.size()[0],
-                "Invalid document lengths in chunk {old_idx}"
-            );
-            if keep_pids.is_empty() {
-                continue;
-            }
-
-            let idx_tensor = Tensor::from_slice(&keep_emb_indices);
-            let filtered_codes = chunk.codes.index_select(0, &idx_tensor);
-            let filtered_residuals = chunk.residuals.index_select(0, &idx_tensor);
-            drop(chunk);
-            filtered_codes.write_npy(stage_path.join(&destinations[0]))?;
-            filtered_residuals.write_npy(stage_path.join(&destinations[1]))?;
-
-            Tensor::from_slice(&keep_doclens)
-                .write_npy(stage_path.join(&destinations[2]))?;
-
-            Tensor::from_slice(&keep_pids)
-                .write_npy(stage_path.join(&destinations[3]))?;
-
-            (keep_doclens.len(), usize::try_from(filtered_codes.size()[0])?)
-        };
-        let chk_meta = json!({
-            "passage_offset": passage_offset,
-            "num_passages": num_passages,
-            "num_embeddings": num_embs,
-            "embedding_offset": emb_offset,
-        });
-        let meta_f =
-            std::fs::File::create(stage_path.join(&destinations[4]))?;
-        serde_json::to_writer(BufWriter::new(meta_f), &chk_meta)?;
-
-        passage_offset += num_passages;
-        emb_offset += num_embs;
-        new_count += 1;
-    }
-
-    Ok(new_count)
 }
 
 /// Load the residual codec from existing index files on disk.

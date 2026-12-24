@@ -12,8 +12,9 @@ import numpy as np
 from xtr_warp_cuda_probe import (
     CpuSearcher,
     build_from_centroids,
-    build_index,
     build_from_codec,
+    build_index,
+    compact_index,
     delete_passages,
 )
 
@@ -145,9 +146,42 @@ class CpuSearchTests(unittest.TestCase):
                         RuntimeError, "Output index directory already contains"
                     ):
                         build_from_codec(source, codec, output, device=device)
+                    self.check_compaction(output, nbits)
+
+    def check_compaction(self, output, nbits):
+        """Reclaim deleted rows, then compact the index down to zero centroids."""
+        delete_passages(output, [0, 3])
+        compact_index(output)
+        metadata = json.loads((output / "metadata.json").read_text())
+        self.assertEqual(
+            (metadata["num_passages"], metadata["next_passage_id"]), (2, 4)
+        )
+        np.testing.assert_array_equal(np.load(output / "codes.compacted.npy"), [2, 2])
+        self.assertFalse((output / "deleted_pids.npy").exists())
+        delete_passages(output, [1, 2])
+        compact_index(output)
+        metadata = json.loads((output / "metadata.json").read_text())
+        self.assertEqual(
+            [
+                metadata[key]
+                for key in (
+                    "num_chunks",
+                    "num_centroids",
+                    "num_passages",
+                    "next_passage_id",
+                )
+            ],
+            [0, 0, 0, 4],
+        )
+        self.assertEqual(np.load(output / "centroids.npy").shape, (0, 8))
+        self.assertEqual(
+            np.load(output / "residuals.compacted.npy").shape,
+            (0, 8 * nbits // 8),
+        )
+        self.assertFalse((output / "0.metadata.json").exists())
 
     def test_trained_codec_uses_a_bounded_document_sample(self):
-        """Train from supplied centroids and encode a document outside the sample budget."""
+        """Train from supplied centroids and encode a document outside the sample."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "embeddings.npy"

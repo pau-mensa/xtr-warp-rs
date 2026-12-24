@@ -167,6 +167,13 @@ fn build_device(device: &str, num_threads: usize) -> PyResult<BuildDevice> {
     })
 }
 
+/// Physically reclaim tombstoned and superseded postings.
+#[pyfunction]
+pub(super) fn compact_index(py: Python<'_>, index_path: PathBuf) -> PyResult<()> {
+    py.allow_threads(move || indexing::compact(&index_path))
+        .map_err(runtime_error)
+}
+
 /// Persist a deletion without loading the index or any tensor runtime.
 #[pyfunction]
 pub(super) fn delete_passages(

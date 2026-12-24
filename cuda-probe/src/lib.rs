@@ -289,6 +289,7 @@ fn xtr_warp_cuda_probe(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(cpu::build_from_centroids, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::build_index, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::delete_passages, module)?)?;
+    module.add_function(wrap_pyfunction!(cpu::compact_index, module)?)?;
     #[cfg(feature = "cuda")]
     {
         module.add_class::<PackedScorer>()?;
