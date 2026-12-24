@@ -1,5 +1,6 @@
 //! CUDA module ownership scoped to a loaded legacy index.
 
+use super::legacy_transfer::ShardTransfer;
 use super::runtime::load_packed_module;
 use crate::utils::cuda_stream::StreamPool;
 use anyhow::{anyhow, Result};
@@ -48,6 +49,7 @@ pub(crate) struct NativeDeviceRuntime {
     pub(crate) max_grid: (u32, u32, u32),
     scoring_streams: Mutex<Option<Arc<StreamPool>>>,
     shard_streams: Mutex<Option<Arc<StreamPool>>>,
+    shard_transfers: Mutex<HashMap<(usize, bool), Arc<ShardTransfer>>>,
 }
 
 impl NativeDeviceRuntime {
@@ -61,6 +63,7 @@ impl NativeDeviceRuntime {
             max_grid,
             scoring_streams: Mutex::new(None),
             shard_streams: Mutex::new(None),
+            shard_transfers: Mutex::new(HashMap::new()),
         })
     }
 
@@ -83,6 +86,28 @@ impl NativeDeviceRuntime {
 
     pub(crate) fn shard_pool(&self, size: usize) -> Result<Option<Arc<StreamPool>>> {
         self.stream_pool(&self.shard_streams, size)
+    }
+
+    pub(crate) fn shard_transfer(
+        &self,
+        source: &Self,
+        force_staging: bool,
+    ) -> Result<Arc<ShardTransfer>> {
+        let mut transfers = self
+            .shard_transfers
+            .lock()
+            .map_err(|_| anyhow!("CUDA shard transfer cache lock poisoned"))?;
+        let key = (source.context.ordinal(), force_staging);
+        if let Some(transfer) = transfers.get(&key) {
+            return Ok(transfer.clone());
+        }
+        let transfer = Arc::new(ShardTransfer::new(
+            source.context.clone(),
+            self.context.clone(),
+            force_staging,
+        )?);
+        transfers.insert(key, transfer.clone());
+        Ok(transfer)
     }
 
     fn stream_pool(

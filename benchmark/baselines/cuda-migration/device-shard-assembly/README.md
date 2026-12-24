@@ -11,9 +11,16 @@ the input allocations stay owned through the final result copy.
 The opt-in path overlaps CPU and GPU scoring within a wave. It caps dense
 selection at 1,024 token rows where possible and derives waves from the
 selected lists' unfiltered posting counts. A query above the wave limit runs
-alone. Cross-GPU transfers currently use Torch's device-copy path. The local
-comparison used one RTX 5090 and a CPU shard, so peer and staged transfers
-remain to be verified separately.
+alone. The measurements below used one RTX 5090 and one CPU shard.
+
+Remote CUDA candidates now use a native peer copy when the destination can
+access the source context. Otherwise two reusable 4 MiB pinned slots carry
+the chunks, with CUDA events ordering each download, upload and slot reuse.
+The source and destination allocations and pinned pages stay alive through
+completion. Set `XTR_WARP_NATIVE_SHARD_STAGING=1` to exercise staging even
+on the scoring GPU. Local tests covered that mode and reuse across multiple
+chunks and consumer streams. Physical peer transfers require a multi-GPU
+machine and were unavailable locally.
 
 ## Paired results
 

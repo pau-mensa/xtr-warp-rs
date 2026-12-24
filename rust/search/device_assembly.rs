@@ -97,6 +97,7 @@ impl ShardedScorer {
             .batch_size
             .min((1024 / query.embeddings.size()[1]).max(1)) as usize;
         let max_rows = native_wave_rows()?;
+        let force_staging = std::env::var("XTR_WARP_NATIVE_SHARD_STAGING").as_deref() == Ok("1");
         let posting_sizes: Vec<i64> = (&self.index.shared.sizes_compacted).try_into()?;
         let mut results = Vec::with_capacity(n_queries);
 
@@ -134,6 +135,7 @@ impl ShardedScorer {
                     &mut batch_results[range],
                     k,
                     bar,
+                    force_staging,
                 )?;
             }
             results.extend(batch_results.into_iter().map(Option::unwrap));
@@ -194,6 +196,7 @@ impl ShardedScorer {
         batch_results: &mut [Option<SearchResult>],
         k: usize,
         bar: &ProgressBar,
+        force_staging: bool,
     ) -> Result<()> {
         let nprobe = self.config.nprobe as usize;
         let batch_len = per_query.len();
@@ -237,21 +240,38 @@ impl ShardedScorer {
                     device_rows[b][si] = Some(rows);
                 }
             }
-            // Keep the original CUDA lanes alive through the final result copy.
-            // On the scoring GPU these operations borrow the original allocation;
-            // other GPUs transfer directly through Torch's device-copy path.
+            // Same-device lanes use their original allocation. Remote lanes
+            // copy directly to the scoring stream or use the pinned fallback.
             for (si, lanes) in &cuda_outputs {
+                if lanes.iter().all(|lane| lane.nt() == 0) {
+                    continue;
+                }
+                let Device::Cuda(source_ordinal) = self.index.shards[*si].device else {
+                    unreachable!()
+                };
+                let transfer = if source_ordinal != ordinal || force_staging {
+                    let source = self.index.native_cuda.get(source_ordinal)?;
+                    Some(runtime.shard_transfer(&source, force_staging)?)
+                } else {
+                    None
+                };
+                let move_to_scoring = |tensor: &Tensor| -> Result<Tensor> {
+                    if let Some(transfer) = &transfer {
+                        // SAFETY: the source producers were joined before
+                        // assembly, and this is the current scoring stream.
+                        unsafe { transfer.copy(tensor, &producer) }
+                    } else {
+                        Ok(tensor.shallow_clone())
+                    }
+                };
                 for lane in lanes {
                     if lane.nt() == 0 {
                         continue;
                     }
                     device_rows[lane.b][*si] = Some(DeviceRows {
-                        sizes: lane.sizes.f_to_kind(Kind::Int)?.f_to_device(device)?,
-                        pids: lane
-                            .passage_ids
-                            .f_to_kind(Kind::Int64)?
-                            .f_to_device(device)?,
-                        scores: lane.scores.f_to_kind(Kind::Float)?.f_to_device(device)?,
+                        sizes: move_to_scoring(&lane.sizes)?,
+                        pids: move_to_scoring(&lane.passage_ids)?,
+                        scores: move_to_scoring(&lane.scores)?,
                     });
                 }
             }

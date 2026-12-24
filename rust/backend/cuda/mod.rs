@@ -13,6 +13,8 @@ pub(crate) mod legacy_merger;
 pub(crate) mod legacy_runtime;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy_selector;
+#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
+pub(crate) mod legacy_transfer;
 
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};

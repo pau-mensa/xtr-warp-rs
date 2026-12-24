@@ -124,7 +124,21 @@ def test_native_microbatch_matches_per_query(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("cuda_first", [False, True])
-def test_device_shard_assembly_matches_host_assembly(tmp_path, monkeypatch, cuda_first):
+@pytest.mark.parametrize(
+    "second_device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda:1",
+            marks=pytest.mark.skipif(
+                torch.cuda.device_count() < 2, reason="requires two CUDA devices"
+            ),
+        ),
+    ],
+)
+def test_device_shard_assembly_matches_host_assembly(
+    tmp_path, monkeypatch, cuda_first, second_device
+):
     """Shard-local cells retain their global token IDs through the final merge."""
     torch.manual_seed(65)
     dim = 96
@@ -143,7 +157,7 @@ def test_device_shard_assembly_matches_host_assembly(tmp_path, monkeypatch, cuda
     queries = torch.nn.functional.normalize(torch.randn(5, 37, dim), dim=-1)
     queries[0] = 0
     queries[1, 13:] = 0
-    placement = [("cuda:0", 0.5), ("cpu", 0.5)]
+    placement = [("cuda:0", 0.5), (second_device, 0.5)]
     if not cuda_first:
         placement.reverse()
     idx.load(dict(placement), dtype=torch.float32)
@@ -168,5 +182,9 @@ def test_device_shard_assembly_matches_host_assembly(tmp_path, monkeypatch, cuda
                 actual = idx.search(queries, **options)
                 assert actual == expected
                 assert not actual[0]
+                if streams > 0:
+                    monkeypatch.setenv("XTR_WARP_NATIVE_SHARD_STAGING", "1")
+                    assert idx.search(queries, **options) == expected
+                    monkeypatch.setenv("XTR_WARP_NATIVE_SHARD_STAGING", "0")
     finally:
         idx.free()
