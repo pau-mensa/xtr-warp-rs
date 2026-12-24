@@ -19,6 +19,7 @@ use winapi::um::libloaderapi::LoadLibraryA;
 // Re-exports for convenience
 use crate::index::create::create_index;
 use crate::index::source::{DiskEmbeddingSource, EmbeddingSource, InMemoryEmbeddingSource};
+use crate::indexing::{self, BuildDevice, FrozenBuildOptions};
 use crate::search::{self, IndexLoader, ShardedScorer};
 use crate::utils::{
     self,
@@ -313,19 +314,74 @@ fn update(
 
 /// Rebuild index excluding deleted passages (compact without adding new data).
 #[pyfunction]
-#[pyo3(signature = (index, torch_path, device, show_progress=true))]
+#[pyo3(signature = (index, torch_path=None, device=None, show_progress=true))]
 fn compact(
-    _py: Python<'_>,
+    py: Python<'_>,
     index: String,
-    torch_path: String,
-    device: String,
+    torch_path: Option<String>,
+    device: Option<String>,
     show_progress: bool,
 ) -> PyResult<()> {
-    call_torch(torch_path)
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to load Torch library: {}", e)))?;
-    let device = get_device(&device)?;
-    crate::index::update::compact_standalone(Path::new(&index), device, show_progress)
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to compact index: {}", e)))
+    // The historical keyword is still accepted by callers of the extension.
+    drop(torch_path);
+    let device = device
+        .as_deref()
+        .map(get_device)
+        .transpose()?
+        .unwrap_or(Device::Cpu);
+    py.allow_threads(move || {
+        crate::index::update::compact_standalone(Path::new(&index), device, show_progress)
+    })
+    .map_err(|e| PyRuntimeError::new_err(format!("Failed to compact index: {}", e)))
+}
+
+/// Append or replace NPY documents through the native index writer.
+#[pyfunction]
+#[pyo3(signature = (index, embeddings_path, device, passage_ids=None, show_progress=true))]
+fn mutate_from_npy(
+    py: Python<'_>,
+    index: String,
+    embeddings_path: String,
+    device: &str,
+    passage_ids: Option<Vec<i64>>,
+    show_progress: bool,
+) -> PyResult<Vec<i64>> {
+    let device = match get_device(device)? {
+        Device::Cpu => BuildDevice::Cpu {
+            num_threads: std::thread::available_parallelism().map_or(1, usize::from),
+        },
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ordinal) => BuildDevice::Cuda { ordinal },
+        _ => {
+            return Err(PyValueError::new_err(
+                "Unsupported native index mutation device",
+            ))
+        },
+    };
+    let options = FrozenBuildOptions {
+        device,
+        ..FrozenBuildOptions::default()
+    };
+    py.allow_threads(move || {
+        let mut bar = None;
+        let result = indexing::incremental::mutate(
+            Path::new(&embeddings_path),
+            Path::new(&index),
+            &options,
+            passage_ids.as_deref(),
+            |chunks| {
+                bar.get_or_insert_with(|| {
+                    utils::maybe_progress(show_progress, chunks as u64, "Encoding")
+                })
+                .inc(1);
+            },
+        );
+        if let Some(bar) = bar {
+            bar.finish_and_clear();
+        }
+        result
+    })
+    .map_err(|e| PyRuntimeError::new_err(format!("Failed to mutate index: {e:#}")))
 }
 
 #[pyclass(unsendable)]
@@ -496,6 +552,7 @@ fn python_module(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(add, m)?)?;
     m.add_function(wrap_pyfunction!(update, m)?)?;
     m.add_function(wrap_pyfunction!(compact, m)?)?;
+    m.add_function(wrap_pyfunction!(mutate_from_npy, m)?)?;
     m.add_function(wrap_pyfunction!(append_centroids_py, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_index_memory, m)?)?;
     m.add_function(wrap_pyfunction!(recover_compaction, m)?)?;

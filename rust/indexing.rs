@@ -1,7 +1,7 @@
 //! Torch-independent indexing from a saved residual codec.
 
 mod codec;
-mod incremental;
+pub(crate) mod incremental;
 mod kmeans;
 pub(crate) mod maintenance;
 pub use codec::CodecTrainingOptions;

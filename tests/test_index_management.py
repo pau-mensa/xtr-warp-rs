@@ -269,6 +269,40 @@ def test_load_rejects_truncated_residuals(tmp_path):
         idx.load("cpu")
 
 
+def test_native_disk_mutations_through_xtrwarp(tmp_path, monkeypatch):
+    """Keep reload and metadata behavior when the native writer handles NPY input."""
+    monkeypatch.setenv("XTR_WARP_NATIVE_DISK_MUTATIONS", "1")
+    index_path = tmp_path / "index"
+    idx, docs, _ = _fresh_index(str(index_path), num_docs=8)
+    idx.load("cpu")
+    source = tmp_path / "embeddings.npy"
+    lengths = source.with_suffix(".doclens.npy")
+    np.save(source, torch.cat([docs[0][:3], docs[1][:2]]).numpy())
+    np.save(lengths, np.array([3, 2], dtype=np.int64))
+    assert idx.add(source, metadata=[{"name": "new"}, {"name": "discard"}]) == [8, 9]
+    assert idx._searcher is not None
+    assert idx.filter("name = 'new'") == [8]
+    idx.delete([9], compact_threshold=None)
+
+    def unexpected_torch_initialization(*_):
+        pytest.fail("Disk update and unloaded compaction should use the native writer")
+
+    np.save(source, docs[0][:7].numpy())
+    np.save(lengths, np.array([7], dtype=np.int32))
+    with monkeypatch.context() as patch:
+        patch.setattr(XTRWarp, "_ensure_torch_initialized", unexpected_torch_initialization)
+        idx.update([8], str(source), reload=False, show_progress=False)
+        assert idx._searcher is None
+        XTRWarp(str(index_path)).compact(show_progress=False)
+    idx.load("cpu")
+    assert idx.filter("name = 'discard'") == []
+    assert idx.filter("name = 'new'") == [8]
+    pids = np.load(index_path / "codes.compacted.npy")
+    assert np.count_nonzero(pids == 8) == 7
+    assert 9 not in pids
+    assert _load_metadata(index_path)["next_passage_id"] == 10
+
+
 def test_compact():
     """Delete passages then compact — compacted files should shrink."""
     idx, _docs, queries = _fresh_index()

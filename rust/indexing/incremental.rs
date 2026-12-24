@@ -27,7 +27,7 @@ pub fn add_from_npy(
     index_path: &Path,
     options: &FrozenBuildOptions,
 ) -> Result<Vec<i64>> {
-    mutate(embeddings_path, index_path, options, None)
+    mutate(embeddings_path, index_path, options, None, |_| ())
 }
 
 /// Replace passages with the given IDs using documents from an NPY source.
@@ -37,14 +37,15 @@ pub fn update_from_npy(
     passage_ids: &[i64],
     options: &FrozenBuildOptions,
 ) -> Result<()> {
-    mutate(embeddings_path, index_path, options, Some(passage_ids)).map(|_| ())
+    mutate(embeddings_path, index_path, options, Some(passage_ids), |_| ()).map(|_| ())
 }
 
-fn mutate(
+pub(crate) fn mutate(
     embeddings_path: &Path,
     index_path: &Path,
     options: &FrozenBuildOptions,
     replacement: Option<&[i64]>,
+    mut on_chunk: impl FnMut(usize),
 ) -> Result<Vec<i64>> {
     ensure!(
         options.indexing_chunk_size > 0 && options.compression_batch_size > 0,
@@ -121,6 +122,7 @@ fn mutate(
         row_offset = row_offset
             .checked_add(counts.num_embeddings)
             .context("Embedding count overflow")?;
+        on_chunk(num_chunks);
     }
     drop(encoder);
     ensure!(

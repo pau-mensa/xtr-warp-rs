@@ -425,6 +425,10 @@ metadata                    None        List of dicts (one per new document) for
 
 Returns the list of newly assigned passage IDs.
 
+Set `XTR_WARP_NATIVE_DISK_MUTATIONS=1` to use the native encoder and staged
+publication for `add` and `update` with NPY disk sources. The native path
+supports CPU and CUDA-enabled builds and uses the saved codec.
+
 #### Update
 
 ```python

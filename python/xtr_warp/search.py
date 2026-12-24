@@ -35,6 +35,10 @@ logging.basicConfig(level=logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+def _native_disk_mutations_enabled() -> bool:
+    return os.environ.get("XTR_WARP_NATIVE_DISK_MUTATIONS") == "1"
+
+
 class TorchWithCudaNotFoundError(Exception):
     """Exception raised when PyTorch with CUDA support is not found."""
 
@@ -553,40 +557,48 @@ class XTRWarp:
 
         """
         device = self._resolve_device(None)
-        torch_path = self._ensure_torch_initialized(device)
         embeddings = self._prepare_embeddings(embeddings_source)
 
         with self._with_reload(reload=reload):
-            result = xtr_warp_rs.add(
-                index=self.index,
-                torch_path=torch_path,
-                device=device,
-                embeddings=embeddings,
-                show_progress=show_progress,
-            )
-            new_ids = result["new_passage_ids"]
+            if isinstance(embeddings, str) and _native_disk_mutations_enabled():
+                new_ids = xtr_warp_rs.mutate_from_npy(
+                    index=self.index,
+                    embeddings_path=embeddings,
+                    device=device,
+                    show_progress=show_progress,
+                )
+            else:
+                torch_path = self._ensure_torch_initialized(device)
+                result = xtr_warp_rs.add(
+                    index=self.index,
+                    torch_path=torch_path,
+                    device=device,
+                    embeddings=embeddings,
+                    show_progress=show_progress,
+                )
+                new_ids = result["new_passage_ids"]
 
-            # Centroid expansion: detect outliers and grow the codebook.
-            maybe_expand_centroids(
-                index=self.index,
-                residual_norms=result["residual_norms"],
-                embeddings_source=embeddings_source,
-                device=device,
-                metadata=self._load_metadata(),
-                min_outliers=min_outliers,
-                max_growth_rate=max_growth_rate,
-                max_points_per_centroid=max_points_per_centroid,
-            )
+                # Centroid expansion: detect outliers and grow the codebook.
+                maybe_expand_centroids(
+                    index=self.index,
+                    residual_norms=result["residual_norms"],
+                    embeddings_source=embeddings_source,
+                    device=device,
+                    metadata=self._load_metadata(),
+                    min_outliers=min_outliers,
+                    max_growth_rate=max_growth_rate,
+                    max_points_per_centroid=max_points_per_centroid,
+                )
 
-            # Recalibrate the outlier threshold so it reflects the proper
-            # data distribution.
-            recalibrate_threshold(
-                index=self.index,
-                residual_norms=result["residual_norms"],
-                metadata=self._load_metadata(),
-            )
+                # Recalibrate the outlier threshold so it reflects the proper
+                # data distribution.
+                recalibrate_threshold(
+                    index=self.index,
+                    residual_norms=result["residual_norms"],
+                    metadata=self._load_metadata(),
+                )
 
-            if metadata is not None:
+            if metadata is not None and new_ids:
                 store = MetadataStore(self.index)
                 store.add(metadata, start_pid=new_ids[0])
                 store.close()
@@ -613,17 +625,26 @@ class XTRWarp:
 
         """
         device = self._resolve_device(None)
-        torch_path = self._ensure_torch_initialized(device)
         embeddings = self._prepare_embeddings(embeddings_source)
         with self._with_reload(reload=reload):
-            xtr_warp_rs.update(
-                index=self.index,
-                torch_path=torch_path,
-                device=device,
-                passage_ids=passage_ids,
-                embeddings=embeddings,
-                show_progress=show_progress,
-            )
+            if isinstance(embeddings, str) and _native_disk_mutations_enabled():
+                xtr_warp_rs.mutate_from_npy(
+                    index=self.index,
+                    embeddings_path=embeddings,
+                    device=device,
+                    passage_ids=passage_ids,
+                    show_progress=show_progress,
+                )
+            else:
+                torch_path = self._ensure_torch_initialized(device)
+                xtr_warp_rs.update(
+                    index=self.index,
+                    torch_path=torch_path,
+                    device=device,
+                    passage_ids=passage_ids,
+                    embeddings=embeddings,
+                    show_progress=show_progress,
+                )
         return self
 
     def compact(self, reload: bool = True, show_progress: bool = True) -> "XTRWarp":
@@ -637,9 +658,6 @@ class XTRWarp:
             If True (default), automatically re-load after mutation.
 
         """
-        device = self._resolve_device(None)
-        torch_path = self._ensure_torch_initialized(device)
-
         with self._with_reload(reload=reload):
             # Read tombstones before compact (it clears the tombstone file).
             metadata_db = os.path.join(self.index, "metadata.duckdb")
@@ -650,8 +668,6 @@ class XTRWarp:
 
             xtr_warp_rs.compact(
                 index=self.index,
-                torch_path=torch_path,
-                device=device,
                 show_progress=show_progress,
             )
 
