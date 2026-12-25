@@ -1,5 +1,6 @@
 use super::dense::DenseKernels;
 use super::residual::ScoringKernels;
+use super::scoring::RangeScoringKernels;
 use super::selector::SelectionKernels;
 use anyhow::{ensure, Context as _, Result};
 use cuda_core::{launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function, Module};
@@ -42,6 +43,7 @@ pub struct CudaRuntime {
     pub(super) dense: DenseKernels,
     pub(super) selection: SelectionKernels,
     pub(super) prepare_ranges: Function,
+    pub(super) range_scoring: RangeScoringKernels,
 }
 
 impl CudaRuntime {
@@ -58,6 +60,7 @@ impl CudaRuntime {
         let selection =
             SelectionKernels::load(&module).context("Resolving centroid selection kernels")?;
         let prepare_ranges = module.load_function("xtr_prepare_posting_ranges")?;
+        let range_scoring = RangeScoringKernels::load(&module)?;
         let compute_stream = context.new_stream()?;
         let copy_stream = context.new_stream()?;
         Ok(Self {
@@ -70,6 +73,7 @@ impl CudaRuntime {
             dense,
             selection,
             prepare_ranges,
+            range_scoring,
         })
     }
 

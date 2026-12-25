@@ -24,6 +24,7 @@ pub(crate) mod legacy_transfer;
 mod ranges;
 mod residual;
 mod runtime;
+mod scoring;
 mod selector;
 
 pub use assignment::CudaCentroidAssigner;
@@ -33,4 +34,5 @@ pub use index::CudaIndex;
 pub use ranges::PreparedPostingRanges;
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
 pub use runtime::{cuda_device_count, CudaRuntime};
+pub use scoring::ScoredPostingQuery;
 pub use selector::{CentroidSelection, CudaPostingSizes, SelectionOptions};

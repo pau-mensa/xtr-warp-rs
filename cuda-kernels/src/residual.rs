@@ -2,6 +2,29 @@
 
 use cuda_device::{SharedArray, kernel, thread, warp};
 
+#[kernel]
+pub unsafe fn xtr_build_query_lut(
+    query: *const f32,
+    weights: *const f32,
+    lut: *mut f32,
+    count: u64,
+    nbits: u32,
+) {
+    let i = thread::index_1d().get();
+    if (i as u64) < count {
+        let buckets = 1usize << nbits;
+        let raw = (i % buckets) as u8;
+        let bucket = if nbits == 2 {
+            crate::reverse_2bit(raw)
+        } else {
+            crate::reverse_4bit(raw)
+        };
+        unsafe {
+            *lut.add(i) = *query.add(i / buckets) * *weights.add(bucket as usize);
+        }
+    }
+}
+
 // Keep this layout in sync with the host's ScoreTile (32 bytes, 8-byte alignment).
 #[repr(C)]
 #[derive(Clone, Copy)]

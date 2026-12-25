@@ -22,14 +22,30 @@ pub struct PreparedPostingRanges {
     pub totals: Vec<i64>,
 }
 
-struct RangeShape {
-    queries: u32,
-    cells_per_query: u32,
+pub(super) struct RangeShape {
+    pub(super) queries: u32,
+    pub(super) cells_per_query: u32,
     cells: usize,
     offsets: usize,
 }
 
 impl RangeShape {
+    pub(super) fn for_queries(
+        queries: &[f32],
+        dim: usize,
+        tokens_per_query: usize,
+        nprobe: usize,
+    ) -> Result<Self> {
+        let width = tokens_per_query
+            .checked_mul(dim)
+            .context("Query shape overflow")?;
+        ensure!(
+            width > 0 && queries.len() % width == 0,
+            "Invalid padded query batch shape"
+        );
+        Self::new(queries.len() / width, tokens_per_query, nprobe)
+    }
+
     fn new(queries: usize, tokens_per_query: usize, nprobe: usize) -> Result<Self> {
         let per_query = tokens_per_query
             .checked_mul(nprobe)
@@ -58,12 +74,12 @@ impl RangeShape {
     }
 }
 
-struct DevicePostingRanges {
-    begins: DeviceBuffer<i64>,
-    counts: DeviceBuffer<i64>,
-    row_offsets: DeviceBuffer<i64>,
-    tile_ends: DeviceBuffer<i64>,
-    totals: DeviceBuffer<i64>,
+pub(super) struct DevicePostingRanges {
+    pub(super) begins: DeviceBuffer<i64>,
+    pub(super) counts: DeviceBuffer<i64>,
+    pub(super) row_offsets: DeviceBuffer<i64>,
+    pub(super) tile_ends: DeviceBuffer<i64>,
+    pub(super) totals: DeviceBuffer<i64>,
 }
 
 impl DevicePostingRanges {
@@ -104,14 +120,38 @@ impl CudaRuntime {
         variant: DenseKernel,
         options: SelectionOptions,
     ) -> Result<PreparedPostingRanges> {
-        let width = tokens_per_query
-            .checked_mul(centroids.dim)
-            .context("Query shape overflow")?;
-        ensure!(
-            width > 0 && queries.len() % width == 0,
-            "Invalid padded query batch shape"
-        );
-        let shape = RangeShape::new(queries.len() / width, tokens_per_query, options.nprobe)?;
+        let shape =
+            RangeShape::for_queries(queries, centroids.dim, tokens_per_query, options.nprobe)?;
+        self.with_posting_ranges(
+            centroids,
+            sizes,
+            queries,
+            tokens_per_query,
+            variant,
+            options,
+            &shape,
+            |runtime, _, _, ranges| ranges.read(&runtime.compute_stream),
+        )
+        .map(|ranges| ranges.unwrap_or_else(|| shape.empty()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_posting_ranges<T>(
+        &self,
+        centroids: &CudaCentroidIndex,
+        sizes: &CudaPostingSizes,
+        queries: &[f32],
+        tokens_per_query: usize,
+        variant: DenseKernel,
+        options: SelectionOptions,
+        shape: &RangeShape,
+        consume: impl FnOnce(
+            &Self,
+            &DeviceBuffer<f32>,
+            &DeviceSelection,
+            &DevicePostingRanges,
+        ) -> Result<T>,
+    ) -> Result<Option<T>> {
         ensure!(
             shape.queries <= self.context.launch_limits()?.max_grid_dim().0,
             "Query count exceeds CUDA grid limits"
@@ -128,12 +168,12 @@ impl CudaRuntime {
             queries,
             variant,
             options,
-            |runtime, _, selected| {
+            |runtime, queries, selected| {
                 let stream = &runtime.compute_stream;
-                let ranges = DevicePostingRanges::new(stream, &shape)?;
+                let ranges = DevicePostingRanges::new(stream, shape)?;
                 let result = runtime
-                    .enqueue_posting_ranges(&shape, selected, sizes, &ranges)
-                    .and_then(|_| ranges.read(stream));
+                    .enqueue_posting_ranges(shape, selected, sizes, &ranges)
+                    .and_then(|_| consume(runtime, queries, selected, &ranges));
                 if result.is_err() && stream.synchronize().is_err() {
                     std::mem::forget((
                         ranges,
@@ -145,7 +185,6 @@ impl CudaRuntime {
                 result
             },
         )
-        .map(|ranges| ranges.unwrap_or_else(|| shape.empty()))
     }
 
     fn enqueue_posting_ranges(
