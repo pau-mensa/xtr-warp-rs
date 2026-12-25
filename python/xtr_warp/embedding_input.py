@@ -10,12 +10,16 @@ from typing import Iterator
 
 import numpy as np
 
+from . import xtr_warp_rs
+
 
 def as_float_array(values) -> np.ndarray:
     """Read an array or a DLPack producer as contiguous FP32."""
     if not isinstance(values, np.ndarray) and hasattr(values, "__dlpack_device__"):
-        if values.__dlpack_device__()[0] != 1:
-            # Array libraries exposing a device transfer can provide CPU storage.
+        device = values.__dlpack_device__()[0]
+        if device == 2 and hasattr(xtr_warp_rs, "copy_cuda_array"):
+            return xtr_warp_rs.copy_cuda_array(values)
+        if device != 1:
             if hasattr(values, "get"):
                 values = values.get()
             elif hasattr(values, "to"):

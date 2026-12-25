@@ -81,7 +81,7 @@ jobs:
           original = path.read_text()
           path.write_text(original.replace('name = "xtr-warp-rs"', 'name = "xtr-warp-rs-cuda"', 1))
           PY
-          maturin build --release --strip --features cuda --compatibility manylinux_2_34 --out dist
+          maturin build --release --strip --features native-python,cuda --compatibility manylinux_2_34 --out dist
       - name: Test installed CUDA wheel on a host without a driver
         run: |
           uv pip install dist/*.whl pytest pytest-cov

@@ -6,8 +6,12 @@ import shutil
 
 import numpy as np
 import pytest
-import torch
 from xtr_warp.search import XTRWarp
+
+
+def randn(*shape):
+    return np.random.standard_normal(shape).astype(np.float32)
+
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -36,9 +40,9 @@ def _fresh_index(index_name=INDEX_DIR, num_docs=NUM_DOCS):
     if os.path.exists(index_name):
         shutil.rmtree(index_name)
 
-    torch.manual_seed(SEED)
-    docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(num_docs)]
-    queries = torch.randn(5, 30, DIM, device="cpu")
+    np.random.seed(SEED)
+    docs = [randn(DOC_LEN, DIM) for _ in range(num_docs)]
+    queries = randn(5, 30, DIM)
 
     idx = XTRWarp(index=index_name)
     idx.create(embeddings_source=docs, **CREATE_KWARGS)
@@ -121,7 +125,7 @@ def test_add():
     next_pid_before = meta_before.get("next_passage_id", num_before)
 
     # Add 20 new documents
-    new_docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(20)]
+    new_docs = [randn(DOC_LEN, DIM) for _ in range(20)]
     new_ids = idx.add(embeddings_source=new_docs, reload=False)
 
     assert len(new_ids) == 20, f"Expected 20 new IDs, got {len(new_ids)}"
@@ -149,7 +153,7 @@ def test_add_with_reload():
     idx, _docs, queries = _fresh_index()
     idx.load("cpu")
 
-    new_docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(10)]
+    new_docs = [randn(DOC_LEN, DIM) for _ in range(10)]
     new_ids = idx.add(embeddings_source=new_docs)
 
     assert len(new_ids) == 10
@@ -169,7 +173,7 @@ def test_update_preserves_ids():
 
     # Pick a PID to update
     target_pid = 5
-    new_embedding = [torch.randn(DOC_LEN, DIM, device="cpu")]
+    new_embedding = [randn(DOC_LEN, DIM)]
 
     idx.update(
         passage_ids=[target_pid],
@@ -201,11 +205,11 @@ def test_update_preserves_ids():
 
 def test_repeated_update_survives_compaction(tmp_path):
     """Compaction keeps only the last version of each live passage."""
-    torch.manual_seed(SEED)
+    np.random.seed(SEED)
     index_name = tmp_path / "index"
     idx = XTRWarp(index=str(index_name))
     idx.create(
-        embeddings_source=[torch.randn(16, DIM) for _ in range(32)],
+        embeddings_source=[randn(16, DIM) for _ in range(32)],
         metadata=[{"doc_id": pid} for pid in range(32)],
         num_partitions=8,
         indexing_chunk_size=8,
@@ -214,11 +218,11 @@ def test_repeated_update_survives_compaction(tmp_path):
     residuals_path = index_name / "residuals.compacted.npy"
     repacked_path = index_name / "residuals.repacked.compacted.npy"
     shutil.copyfile(residuals_path, repacked_path)
-    idx.update([0, 9], [torch.randn(7, DIM), torch.randn(10, DIM)], reload=False)
+    idx.update([0, 9], [randn(7, DIM), randn(10, DIM)], reload=False)
     assert not repacked_path.exists()
-    idx.update([0], [torch.randn(3, DIM)], reload=False)
+    idx.update([0], [randn(3, DIM)], reload=False)
     shutil.copyfile(residuals_path, repacked_path)
-    assert idx.add([torch.randn(5, DIM)], metadata=[{"doc_id": 32}]) == [32]
+    assert idx.add([randn(5, DIM)], metadata=[{"doc_id": 32}]) == [32]
     assert not repacked_path.exists()
 
     def assert_counts(expected):
@@ -269,31 +273,25 @@ def test_load_rejects_truncated_residuals(tmp_path):
         idx.load("cpu")
 
 
-def test_native_disk_mutations_through_xtrwarp(tmp_path, monkeypatch):
+def test_native_disk_mutations_through_xtrwarp(tmp_path):
     """Keep reload and metadata behavior when the native writer handles NPY input."""
-    monkeypatch.setenv("XTR_WARP_NATIVE_DISK_MUTATIONS", "1")
     index_path = tmp_path / "index"
     idx, docs, _ = _fresh_index(str(index_path), num_docs=8)
     idx.load("cpu")
     source = tmp_path / "embeddings.npy"
     lengths = source.with_suffix(".doclens.npy")
-    np.save(source, torch.cat([docs[0][:3], docs[1][:2]]).numpy())
+    np.save(source, np.concatenate([docs[0][:3], docs[1][:2]]))
     np.save(lengths, np.array([3, 2], dtype=np.int64))
     assert idx.add(source, metadata=[{"name": "new"}, {"name": "discard"}]) == [8, 9]
     assert idx._searcher is not None
     assert idx.filter("name = 'new'") == [8]
     idx.delete([9], compact_threshold=None)
 
-    def unexpected_torch_initialization(*_):
-        pytest.fail("Disk update and unloaded compaction should use the native writer")
-
-    np.save(source, docs[0][:7].numpy())
+    np.save(source, docs[0][:7])
     np.save(lengths, np.array([7], dtype=np.int32))
-    with monkeypatch.context() as patch:
-        patch.setattr(XTRWarp, "_ensure_torch_initialized", unexpected_torch_initialization)
-        idx.update([8], str(source), reload=False, show_progress=False)
-        assert idx._searcher is None
-        XTRWarp(str(index_path)).compact(show_progress=False)
+    idx.update([8], str(source), reload=False, show_progress=False)
+    assert idx._searcher is None
+    XTRWarp(str(index_path)).compact(show_progress=False)
     idx.load("cpu")
     assert idx.filter("name = 'discard'") == []
     assert idx.filter("name = 'new'") == [8]
@@ -345,7 +343,7 @@ def test_delete_then_add():
     assert os.path.exists(os.path.join(INDEX_DIR, "deleted_pids.npy"))
 
     # Add 10 new docs — this triggers compaction
-    new_docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(10)]
+    new_docs = [randn(DOC_LEN, DIM) for _ in range(10)]
     new_ids = idx.add(embeddings_source=new_docs, reload=False)
 
     # Tombstones persist — chunk cleanup is deferred to explicit compact()
@@ -378,7 +376,7 @@ def test_metadata_consistency():
     assert meta["nbits"] == 4
 
     # After add
-    new_docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(5)]
+    new_docs = [randn(DOC_LEN, DIM) for _ in range(5)]
     new_ids = idx.add(embeddings_source=new_docs, reload=False)
     meta = _load_metadata()
     assert meta["num_passages"] == NUM_DOCS + 5
@@ -462,7 +460,7 @@ def test_search_after_all_operations():
     assert 0 not in _result_pids(results)
 
     # Add 5 new docs
-    new_docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(5)]
+    new_docs = [randn(DOC_LEN, DIM) for _ in range(5)]
     new_ids = idx.add(embeddings_source=new_docs)
 
     # Search after add (auto-reloaded)
@@ -471,7 +469,7 @@ def test_search_after_all_operations():
     assert all(len(r) == 10 for r in results)
 
     # Update doc 10
-    updated_emb = [torch.randn(DOC_LEN, DIM, device="cpu")]
+    updated_emb = [randn(DOC_LEN, DIM)]
     idx.update(passage_ids=[10], embeddings_source=updated_emb)
 
     # Search after update (auto-reloaded)
@@ -500,9 +498,9 @@ def test_device_from_init():
     if os.path.exists(index_name):
         shutil.rmtree(index_name)
 
-    torch.manual_seed(SEED)
-    docs = [torch.randn(DOC_LEN, DIM) for _ in range(50)]
-    queries = torch.randn(3, 20, DIM)
+    np.random.seed(SEED)
+    docs = [randn(DOC_LEN, DIM) for _ in range(50)]
+    queries = randn(3, 20, DIM)
 
     # Set device at init
     idx = XTRWarp(index=index_name, device="cpu")
@@ -516,12 +514,12 @@ def test_device_from_init():
     )
 
     # All mutations should work without passing device=
-    new_ids = idx.add(embeddings_source=[torch.randn(DOC_LEN, DIM)], reload=False)
+    new_ids = idx.add(embeddings_source=[randn(DOC_LEN, DIM)], reload=False)
     assert len(new_ids) == 1
 
     idx.update(
         passage_ids=[0],
-        embeddings_source=[torch.randn(DOC_LEN, DIM)],
+        embeddings_source=[randn(DOC_LEN, DIM)],
         reload=False,
     )
 
@@ -546,7 +544,7 @@ def test_device_from_load():
     assert idx2.device == "cpu"
 
     # Should be able to add without explicit device
-    new_ids = idx2.add(embeddings_source=[torch.randn(DOC_LEN, DIM)], reload=False)
+    new_ids = idx2.add(embeddings_source=[randn(DOC_LEN, DIM)], reload=False)
     assert len(new_ids) == 1
 
     _cleanup()
@@ -560,7 +558,7 @@ def test_chunk_coalescing():
 
     # Index has 100 docs in 1 chunk (100 < 2000 threshold).
     # Adding 5 more should coalesce into the existing chunk.
-    new_docs = [torch.randn(DOC_LEN, DIM) for _ in range(5)]
+    new_docs = [randn(DOC_LEN, DIM) for _ in range(5)]
     idx.add(embeddings_source=new_docs, reload=False)
 
     meta_after = _load_metadata()
@@ -594,7 +592,7 @@ def test_failed_coalescing_add_leaves_source_chunk_intact(tmp_path):
     malformed[-1] += 1
     np.save(offsets, malformed)
 
-    new_docs = [torch.randn(2, DIM) for _ in range(260)]
+    new_docs = [randn(2, DIM) for _ in range(260)]
     with pytest.raises(RuntimeError, match="Persisted offsets"):
         idx.add(new_docs, reload=False, show_progress=False)
 
@@ -618,7 +616,7 @@ def test_multiple_sequential_adds():
 
     all_new_ids = []
     for i in range(5):
-        new_docs = [torch.randn(DOC_LEN, DIM) for _ in range(3)]
+        new_docs = [randn(DOC_LEN, DIM) for _ in range(3)]
         new_ids = idx.add(embeddings_source=new_docs, reload=False)
         assert len(new_ids) == 3
         # IDs should be globally unique
@@ -660,8 +658,8 @@ def test_centroid_expansion_with_outliers():
 
     # Create embeddings that are very far from existing data:
     # large magnitude in a specific direction to be outliers.
-    torch.manual_seed(999)
-    outlier_docs = [torch.randn(DOC_LEN, DIM) * 100 for _ in range(200)]
+    np.random.seed(999)
+    outlier_docs = [randn(DOC_LEN, DIM) * 100 for _ in range(200)]
 
     idx.add(embeddings_source=outlier_docs, reload=False)
 
@@ -687,9 +685,9 @@ def test_centroid_pruning_on_compact():
     if os.path.exists(index_name):
         shutil.rmtree(index_name)
 
-    torch.manual_seed(SEED)
-    docs = [torch.randn(DOC_LEN, DIM) for _ in range(200)]
-    queries = torch.randn(3, 20, DIM)
+    np.random.seed(SEED)
+    docs = [randn(DOC_LEN, DIM) for _ in range(200)]
+    queries = randn(3, 20, DIM)
 
     idx = XTRWarp(index=index_name)
     idx.create(embeddings_source=docs, **CREATE_KWARGS)
@@ -732,7 +730,7 @@ def test_incremental_merge_search_quality():
     idx, _docs, queries = _fresh_index()
 
     # Add some docs (uses incremental merge)
-    new_docs = [torch.randn(DOC_LEN, DIM) for _ in range(20)]
+    new_docs = [randn(DOC_LEN, DIM) for _ in range(20)]
     idx.add(embeddings_source=new_docs, reload=False)
 
     # Search after incremental merge
@@ -764,17 +762,17 @@ def test_add_then_delete_then_compact_consistency():
     idx, _docs, queries = _fresh_index()
 
     # Cycle 1: add 10
-    new1 = [torch.randn(DOC_LEN, DIM) for _ in range(10)]
+    new1 = [randn(DOC_LEN, DIM) for _ in range(10)]
     ids1 = idx.add(embeddings_source=new1, reload=False)
 
     # Cycle 2: delete some old + add more
     idx.delete([0, 1, 2, 3, 4])
-    new2 = [torch.randn(DOC_LEN, DIM) for _ in range(5)]
+    new2 = [randn(DOC_LEN, DIM) for _ in range(5)]
     ids2 = idx.add(embeddings_source=new2, reload=False)
 
     # Cycle 3: delete some new
     idx.delete(ids1[:3])
-    new3 = [torch.randn(DOC_LEN, DIM) for _ in range(2)]
+    new3 = [randn(DOC_LEN, DIM) for _ in range(2)]
     ids3 = idx.add(embeddings_source=new3, reload=False)
 
     # Compact to clean everything up
@@ -812,8 +810,8 @@ def test_recalibration_on_compact():
     avg_res_before = np.load(avg_res_path).copy()
 
     # Add documents with a different distribution to shift the statistics
-    torch.manual_seed(999)
-    new_docs = [torch.randn(DOC_LEN, DIM) * 3.0 for _ in range(50)]
+    np.random.seed(999)
+    new_docs = [randn(DOC_LEN, DIM) * 3.0 for _ in range(50)]
     idx.add(embeddings_source=new_docs, reload=False)
 
     # Delete some originals so compact has work to do

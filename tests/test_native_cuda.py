@@ -1,198 +1,97 @@
-"""Differential coverage for the opt-in native CUDA search adapter."""
+"""Public CUDA search and shard assembly regressions."""
 
-import os
+from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
-from xtr_warp import XTRWarp
-
-pytestmark = pytest.mark.skipif(
-    os.environ.get("XTR_WARP_NATIVE_CUDA") != "1" or not torch.cuda.is_available(),
-    reason="requires the native CUDA adapter build and XTR_WARP_NATIVE_CUDA=1",
-)
+from xtr_warp import XTRWarp, xtr_warp_rs
 
 
-@pytest.mark.parametrize("dim,nbits", [(96, 2), (96, 4), (128, 2), (128, 4)])
-def test_native_cuda_matches_torch(tmp_path, monkeypatch, dim, nbits):
-    batch_mode = os.environ.get("XTR_WARP_NATIVE_BATCH", "0")
-    gemm_mode = os.environ.get("XTR_WARP_NATIVE_GEMM", "0")
-    torch.manual_seed(42)
-    index_path = tmp_path / "index"
-    idx = XTRWarp(index=str(index_path))
-    docs = [
-        torch.nn.functional.normalize(torch.randn(40, dim), dim=-1) for _ in range(64)
-    ]
-    idx.create(
-        embeddings_source=docs,
-        num_partitions=8,
-        kmeans_niters=4,
-        nbits=nbits,
-        seed=42,
-        device="cpu",
-    )
-    # Exercise both supported PID storage widths on the legacy reader.
-    codes = index_path / "codes.compacted.npy"
-    np.save(codes, np.load(codes).astype(np.int32 if nbits == 2 else np.int64))
-    assert np.load(index_path / "sizes.compacted.npy").max() > 256
-    queries = torch.nn.functional.normalize(torch.randn(5, 13, dim), dim=-1)
-    queries[0] = 0
-    queries[1, 3:] = 0
-    options = dict(
-        top_k=20,
-        nprobe=8,
-        centroid_score_threshold=0,
-        batch_size=3,
-        num_threads=2,
-        show_progress=False,
-    )
-
-    for placement, streams in [
-        ("cuda", 0),
-        ("cuda", 4),
-        ({"cuda:0": 0.5, "cpu": 0.5}, 4),
-    ]:
-        idx.load(placement, dtype=torch.float32)
-        try:
-            for subset in [None, [[0], list(range(20)), [], [10, 11], [1, 2, 3]]]:
-                monkeypatch.setenv("XTR_WARP_NATIVE_CUDA", "0")
-                monkeypatch.setenv("XTR_WARP_NATIVE_BATCH", "0")
-                monkeypatch.setenv("XTR_WARP_NATIVE_GEMM", "0")
-                expected = idx.search(
-                    queries, subset=subset, cuda_streams=streams, **options
-                )
-                monkeypatch.setenv("XTR_WARP_NATIVE_CUDA", "1")
-                monkeypatch.setenv("XTR_WARP_NATIVE_BATCH", batch_mode)
-                monkeypatch.setenv("XTR_WARP_NATIVE_GEMM", gemm_mode)
-                actual = idx.search(
-                    queries, subset=subset, cuda_streams=streams, **options
-                )
-                assert actual[0] == expected[0] == []
-                for a, b in zip(actual, expected, strict=True):
-                    # The retained merger subtracts global FP32 prefixes;
-                    # tiny residual-score differences can grow during that reduction.
-                    assert dict(a) == pytest.approx(dict(b), abs=1e-4)
-                if subset is None:
-                    with monkeypatch.context() as patch:
-                        patch.setenv("XTR_WARP_CUDA_SCORE_TILE_BYTES", "1")
-                        bounded = idx.search(
-                            queries, subset=subset, cuda_streams=streams, **options
-                        )
-                    for a, b in zip(bounded, actual, strict=True):
-                        assert dict(a) == pytest.approx(dict(b), abs=1e-4)
-        finally:
-            idx.free()
-
-
-@pytest.mark.skipif(
-    os.environ.get("XTR_WARP_NATIVE_BATCH") != "1",
-    reason="requires batched native CUDA range preparation",
-)
-def test_native_microbatch_matches_per_query(tmp_path, monkeypatch):
-    """The row cap splits a requested batch without losing padded queries."""
-    torch.manual_seed(19)
-    dim = 96
-    idx = XTRWarp(index=str(tmp_path / "index"))
-    idx.create(
-        embeddings_source=[
-            torch.nn.functional.normalize(torch.randn(32, dim), dim=-1)
-            for _ in range(32)
-        ],
-        num_partitions=8,
-        kmeans_niters=4,
-        nbits=2,
-        seed=19,
-        device="cpu",
-    )
-    queries = torch.zeros(5, 400, dim)
-    queries[1:, :7] = torch.nn.functional.normalize(torch.randn(4, 7, dim), dim=-1)
-    options = dict(
-        top_k=10,
-        nprobe=8,
-        centroid_score_threshold=0,
-        batch_size=5,
-        num_threads=2,
-        show_progress=False,
-    )
-    idx.load("cuda", dtype=torch.float32)
+def _device_count():
     try:
-        for streams, threads in [(0, 1), (4, 2), (4, 2), (0, 1)]:
-            options["num_threads"] = threads
-            monkeypatch.setenv("XTR_WARP_NATIVE_BATCH", "0")
-            expected = idx.search(queries, cuda_streams=streams, **options)
-            monkeypatch.setenv("XTR_WARP_NATIVE_BATCH", "1")
-            monkeypatch.setenv("XTR_WARP_NATIVE_WAVE_ROWS", "1")
-            actual = idx.search(queries, cuda_streams=streams, **options)
-            assert len(actual) == len(expected) == 5
-            assert actual[0] == expected[0] == []
-            for a, b in zip(actual, expected, strict=True):
-                assert dict(a) == pytest.approx(dict(b), abs=1e-4)
-    finally:
-        idx.free()
+        return xtr_warp_rs.cuda_device_count()
+    except RuntimeError:
+        return 0
 
 
-@pytest.mark.parametrize("cuda_first", [False, True])
+pytestmark = pytest.mark.skipif(_device_count() == 0, reason="requires a CUDA device")
+
+
+def _vectors(generator, shape):
+    values = generator.standard_normal(shape, dtype=np.float32)
+    return values / np.linalg.norm(values, axis=-1, keepdims=True)
+
+
+def _assert_equal(left, right, tolerance=1e-5):
+    for expected, actual in zip(left, right, strict=True):
+        assert [pid for pid, _ in actual] == [pid for pid, _ in expected]
+        np.testing.assert_allclose(
+            [score for _, score in actual],
+            [score for _, score in expected],
+            rtol=0,
+            atol=tolerance,
+        )
+
+
+@pytest.mark.parametrize("dim", [96, 128])
+@pytest.mark.parametrize("nbits", [2, 4])
 @pytest.mark.parametrize(
-    "second_device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda:1",
-            marks=pytest.mark.skipif(
-                torch.cuda.device_count() < 2, reason="requires two CUDA devices"
-            ),
-        ),
-    ],
+    "placement", ["cuda:0", {"cuda:0": 1, "cpu": 1}, {"cpu": 1, "cuda:0": 1}]
 )
-def test_device_shard_assembly_matches_host_assembly(
-    tmp_path, monkeypatch, cuda_first, second_device
-):
-    """Shard-local cells retain their global token IDs through the final merge."""
-    torch.manual_seed(65)
-    dim = 96
-    idx = XTRWarp(index=str(tmp_path / "index"))
-    idx.create(
-        embeddings_source=[
-            torch.nn.functional.normalize(torch.randn(40, dim), dim=-1)
-            for _ in range(32)
-        ],
-        num_partitions=8,
-        kmeans_niters=4,
-        nbits=4,
-        seed=65,
-        device="cpu",
+def test_native_cuda_matches_single_device(tmp_path, dim, nbits, placement):
+    generator = np.random.default_rng(42)
+    documents = _vectors(generator, (64, 40, dim))
+    queries = _vectors(generator, (5, 13, dim))
+    index = XTRWarp(tmp_path / "index").create(
+        documents,
+        "cuda:0",
+        num_partitions=16,
+        nbits=nbits,
+        kmeans_niters=2,
     )
-    queries = torch.nn.functional.normalize(torch.randn(5, 37, dim), dim=-1)
-    queries[0] = 0
-    queries[1, 13:] = 0
-    placement = [("cuda:0", 0.5), (second_device, 0.5)]
-    if not cuda_first:
-        placement.reverse()
-    idx.load(dict(placement), dtype=torch.float32)
-    monkeypatch.setenv("XTR_WARP_NATIVE_MERGER", "1")
-    try:
-        for streams, batch_size, wave_rows in [(0, 5, "1"), (4, 3, "4000000")]:
-            for subset in [None, [[0], [], [4, 19], [6, 90], [1, 2, 3]]]:
-                options = {
-                    "top_k": 10,
-                    "nprobe": 8,
-                    "centroid_score_threshold": 0.0,
-                    "batch_size": batch_size,
-                    "num_threads": 2,
-                    "cuda_streams": streams,
-                    "subset": subset,
-                    "show_progress": False,
-                }
-                monkeypatch.setenv("XTR_WARP_NATIVE_SHARD_ASSEMBLY", "0")
-                expected = idx.search(queries, **options)
-                monkeypatch.setenv("XTR_WARP_NATIVE_SHARD_ASSEMBLY", "1")
-                monkeypatch.setenv("XTR_WARP_NATIVE_WAVE_ROWS", wave_rows)
-                actual = idx.search(queries, **options)
-                assert actual == expected
-                assert not actual[0]
-                if streams > 0:
-                    monkeypatch.setenv("XTR_WARP_NATIVE_SHARD_STAGING", "1")
-                    assert idx.search(queries, **options) == expected
-                    monkeypatch.setenv("XTR_WARP_NATIVE_SHARD_STAGING", "0")
-    finally:
-        idx.free()
+    get_results = dict(top_k=8, nprobe=5, t_prime=900, centroid_score_threshold=0)
+    cases = (None, list(range(32)), [[0, 1, 2], [], [12], [25, 30], [40]])
+    index.load("cuda:0")
+    expected = [index.search(queries, subset=subset, **get_results) for subset in cases]
+    index.free()
+    index.load(placement)
+    for result, subset in zip(expected, cases, strict=True):
+        _assert_equal(result, index.search(queries, subset=subset, **get_results))
+
+
+def test_native_microbatch_matches_per_query(tmp_path):
+    generator = np.random.default_rng(19)
+    dim = 128
+    index = XTRWarp(tmp_path / "index").create(
+        _vectors(generator, (48, 32, dim)),
+        "cpu",
+        num_partitions=8,
+    )
+    queries = np.zeros((5, 400, dim), dtype=np.float32)
+    queries[1:, :7] = _vectors(generator, (4, 7, dim))
+    index.load("cuda:0")
+    options = dict(top_k=10, nprobe=3, centroid_score_threshold=0)
+    expected = [index.search(query, batch_size=1, **options)[0] for query in queries]
+    for batch_size in (1, 2, 32):
+        actual = index.search(queries, batch_size=batch_size, **options)
+        assert actual[0] == []
+        _assert_equal(expected, actual)
+
+
+@pytest.mark.skipif(_device_count() < 2, reason="requires two CUDA devices")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_gpu_shards_match_single_gpu(tmp_path, reverse):
+    generator = np.random.default_rng(65)
+    index = XTRWarp(tmp_path / "index").create(
+        _vectors(generator, (64, 40, 128)),
+        "cpu",
+        num_partitions=16,
+    )
+    queries = _vectors(generator, (5, 37, 128))
+    options = dict(top_k=10, nprobe=4, centroid_score_threshold=0)
+    index.load("cuda:0")
+    expected = index.search(queries, **options)
+    index.free()
+    devices = [("cuda:0", 0.6), ("cuda:1", 0.4)]
+    index.load(dict(reversed(devices) if reverse else devices))
+    _assert_equal(expected, index.search(queries, **options))

@@ -1,4 +1,4 @@
-"""Live DLPack producer interoperability checks in a CUDA Torch environment."""
+"""Live DLPack producer interoperability checks against the CUDA driver."""
 
 # ruff: noqa: PT009, PT027, D101, D102, D105
 
@@ -8,6 +8,85 @@ import unittest
 
 import numpy as np
 from xtr_warp_cuda_probe import DenseScorer
+
+
+class CudaDriver:
+    def __init__(self):
+        if os.name == "nt":
+            self.library = ct.WinDLL("nvcuda.dll")
+        else:
+            self.library = ct.CDLL("libcuda.so.1")
+        self.call("cuInit", 0)
+        device = ct.c_int()
+        self.call("cuDeviceGet", ct.byref(device), 0)
+        self.context = ct.c_void_p()
+        self.call("cuDevicePrimaryCtxRetain", ct.byref(self.context), device)
+        self.bind()
+        self.device = device
+
+    def call(self, operation, *args):
+        result = getattr(self.library, operation)(*args)
+        if result:
+            raise RuntimeError(f"{operation} failed with CUDA status {result}")
+
+    def bind(self):
+        self.call("cuCtxSetCurrent", self.context)
+
+    def close(self):
+        self.call("cuDevicePrimaryCtxRelease_v2", self.device)
+
+
+class DeviceArray:
+    def __init__(self, driver, values):
+        self.driver = driver
+        self.ptr = ct.c_uint64()
+        self.host = ct.c_void_p()
+        self.stream = ct.c_void_p()
+        self.event = ct.c_void_p()
+        driver.bind()
+        driver.call("cuStreamCreate", ct.byref(self.stream), 1)
+        driver.call("cuEventCreate", ct.byref(self.event), 2)
+        if values.nbytes:
+            size = ct.c_size_t(values.nbytes)
+            driver.call("cuMemAlloc_v2", ct.byref(self.ptr), size)
+            driver.call("cuMemAllocHost_v2", ct.byref(self.host), size)
+            ct.memmove(self.host, values.ctypes.data, values.nbytes)
+            driver.call("cuMemcpyHtoDAsync_v2", self.ptr, self.host, size, self.stream)
+        driver.call("cuEventRecord", self.event, self.stream)
+
+    def data_ptr(self):
+        return self.ptr.value
+
+    def wait_on(self, stream):
+        self.driver.bind()
+        self.driver.call("cuStreamWaitEvent", ct.c_void_p(stream), self.event, 0)
+
+    def close(self):
+        self.driver.bind()
+        if self.event:
+            self.driver.call("cuEventSynchronize", self.event)
+            self.driver.call("cuEventDestroy_v2", self.event)
+            self.event = ct.c_void_p()
+        if self.host:
+            self.driver.call("cuMemFreeHost", self.host)
+            self.host = ct.c_void_p()
+        if self.ptr.value:
+            self.driver.call("cuMemFree_v2", self.ptr)
+            self.ptr = ct.c_uint64()
+        if self.stream:
+            self.driver.call("cuStreamDestroy_v2", self.stream)
+            self.stream = ct.c_void_p()
+
+
+class HostArray:
+    def __init__(self, values):
+        self.values = values
+
+    def data_ptr(self):
+        return self.values.ctypes.data
+
+    def wait_on(self, stream):
+        pass
 
 
 class DLDevice(ct.Structure):
@@ -110,16 +189,11 @@ class ForeignProducer:
         return self.advertised
 
     def __dlpack__(self, *, stream):
-        # The test creates this tensor on its current Torch producer stream.
-        import torch
-
         self.calls += 1
         if self.capsule is not None:
             return self.capsule
         self.stream = stream
-        event = torch.cuda.Event()
-        event.record(torch.cuda.current_stream())
-        torch.cuda.ExternalStream(stream).wait_event(event)
+        self.storage.wait_on(stream)
         name = b"dltensor" if self.version is None else b"dltensor_versioned"
         self.capsule = capsule_new(ct.byref(self.managed), name, None)
         return self.capsule
@@ -134,61 +208,41 @@ class ForeignProducer:
 class DLPackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        import torch
-
-        cls.torch = torch
+        cls.driver = CudaDriver()
         cls.rng = np.random.default_rng(42)
         cls.centroids = cls.rng.standard_normal((65, 128), dtype=np.float32)
         cls.queries = cls.rng.standard_normal((6, 128), dtype=np.float32)
 
+    @classmethod
+    def tearDownClass(cls):
+        cls.driver.close()
+
     def test_ephemeral_producer_on_nondefault_stream(self):
-        torch = self.torch
         scorer = DenseScorer(self.centroids)
         expected = scorer.score(self.queries)[0]
-
-        class Ephemeral:
-            stream = None
-
-            def __init__(self, version):
-                self.version = version
-
-            def __dlpack_device__(self):
-                return (2, 0)
-
-            def __dlpack__(self, *, stream):
-                self.stream = stream
-                # Queue work before export, then release the original object.
-                # Only the consumed managed tensor keeps the allocation alive.
-                torch.cuda._sleep(500_000)  # noqa: SLF001 - order an actual producer delay
-                tensor = torch.from_numpy(queries).to("cuda", non_blocking=True)
-                if self.version is None:
-                    return tensor.__dlpack__(stream=stream)
-                return tensor.__dlpack__(stream=stream, max_version=self.version)
-
-        queries = self.queries
         for version in (None, (1, 0)):
-            producer = Ephemeral(version)
-            with torch.cuda.stream(torch.cuda.Stream()):
-                actual = scorer.score(producer, repeats=2)[0]
+            storage = DeviceArray(self.driver, self.queries)
+            self.addCleanup(storage.close)
+            producer = ForeignProducer(storage, self.queries.shape, version=version)
+            actual = scorer.score(producer, repeats=2)[0]
             self.assertGreater(producer.stream, 2)
+            self.assertEqual(producer.deletions, 1)
             np.testing.assert_array_equal(actual, expected)
 
     def test_offsets_versions_and_deleter(self):
-        torch = self.torch
         scorer = DenseScorer(self.centroids)
         expected = scorer.score(self.queries[2:5])[0]
         for version in (None, (1, 0), (1, 2)):
-            with torch.cuda.stream(torch.cuda.Stream()):
-                tensor = torch.from_numpy(self.queries).to("cuda", non_blocking=True)
-                source = ForeignProducer(
-                    tensor,
-                    (3, 128),
-                    byte_offset=2 * 128 * 4,
-                    strides=(128, 1),
-                    version=version,
-                )
-                del tensor
-                actual = scorer.score(source)[0]
+            storage = DeviceArray(self.driver, self.queries)
+            self.addCleanup(storage.close)
+            source = ForeignProducer(
+                storage,
+                (3, 128),
+                byte_offset=2 * 128 * 4,
+                strides=(128, 1),
+                version=version,
+            )
+            actual = scorer.score(source)[0]
             np.testing.assert_array_equal(actual, expected)
             self.assertEqual(source.deletions, 1)
             self.assertEqual(capsule_name(source.capsule), source.consumed_name())
@@ -198,9 +252,9 @@ class DLPackTests(unittest.TestCase):
             self.assertEqual(source.deletions, 1)
 
     def test_invalid_layouts_and_errors_release_ownership(self):
-        torch = self.torch
         scorer = DenseScorer(self.centroids)
-        tensor = torch.from_numpy(self.queries).cuda()
+        tensor = DeviceArray(self.driver, self.queries)
+        self.addCleanup(tensor.close)
         cases = [
             ({"dtype_code": 0}, (6, 128)),
             ({"strides": (1, 6)}, (6, 128)),
@@ -224,7 +278,7 @@ class DLPackTests(unittest.TestCase):
 
         for source in (
             ForeignProducer(tensor, (1 << 25, 128)),
-            ForeignProducer(torch.from_numpy(self.queries), (6, 128)),
+            ForeignProducer(HostArray(self.queries), (6, 128)),
         ):
             with self.assertRaises(RuntimeError):
                 scorer.score(source)
@@ -235,7 +289,9 @@ class DLPackTests(unittest.TestCase):
             scorer.score(source, repeats=0)
         self.assertEqual(source.deletions, 1)
 
-        source = ForeignProducer(torch.empty((0, 128), device="cuda"), (0, 128))
+        empty = DeviceArray(self.driver, np.empty((0, 128), dtype=np.float32))
+        self.addCleanup(empty.close)
+        source = ForeignProducer(empty, (0, 128))
         self.assertEqual(scorer.score(source)[0].shape, (0, 65))
         self.assertEqual(source.deletions, 1)
 

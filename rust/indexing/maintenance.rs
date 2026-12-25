@@ -55,10 +55,40 @@ pub fn append_centroids(index_path: &Path, values: &[f32], dim: usize) -> Result
     offsets.resize(boundaries, metadata.num_embeddings);
 
     let stage = new_stage(index_path)?;
-    let mut existing = File::open(index_path.join("centroids.npy"))?;
+    stage_centroid_table(
+        index_path,
+        stage.path(),
+        values,
+        dim,
+        metadata.num_centroids,
+    )?;
+    write_integers(&stage.path().join(POSTINGS[2]), &sizes)?;
+    write_integers(&stage.path().join(POSTINGS[3]), &offsets)?;
+    publish(
+        &writer,
+        stage,
+        metadata.num_embeddings,
+        i64::try_from(metadata.num_centroids)?,
+        packed_dim,
+        Some(&metadata),
+        MaintenanceFiles {
+            centroid_growth: true,
+            ..MaintenanceFiles::default()
+        },
+    )
+}
+
+pub(super) fn stage_centroid_table(
+    index: &Path,
+    stage: &Path,
+    values: &[f32],
+    dim: usize,
+    count: usize,
+) -> Result<()> {
+    let mut existing = File::open(index.join("centroids.npy"))?;
     let header = NpyHeader::read(&mut existing)?;
-    let mut out = BufWriter::new(File::create(stage.path().join("centroids.npy"))?);
-    write_header(&mut out, header.dtype, &[metadata.num_centroids, dim])?;
+    let mut out = BufWriter::new(File::create(stage.join("centroids.npy"))?);
+    write_header(&mut out, header.dtype, &[count, dim])?;
     ensure!(
         io::copy(&mut existing, &mut out)? == header.data_len,
         "Truncated existing centroid payload"
@@ -77,21 +107,7 @@ pub fn append_centroids(index_path: &Path, values: &[f32], dim: usize) -> Result
         }
     }
     out.flush()?;
-    drop(out);
-    write_integers(&stage.path().join(POSTINGS[2]), &sizes)?;
-    write_integers(&stage.path().join(POSTINGS[3]), &offsets)?;
-    publish(
-        &writer,
-        stage,
-        metadata.num_embeddings,
-        i64::try_from(metadata.num_centroids)?,
-        packed_dim,
-        Some(&metadata),
-        MaintenanceFiles {
-            centroid_growth: true,
-            ..MaintenanceFiles::default()
-        },
-    )
+    Ok(())
 }
 
 /// Reclaim tombstoned and superseded passages and republish the index.

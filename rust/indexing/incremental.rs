@@ -1,18 +1,25 @@
 //! Disk-backed encoding and incremental publication using a saved codec.
 
-use super::{codec::write_f32, write_chunk, ChunkOutput, Encoder, FrozenBuildOptions};
-use crate::backend::cpu::encoding::packed_width;
+use super::{
+    codec::write_f32, maintenance::stage_centroid_table, write_chunk, BuildDevice, ChunkOutput,
+    Encoder, FrozenBuildOptions,
+};
+use crate::backend::cpu::{
+    encoding::packed_width,
+    kmeans::{cluster, LloydOptions},
+};
 use crate::storage::{
     chunk::{chunk_files, ChunkMetadata},
     compaction::{prepare_postings, CompactionOptions},
     compaction_merge::prepare_staged_incremental_postings,
     embedding_source::NpyEmbeddingSource,
     metadata::IndexMetadata,
-    npy::{read_integer_vector, write_header, Dtype, NpyHeader},
+    npy::{decode_f32, read_integer_vector, write_header, Dtype, NpyHeader},
     posting_publish::{new_stage, IndexWriter, MaintenanceFiles},
     tombstones::load_tombstones,
 };
 use anyhow::{ensure, Context, Result};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -20,6 +27,14 @@ use std::path::Path;
 
 const COALESCE_THRESHOLD: usize = 2_000;
 const BLOCK_BYTES: usize = 1024 * 1024;
+const OUTLIER_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub struct CentroidGrowthOptions {
+    pub min_outliers: usize,
+    pub max_growth_rate: f64,
+    pub max_points_per_centroid: usize,
+}
 
 /// Append passages from an NPY source using the existing codec.
 pub fn add_from_npy(
@@ -27,7 +42,31 @@ pub fn add_from_npy(
     index_path: &Path,
     options: &FrozenBuildOptions,
 ) -> Result<Vec<i64>> {
-    mutate(embeddings_path, index_path, options, None, |_| ())
+    mutate(embeddings_path, index_path, options, None, None)
+}
+
+/// Append passages and train new centroids from a bounded sample of outliers.
+pub fn add_with_centroid_growth(
+    embeddings_path: &Path,
+    index_path: &Path,
+    options: &FrozenBuildOptions,
+    growth: CentroidGrowthOptions,
+) -> Result<Vec<i64>> {
+    ensure!(
+        growth.max_growth_rate.is_finite() && growth.max_growth_rate >= 0.0,
+        "max_growth_rate must be finite and nonnegative"
+    );
+    ensure!(
+        growth.max_points_per_centroid > 0,
+        "max_points_per_centroid must be positive"
+    );
+    mutate(
+        embeddings_path,
+        index_path,
+        options,
+        None,
+        (growth.max_growth_rate > 0.0).then_some(growth),
+    )
 }
 
 /// Replace passages with the given IDs using documents from an NPY source.
@@ -37,15 +76,22 @@ pub fn update_from_npy(
     passage_ids: &[i64],
     options: &FrozenBuildOptions,
 ) -> Result<()> {
-    mutate(embeddings_path, index_path, options, Some(passage_ids), |_| ()).map(|_| ())
+    mutate(
+        embeddings_path,
+        index_path,
+        options,
+        Some(passage_ids),
+        None,
+    )
+    .map(|_| ())
 }
 
-pub(crate) fn mutate(
+fn mutate(
     embeddings_path: &Path,
     index_path: &Path,
     options: &FrozenBuildOptions,
     replacement: Option<&[i64]>,
-    mut on_chunk: impl FnMut(usize),
+    growth: Option<CentroidGrowthOptions>,
 ) -> Result<Vec<i64>> {
     ensure!(
         options.indexing_chunk_size > 0 && options.compression_batch_size > 0,
@@ -122,7 +168,6 @@ pub(crate) fn mutate(
         row_offset = row_offset
             .checked_add(counts.num_embeddings)
             .context("Embedding count overflow")?;
-        on_chunk(num_chunks);
     }
     drop(encoder);
     ensure!(
@@ -149,14 +194,30 @@ pub(crate) fn mutate(
         "Incremental posting counts do not match encoded chunks"
     );
     let stage = new_stage(index_path)?;
+    let mut additional_centroids = Vec::new();
     let threshold = if let Some(mut norms) = norms {
         norms.flush()?;
+        let old_threshold = read_threshold(index_path)?;
+        if let Some(growth) = growth {
+            additional_centroids = train_outliers(
+                &source,
+                options,
+                norms.get_mut(),
+                old_threshold as f32,
+                &meta,
+                growth,
+            )?;
+            ensure!(
+                source.file_stamps()? == inputs,
+                "Embedding source changed while sampling outliers"
+            );
+        }
         stage_threshold(
-            index_path,
             stage.path(),
             norms.get_mut(),
             row_offset,
             meta.num_embeddings,
+            old_threshold,
         )?
     } else {
         false
@@ -177,8 +238,23 @@ pub(crate) fn mutate(
         packed_dim,
         replacement.is_none(),
     )?;
-    let prepared =
+    let mut prepared =
         prepare_staged_incremental_postings(index_path, stage, delta, &removed, empty_passages)?;
+    let centroid_growth = !additional_centroids.is_empty();
+    if centroid_growth {
+        let added = additional_centroids.len() / meta.dim;
+        meta.num_centroids = meta
+            .num_centroids
+            .checked_add(added)
+            .context("Centroid count overflow")?;
+        stage_centroid_table(
+            index_path,
+            prepared.stage_empty_lists(added)?,
+            &additional_centroids,
+            meta.dim,
+            meta.num_centroids,
+        )?;
+    }
     let stats = prepared.stats();
     meta.num_chunks = start
         .checked_add(num_chunks)
@@ -198,6 +274,7 @@ pub(crate) fn mutate(
         MaintenanceFiles {
             incremental_start: Some(start),
             threshold,
+            centroids: centroid_growth,
             clear_tombstones: clear_tombstones.into_iter().collect(),
             ..MaintenanceFiles::default()
         },
@@ -338,23 +415,86 @@ fn append_payload(path: &Path, dtype: Dtype, out: &mut impl Write) -> Result<()>
     Ok(())
 }
 
-fn stage_threshold(
-    root: &Path,
-    stage: &Path,
+fn train_outliers(
+    source: &NpyEmbeddingSource,
+    options: &FrozenBuildOptions,
     norms: &mut File,
-    count: usize,
-    old_count: i64,
-) -> Result<bool> {
-    if count == 0 {
-        return Ok(false);
+    threshold: f32,
+    metadata: &IndexMetadata,
+    growth: CentroidGrowthOptions,
+) -> Result<Vec<f32>> {
+    let dim = metadata.dim;
+    let capacity = OUTLIER_SAMPLE_BYTES / (dim * size_of::<f32>());
+    if capacity == 0 {
+        return Ok(Vec::new());
     }
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut outliers = 0usize;
+    let mut sample = Vec::new();
+    let mut norm_bytes = Vec::new();
+    norms.rewind()?;
+    for chunk in source.chunk_ranges(options.indexing_chunk_size, 0)? {
+        for block in chunk? {
+            for rows in block.batches(options.compression_batch_size)? {
+                let rows = rows?;
+                let count = rows.len() / (dim * usize::try_from(block.dtype().element_size())?);
+                norm_bytes.resize(count * size_of::<f32>(), 0);
+                norms.read_exact(&mut norm_bytes)?;
+                let values = decode_f32(block.dtype(), &rows);
+                for (bytes, row) in norm_bytes.chunks_exact(4).zip(values.chunks_exact(dim)) {
+                    if f32::from_le_bytes(bytes.try_into().unwrap()) <= threshold {
+                        continue;
+                    }
+                    outliers += 1;
+                    if outliers <= capacity {
+                        sample.extend_from_slice(row);
+                    } else {
+                        let position = rng.random_range(0..outliers);
+                        if position < capacity {
+                            sample[position * dim..(position + 1) * dim].copy_from_slice(row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if outliers < growth.min_outliers || sample.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_new = ((metadata.num_centroids as f64 * growth.max_growth_rate) as usize).max(1);
+    let count = outliers
+        .div_ceil(growth.max_points_per_centroid)
+        .min(max_new)
+        .min(sample.len() / dim);
+    let threads = match options.device {
+        BuildDevice::Cpu { num_threads } => num_threads,
+        #[cfg(feature = "cuda")]
+        BuildDevice::Cuda { .. } => 1,
+    };
+    cluster(
+        &mut sample,
+        dim,
+        &LloydOptions {
+            count,
+            iterations: 4,
+            data_tile: 32_768,
+            centroid_tile: 8_192,
+            threads,
+            #[cfg(feature = "cuda")]
+            cuda_ordinal: None,
+        },
+        &mut rng,
+    )
+}
+
+fn read_threshold(root: &Path) -> Result<f64> {
     let mut previous = File::open(root.join("cluster_threshold.npy"))?;
     let header = NpyHeader::read(&mut previous)?;
     ensure!(
         header.data_len == header.dtype.element_size(),
         "Expected a single cluster threshold"
     );
-    let old = match header.dtype {
+    Ok(match header.dtype {
         Dtype::F16 => {
             let mut value = [0; 2];
             previous.read_exact(&mut value)?;
@@ -371,7 +511,19 @@ fn stage_threshold(
             f64::from_le_bytes(value)
         },
         _ => anyhow::bail!("Expected a floating-point cluster threshold"),
-    };
+    })
+}
+
+fn stage_threshold(
+    stage: &Path,
+    norms: &mut File,
+    count: usize,
+    old_count: i64,
+    old: f64,
+) -> Result<bool> {
+    if count == 0 {
+        return Ok(false);
+    }
     let last = count - 1;
     let lower = last / 4 * 3 + last % 4 * 3 / 4;
     let fraction = (last % 4 * 3 % 4) as f64 / 4.0;

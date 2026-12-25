@@ -40,6 +40,21 @@ impl PreparedPostings {
         &self.stats
     }
 
+    pub(crate) fn stage_empty_lists(&mut self, count: usize) -> Result<&Path> {
+        let path = self.stage.path();
+        let cells = usize::try_from(self.centroids)?
+            .checked_add(count)
+            .context("Centroid count overflow")?;
+        let mut sizes = read_integer_vector(&path.join(FILES[2]))?;
+        let mut offsets = read_integer_vector(&path.join(FILES[3]))?;
+        sizes.resize(cells, 0);
+        offsets.resize(cells + 1, self.stats.total_embeddings);
+        write_array(&path.join(FILES[2]), &sizes)?;
+        write_array(&path.join(FILES[3]), &offsets)?;
+        self.centroids = i64::try_from(cells)?;
+        Ok(path)
+    }
+
     pub(crate) fn publish(
         self,
         writer: &IndexWriter,
@@ -360,11 +375,12 @@ fn scatter_partition(
     Ok((pids, residuals))
 }
 
-pub(super) fn write_array(path: &Path, entries: &[usize]) -> Result<()> {
+pub(super) fn write_array<T: Copy + TryInto<i64>>(path: &Path, entries: &[T]) -> Result<()> {
     let mut writer = BufWriter::new(File::create(path)?);
     write_header(&mut writer, Dtype::I64, &[entries.len()])?;
     for &entry in entries {
-        writer.write_all(&i64::try_from(entry)?.to_le_bytes())?;
+        let value = entry.try_into().ok().context("Posting count exceeds i64")?;
+        writer.write_all(&value.to_le_bytes())?;
     }
     Ok(writer.flush()?)
 }

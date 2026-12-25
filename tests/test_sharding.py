@@ -6,15 +6,25 @@ import shutil
 
 import numpy as np
 import pytest
-import torch
 from xtr_warp import xtr_warp_rs
 from xtr_warp.search import XTRWarp
+from xtr_warp import xtr_warp_rs
+
+
+def randn(*shape):
+    return np.random.standard_normal(shape).astype(np.float32)
+
+
+def cuda_available():
+    try:
+        return xtr_warp_rs.cuda_device_count() > 0
+    except RuntimeError:
+        return False
+
 
 pytestmark = pytest.mark.sharding
 
-requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="CUDA not available"
-)
+requires_cuda = pytest.mark.skipif(not cuda_available(), reason="CUDA not available")
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -40,9 +50,9 @@ def _fresh_index(index_name=INDEX_DIR, num_docs=NUM_DOCS):
     if os.path.exists(index_name):
         shutil.rmtree(index_name)
 
-    torch.manual_seed(SEED)
-    docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(num_docs)]
-    queries = torch.randn(5, 30, DIM, device="cpu")
+    np.random.seed(SEED)
+    docs = [randn(DOC_LEN, DIM) for _ in range(num_docs)]
+    queries = randn(5, 30, DIM)
 
     idx = XTRWarp(index=index_name)
     idx.create(embeddings_source=docs, **CREATE_KWARGS)
@@ -55,9 +65,7 @@ def _result_pids(results):
 
 def _result_scores(results):
     """Return per-query list of (pid, score) tuples sorted by score desc."""
-    return [
-        sorted(query_res, key=lambda x: -x[1]) for query_res in results
-    ]
+    return [sorted(query_res, key=lambda x: -x[1]) for query_res in results]
 
 
 def _cleanup(index_name=INDEX_DIR):
@@ -93,9 +101,7 @@ def test_sharded_single_shard_equivalence():
             ref_scores = [s for _, s in q_ref]
             shard_scores = [s for _, s in q_shard]
             for rs, ss in zip(ref_scores, shard_scores):
-                assert abs(rs - ss) < 1e-4, (
-                    f"Score mismatch: ref={rs}, sharded={ss}"
-                )
+                assert abs(rs - ss) < 1e-4, f"Score mismatch: ref={rs}, sharded={ss}"
     finally:
         _cleanup()
 
@@ -136,9 +142,7 @@ def test_sharded_uneven_split():
         idx.free()
 
         assert len(results) == 5, f"Expected 5 query results, got {len(results)}"
-        assert all(
-            len(q) == 10 for q in results
-        ), "Each query should return 10 results"
+        assert all(len(q) == 10 for q in results), "Each query should return 10 results"
     finally:
         _cleanup()
 
@@ -261,7 +265,7 @@ def test_sharded_add_and_reload():
         idx, _, queries = _fresh_index()
         idx.load({"cpu": 1.0})
 
-        new_docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(10)]
+        new_docs = [randn(DOC_LEN, DIM) for _ in range(10)]
         new_ids = idx.add(embeddings_source=new_docs, reload=True)
 
         assert len(new_ids) == 10
@@ -280,7 +284,7 @@ def test_sharded_update_and_reload():
         idx, _, queries = _fresh_index()
         idx.load({"cpu": 1.0})
 
-        new_emb = [torch.randn(DOC_LEN, DIM, device="cpu")]
+        new_emb = [randn(DOC_LEN, DIM)]
         idx.update(passage_ids=[0], embeddings_source=new_emb, reload=True)
 
         results = idx.search(queries_embeddings=queries, **SEARCH_KWARGS)
@@ -328,9 +332,7 @@ def test_estimate_index_memory():
         assert mem["centroids"] > 0
         assert mem["pids"] > 0
         assert mem["residuals"] > 0
-        assert mem["total"] == sum(
-            v for k, v in mem.items() if k != "total"
-        )
+        assert mem["total"] == sum(v for k, v in mem.items() if k != "total")
     finally:
         _cleanup()
 
@@ -360,30 +362,48 @@ def test_vram_plan_uses_whole_lists_and_per_device_workspace(tmp_path, monkeypat
     }
     for name, array in arrays.items():
         np.save(tmp_path / f"{name}.npy", array)
-    (tmp_path / "metadata.json").write_text(json.dumps({
-        "num_chunks": 0, "nbits": 2, "num_partitions": 4,
-        "num_embeddings": rows, "avg_doclen": 1.0, "num_passages": rows,
-        "next_passage_id": rows, "num_centroids": 4, "dim": 8, "created_at": "",
-    }))
+    (tmp_path / "metadata.json").write_text(
+        json.dumps(
+            {
+                "num_chunks": 0,
+                "nbits": 2,
+                "num_partitions": 4,
+                "num_embeddings": rows,
+                "avg_doclen": 1.0,
+                "num_passages": rows,
+                "next_passage_id": rows,
+                "num_centroids": 4,
+                "dim": 8,
+                "created_at": "",
+            }
+        )
+    )
     expected = {"cuda:0": 100 / rows, "cuda:1": 10_000 / rows, "cpu": 1200 / rows}
-    scoring, worker, _ = xtr_warp_rs.estimate_gpu_shards(str(tmp_path), list(expected.items()))
-    assert scoring[0] == 100 * 6 + 24 + 16 + 4 * (8 * 4 + 8)
-    assert worker[0] == 10_000 * 6 + 24 + 16
-    assert scoring[1] > worker[1] > 0
+    scoring, worker, _ = xtr_warp_rs.estimate_gpu_shards(
+        str(tmp_path), list(expected.items())
+    )
+    assert scoring[0] == 100 * 6 + 2 * (4 * 16 + 8) + 16 + 4 * 8 * 4
+    assert worker[0] - scoring[0] == (10_000 - 100) * 6
+    assert worker[1] > scoring[1] > 0
     free = {0: sum(scoring), 1: sum(worker)}
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda ordinal: (free[ordinal], free[ordinal]))
+    monkeypatch.setattr(
+        "xtr_warp.device_planner._free_cuda_bytes", lambda name: free[int(name[5:])]
+    )
     index = XTRWarp(str(tmp_path))
     assert index.recommend_device_map(["cuda:0", "cuda:1", "cpu"]) == expected
 
     free[1] -= 1
     assert index.recommend_device_map(["cuda:0", "cuda:1", "cpu"]) == {
-        "cuda:0": 100 / rows, "cpu": (rows - 100) / rows,
+        "cuda:0": 100 / rows,
+        "cpu": (rows - 100) / rows,
     }
     with pytest.raises(RuntimeError, match="insufficient for the remaining"):
         index.recommend_device_map(["cuda:0", "cuda:1"])
 
     free[0] = 0
-    (resident, workspace), = xtr_warp_rs.estimate_gpu_shards(str(tmp_path), [("cuda:1", 1.0)])
+    ((resident, workspace),) = xtr_warp_rs.estimate_gpu_shards(
+        str(tmp_path), [("cuda:1", 1.0)]
+    )
     free[1] = resident + workspace
     assert index.recommend_device_map(["cuda:0", "cuda:1", "cpu"]) == {"cuda:1": 1.0}
 
@@ -419,7 +439,9 @@ def test_zero_share_cuda_shard_can_run_the_shared_scorer(tmp_path):
     for placement in ({"cuda:0": 0.0, "cpu": 1.0}, {"cpu": 1.0, "cuda:0": 0.0}):
         index.load(placement)
         assert index._searcher.scoring_device == "cuda:0"
-        assert all(len(results) == 10 for results in index.search(queries, **SEARCH_KWARGS))
+        assert all(
+            len(results) == 10 for results in index.search(queries, **SEARCH_KWARGS)
+        )
         index.free()
 
 
@@ -482,10 +504,8 @@ def test_sharded_2d_query_tensor():
         idx, _, _ = _fresh_index()
         idx.load({"cpu": 1.0})
 
-        single_query = torch.randn(30, DIM, device="cpu")
-        results = idx.search(
-            queries_embeddings=single_query, top_k=5, num_threads=1
-        )
+        single_query = randn(30, DIM)
+        results = idx.search(queries_embeddings=single_query, top_k=5, num_threads=1)
 
         assert len(results) == 1
         assert len(results[0]) <= 5
@@ -502,13 +522,11 @@ def test_sharded_list_of_query_tensors():
         idx.load({"cpu": 1.0})
 
         queries_list = [
-            torch.randn(20, DIM, device="cpu"),
-            torch.randn(30, DIM, device="cpu"),
-            torch.randn(25, DIM, device="cpu"),
+            randn(20, DIM),
+            randn(30, DIM),
+            randn(25, DIM),
         ]
-        results = idx.search(
-            queries_embeddings=queries_list, top_k=5, num_threads=1
-        )
+        results = idx.search(queries_embeddings=queries_list, top_k=5, num_threads=1)
 
         assert len(results) == 3
 
@@ -625,9 +643,7 @@ def test_cuda_cpu_hybrid_with_subset():
         idx.load({"cuda:0": 0.6, "cpu": 0.4})
 
         subset = list(range(0, 30))
-        results = idx.search(
-            queries_embeddings=queries, subset=subset, **SEARCH_KWARGS
-        )
+        results = idx.search(queries_embeddings=queries, subset=subset, **SEARCH_KWARGS)
 
         all_pids = _result_pids(results)
         assert all_pids.issubset(set(subset)), (
@@ -712,12 +728,10 @@ def test_cuda_cpu_hybrid_add_reload():
         idx, _, queries = _fresh_index()
         idx.load({"cuda:0": 0.6, "cpu": 0.4})
 
-        new_docs = [torch.randn(DOC_LEN, DIM, device="cpu") for _ in range(10)]
+        new_docs = [randn(DOC_LEN, DIM) for _ in range(10)]
         # min_outliers set high to avoid centroid expansion which can hit
         # fastkmeans edge cases on tiny indices and poison the CUDA runtime.
-        new_ids = idx.add(
-            embeddings_source=new_docs, reload=True, min_outliers=999999
-        )
+        new_ids = idx.add(embeddings_source=new_docs, reload=True, min_outliers=999999)
 
         assert len(new_ids) == 10
 

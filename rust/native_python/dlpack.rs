@@ -1,6 +1,8 @@
 //! Consume CUDA DLPack capsules with the producer's stream dependency.
 
 use anyhow::{ensure, Context, Result};
+use cuda_core::{memory::memcpy_dtoh_async, CudaContext, PinnedHostBuffer};
+use numpy::{ndarray::IxDyn, PyArray1, PyArrayDyn, PyArrayMethods};
 use pyo3::{exceptions::PyValueError, ffi, prelude::*, types::PyDict};
 use std::ffi::c_void;
 
@@ -122,6 +124,129 @@ impl Drop for CapsuleOwner {
     }
 }
 
+fn consume_from_producer(producer: &Bound<'_, PyAny>, stream: usize) -> PyResult<CapsuleOwner> {
+    let kwargs = PyDict::new(producer.py());
+    kwargs.set_item("stream", stream)?;
+    let capsule = producer.call_method("__dlpack__", (), Some(&kwargs))?;
+    CapsuleOwner::consume(&capsule)
+}
+
+/// Read a contiguous DLPack array into the FP32 host representation used by the
+/// public API. The producer's allocation stays alive through the copy fence.
+pub(super) fn copy_cuda_to_numpy<'py>(
+    producer: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    let (device, ordinal) = producer
+        .call_method0("__dlpack_device__")?
+        .extract::<(i32, i32)>()?;
+    if device != CUDA_DEVICE || ordinal < 0 {
+        return Err(PyValueError::new_err("Expected a CUDA DLPack input"));
+    }
+    let context =
+        CudaContext::new(ordinal as usize).map_err(|error| super::runtime_error(error.into()))?;
+    let stream = context
+        .new_stream()
+        .map_err(|error| super::runtime_error(error.into()))?;
+    let owner = consume_from_producer(producer, stream.cu_stream() as usize)?;
+    let (shape, ptr, bytes, code, bits) = (|| {
+        let tensor = owner.tensor()?;
+        ensure!(
+            tensor.device.kind == device && tensor.device.ordinal == ordinal,
+            "DLPack capsule device mismatch"
+        );
+        ensure!(
+            matches!(tensor.ndim, 2 | 3) && !tensor.shape.is_null(),
+            "Expected a 2D or 3D DLPack array"
+        );
+        let (code, bits) = (tensor.dtype.code, tensor.dtype.bits);
+        ensure!(
+            tensor.dtype.lanes == 1
+                && matches!((code, bits), (FLOAT_DTYPE, 16 | 32 | 64) | (4, 16)),
+            "Expected a floating-point DLPack array"
+        );
+        let ndim = tensor.ndim as usize;
+        // SAFETY: the capsule owns ndim valid entries in its shape and
+        // in its optional stride array until the consumer calls the deleter.
+        let dims = unsafe { std::slice::from_raw_parts(tensor.shape, ndim) };
+        let shape = dims
+            .iter()
+            .copied()
+            .map(usize::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let items = shape.iter().try_fold(1usize, |count, &dim| {
+            count.checked_mul(dim).context("DLPack shape overflow")
+        })?;
+        if items == 0 {
+            return Ok((shape, 0, 0, code, bits));
+        }
+        if !tensor.strides.is_null() {
+            let strides = unsafe { std::slice::from_raw_parts(tensor.strides, ndim) };
+            let mut stride = 1usize;
+            for (&dim, &step) in shape.iter().zip(strides).rev() {
+                ensure!(
+                    step >= 0 && (dim == 1 || usize::try_from(step)? == stride),
+                    "DLPack input must be C-contiguous"
+                );
+                stride *= dim;
+            }
+        }
+        let item_width = usize::from(bits / 8);
+        let bytes = items
+            .checked_mul(item_width)
+            .context("DLPack array size overflow")?;
+        let ptr = (tensor.data as usize)
+            .checked_add(usize::try_from(tensor.byte_offset)?)
+            .context("DLPack byte offset overflow")?;
+        ensure!(
+            !tensor.data.is_null() && ptr % item_width == 0,
+            "Invalid DLPack device pointer"
+        );
+        ptr.checked_add(bytes)
+            .context("DLPack address range overflow")?;
+        Ok::<_, anyhow::Error>((shape, u64::try_from(ptr)?, bytes, code, bits))
+    })()
+    .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
+    let mut values = Vec::new();
+    if bytes != 0 {
+        let mut staging = PinnedHostBuffer::<u8>::zeroed(&context, bytes)
+            .map_err(|error| super::runtime_error(error.into()))?;
+        context
+            .bind_to_thread()
+            .map_err(|error| super::runtime_error(error.into()))?;
+        // SAFETY: the validated producer range and the pinned destination
+        // remain alive until the stream fence. The producer received the
+        // destination stream through the DLPack exchange.
+        let copy =
+            unsafe { memcpy_dtoh_async(staging.as_mut_ptr(), ptr, bytes, stream.cu_stream()) };
+        if let Err(error) = stream.synchronize() {
+            if copy.is_ok() {
+                std::mem::forget((owner, staging, stream));
+            }
+            return Err(super::runtime_error(error.into()));
+        }
+        copy.map_err(|error| super::runtime_error(error.into()))?;
+        let raw = staging.as_slice();
+        if code == 4 {
+            values = raw
+                .chunks_exact(2)
+                .map(|item| {
+                    half::bf16::from_bits(u16::from_ne_bytes(item.try_into().unwrap())).to_f32()
+                })
+                .collect();
+        } else {
+            use crate::storage::npy::{decode_f32, Dtype};
+            let dtype = match bits {
+                16 => Dtype::F16,
+                32 => Dtype::F32,
+                64 => Dtype::F64,
+                _ => unreachable!("Validated float dtype"),
+            };
+            values = decode_f32(dtype, raw);
+        }
+    }
+    PyArray1::from_vec(producer.py(), values).reshape(IxDyn(&shape))
+}
+
 pub(super) struct CudaQueries {
     pub(super) ptr: u64,
     pub(super) rows: usize,
@@ -145,10 +270,7 @@ impl CudaQueries {
                 "DLPack queries must be on cuda:{ordinal}, got device {device:?}"
             )));
         }
-        let kwargs = PyDict::new(producer.py());
-        kwargs.set_item("stream", stream)?;
-        let capsule = producer.call_method("__dlpack__", (), Some(&kwargs))?;
-        let owner = CapsuleOwner::consume(&capsule)?;
+        let owner = consume_from_producer(producer, stream)?;
         let (ptr, rows) = (|| {
             let tensor = owner.tensor()?;
             ensure!(

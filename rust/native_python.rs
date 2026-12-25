@@ -32,6 +32,14 @@ fn cuda_free_bytes(ordinal: usize) -> PyResult<usize> {
     cuda::cuda_free_bytes(ordinal).map_err(runtime_error)
 }
 
+#[cfg(feature = "cuda")]
+#[pyfunction]
+fn copy_cuda_array<'py>(
+    producer: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, numpy::PyArrayDyn<f32>>> {
+    dlpack::copy_cuda_to_numpy(producer)
+}
+
 enum DecoderBackend {
     Cpu,
     #[cfg(feature = "cuda")]
@@ -362,6 +370,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<DenseScorer>()?;
         module.add_class::<cuda_search::CudaSearcher>()?;
         module.add_function(wrap_pyfunction!(cuda_free_bytes, module)?)?;
+        module.add_function(wrap_pyfunction!(copy_cuda_array, module)?)?;
     }
     module.add_function(wrap_pyfunction!(cuda_device_count, module)?)?;
     Ok(())

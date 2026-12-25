@@ -5,7 +5,9 @@ pub(crate) mod incremental;
 mod kmeans;
 pub(crate) mod maintenance;
 pub use codec::CodecTrainingOptions;
-pub use incremental::{add_from_npy, update_from_npy};
+pub use incremental::{
+    add_from_npy, add_with_centroid_growth, update_from_npy, CentroidGrowthOptions,
+};
 pub use kmeans::KMeansOptions;
 pub use maintenance::{append_centroids, compact};
 

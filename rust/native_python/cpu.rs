@@ -1,6 +1,9 @@
 use super::runtime_error;
 use crate::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
-use crate::indexing::{self, BuildDevice, CodecTrainingOptions, FrozenBuildOptions, KMeansOptions};
+use crate::indexing::{
+    self, BuildDevice, CentroidGrowthOptions, CodecTrainingOptions, FrozenBuildOptions,
+    KMeansOptions,
+};
 use crate::storage::tombstones::delete_from_index;
 use crate::storage::{
     compacted::CompactedLayout, embedding_source::NpyEmbeddingSource, npy::NpyHeader,
@@ -245,7 +248,8 @@ fn build_device(device: &str, num_threads: usize) -> PyResult<BuildDevice> {
 /// Append NPY documents using the index's existing codec.
 #[pyfunction]
 #[pyo3(signature = (embeddings_path, index_path, device="cpu", num_threads=1,
-    indexing_chunk_size=256, compression_batch_size=32768))]
+    indexing_chunk_size=256, compression_batch_size=32768, growth=None))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn add_from_npy(
     py: Python<'_>,
     embeddings_path: PathBuf,
@@ -254,6 +258,7 @@ pub(super) fn add_from_npy(
     num_threads: usize,
     indexing_chunk_size: usize,
     compression_batch_size: usize,
+    growth: Option<(usize, f64, usize)>,
 ) -> PyResult<Vec<i64>> {
     let options = FrozenBuildOptions {
         device: build_device(device, num_threads)?,
@@ -261,8 +266,22 @@ pub(super) fn add_from_npy(
         compression_batch_size,
         ..FrozenBuildOptions::default()
     };
-    py.allow_threads(move || indexing::add_from_npy(&embeddings_path, &index_path, &options))
-        .map_err(runtime_error)
+    py.allow_threads(move || match growth {
+        Some((min_outliers, max_growth_rate, max_points_per_centroid)) => {
+            indexing::add_with_centroid_growth(
+                &embeddings_path,
+                &index_path,
+                &options,
+                CentroidGrowthOptions {
+                    min_outliers,
+                    max_growth_rate,
+                    max_points_per_centroid,
+                },
+            )
+        },
+        None => indexing::add_from_npy(&embeddings_path, &index_path, &options),
+    })
+    .map_err(runtime_error)
 }
 
 /// Replace passages with NPY documents, retaining the supplied IDs.

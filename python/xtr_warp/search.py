@@ -113,48 +113,64 @@ class XTRWarp:
         self.free()
         self.device = device
         self._metadata = None
+        options = dict(
+            device=device,
+            nbits=nbits,
+            seed=seed,
+            num_partitions=num_partitions,
+            n_samples_kmeans=n_samples_kmeans,
+            kmeans_niters=kmeans_niters,
+            max_points_per_centroid=max_points_per_centroid,
+            kmeans_sample_max_bytes=(
+                kmeans_sample_max_bytes
+                if kmeans_sample_max_bytes is not None
+                else (1 << (np.dtype(np.uintp).itemsize * 8)) - 1
+            ),
+            kmeans_data_chunk_size=kmeans_data_chunk_size,
+            kmeans_centroid_chunk_size=kmeans_centroid_chunk_size,
+            codec_sample_max_tokens=codec_sample_max_tokens,
+            num_threads=sample_workers or 1,
+            indexing_chunk_size=indexing_chunk_size,
+            compression_batch_size=compression_batch_size,
+            cuda_kmeans=bool(use_triton_kmeans and device.startswith("cuda")),
+        )
         with embedding_path(embeddings_source, indexing_chunk_size) as source:
             if source is None:
                 raise ValueError("No embeddings provided")
+            durable = isinstance(embeddings_source, (str, os.PathLike))
+            source_signature = self._disk_source_signature(source) if durable else None
+            config = {"source": source_signature, "options": options}
             if metadata is not None and len(metadata) != xtr_warp_rs.embedding_count(
                 source
             ):
                 raise ValueError("Expected one metadata row per document")
-            if resume:
-                state = Path(self.index, "build_state.json")
-                if (
-                    state.is_file()
-                    and json.loads(state.read_text())["stage"] == "complete"
-                ):
+            self._prepare_index_directory(self.index, resume=resume)
+            path = Path(self.index)
+            state_path = path / "build_state.json"
+            published = False
+            if resume and state_path.is_file():
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                if state["stage"] == "complete":
                     raise ValueError(
                         "This index finished building. Restart with resume=False."
                     )
-            self._prepare_index_directory(self.index, resume=resume)
+                if state.get("configuration") != config:
+                    raise ValueError(
+                        "Resume configuration differs from the checkpoint."
+                    )
+                published = (path / "metadata.json").is_file() and not (
+                    path / ".native-build"
+                ).exists()
+
+            stage = "metadata" if published else "encoding"
+            self._write_build_state(stage, config)
             try:
-                xtr_warp_rs.build_index(
-                    embeddings_path=source,
-                    index_path=self.index,
-                    device=device,
-                    nbits=nbits,
-                    seed=seed,
-                    num_partitions=num_partitions,
-                    n_samples_kmeans=n_samples_kmeans,
-                    kmeans_niters=kmeans_niters,
-                    max_points_per_centroid=max_points_per_centroid,
-                    kmeans_sample_max_bytes=(
-                        kmeans_sample_max_bytes
-                        if kmeans_sample_max_bytes is not None
-                        else np.iinfo(np.intp).max
-                    ),
-                    kmeans_data_chunk_size=kmeans_data_chunk_size,
-                    kmeans_centroid_chunk_size=kmeans_centroid_chunk_size,
-                    codec_sample_max_tokens=codec_sample_max_tokens,
-                    num_threads=sample_workers or 1,
-                    indexing_chunk_size=indexing_chunk_size,
-                    compression_batch_size=compression_batch_size,
-                    resume=resume,
-                    cuda_kmeans=bool(use_triton_kmeans and device.startswith("cuda")),
-                )
+                if published:
+                    xtr_warp_rs.estimate_index_memory(path)
+                else:
+                    xtr_warp_rs.build_index(source, path, resume=resume, **options)
+                    stage = "metadata"
+                    self._write_build_state(stage, config)
                 if metadata is not None:
                     store = MetadataStore(self.index)
                     try:
@@ -162,9 +178,9 @@ class XTRWarp:
                     finally:
                         store.close()
             except BaseException as error:
-                self._write_build_state("failed", error=repr(error))
+                self._write_build_state(stage, config, error=repr(error))
                 raise
-            self._write_build_state("complete")
+            self._write_build_state("complete", config)
         return self
 
     @staticmethod
@@ -181,10 +197,12 @@ class XTRWarp:
             for stale in path.glob(pattern):
                 stale.unlink()
 
-    def _write_build_state(self, stage: str, *, error: str | None = None) -> None:
+    def _write_build_state(
+        self, stage: str, configuration: dict, *, error: str | None = None
+    ) -> None:
         path = Path(self.index, "build_state.json")
         temporary = path.with_suffix(".json.tmp")
-        state = {"stage": stage}
+        state = {"stage": stage, "configuration": configuration}
         if error is not None:
             state["error"] = error
         temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
@@ -289,7 +307,11 @@ class XTRWarp:
         metadata: list[dict] | None = None,
         show_progress: bool = True,
     ) -> list[int]:
-        """Append passages and return their newly allocated stable IDs."""
+        """Append passages and return their newly allocated stable IDs.
+
+        For in-memory inputs, sufficiently many outliers can grow the codebook
+        within the configured growth rate. Disk inputs use the existing codebook.
+        """
         with embedding_path(embeddings_source) as source:
             if source is None:
                 return []
@@ -299,7 +321,14 @@ class XTRWarp:
             ):
                 raise ValueError("Expected one metadata row per document")
             with self._with_reload(reload=reload):
-                new_ids = xtr_warp_rs.add_from_npy(source, self.index, device=device)
+                growth = (
+                    None
+                    if isinstance(embeddings_source, (str, os.PathLike))
+                    else (min_outliers, max_growth_rate, max_points_per_centroid)
+                )
+                new_ids = xtr_warp_rs.add_from_npy(
+                    source, self.index, device=device, growth=growth
+                )
                 if metadata is not None and new_ids:
                     store = MetadataStore(self.index)
                     try:
@@ -495,7 +524,7 @@ class XTRWarp:
     ) -> tuple[int, int, float, int, int] | None:
         """Choose search hyperparameters using index density and query length."""
         return _optimize_hyperparams(
-            metadata=self._metadata,
+            metadata=self._load_metadata(),
             top_k=top_k,
             num_query_tokens=queries_embeddings.shape[-2],
         )

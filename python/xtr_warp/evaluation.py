@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import csv
+import json
 from collections import defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.request import urlretrieve
+from zipfile import ZipFile
 
 
 def add_duplicates(queries: list[str], scores: list[list[dict]]) -> list:
@@ -43,7 +49,7 @@ def load_beir(dataset_name: str, split: str = "test") -> tuple[list, list, dict,
 
     Examples:
     --------
-    >>> from fast_plaid import evaluation
+    >>> from xtr_warp import evaluation
 
     >>> documents, queries, qrels = evaluation.load_beir(
     ...     "scifact",
@@ -57,33 +63,47 @@ def load_beir(dataset_name: str, split: str = "test") -> tuple[list, list, dict,
     300
 
     """
-    from beir import util
-    from beir.datasets.data_loader import GenericDataLoader
+    if not dataset_name or not all(
+        c.isascii() and (c.isalnum() or c in "-_") for c in dataset_name
+    ):
+        raise ValueError(f"Invalid BEIR dataset name {dataset_name!r}")
+    if not split or not all(c.isascii() and (c.isalnum() or c in "-_") for c in split):
+        raise ValueError(f"Invalid BEIR split {split!r}")
 
-    data_path = util.download_and_unzip(
-        url=f"https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{dataset_name}.zip",
-        out_dir="./evaluation_datasets/",
-    )
+    data_path = Path("evaluation_datasets") / dataset_name
+    members = ("corpus.jsonl", "queries.jsonl", f"qrels/{split}.tsv")
+    if not all((data_path / member).is_file() for member in members):
+        with TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "dataset.zip"
+            urlretrieve(
+                f"https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{dataset_name}.zip",
+                archive,
+            )
+            with ZipFile(archive) as dataset:
+                for member in members:
+                    dataset.extract(f"{dataset_name}/{member}", data_path.parent)
 
-    documents, queries, qrels = GenericDataLoader(data_folder=data_path).load(
-        split=split
-    )
+    def json_lines(name):
+        with (data_path / name).open(encoding="utf-8") as file:
+            for line in file:
+                yield json.loads(line)
 
     documents = [
-        {
-            "id": document_id,
-            "text": f"{document['title']} {document['text']}".strip()
-            if "title" in document
-            else document["text"].strip(),
-        }
-        for document_id, document in documents.items()
+        {"id": row["_id"], "text": f"{row.get('title', '')} {row['text']}".strip()}
+        for row in json_lines("corpus.jsonl")
     ]
+    all_queries = {row["_id"]: row["text"] for row in json_lines("queries.jsonl")}
+    labels = defaultdict(dict)
+    with (data_path / members[-1]).open(encoding="utf-8", newline="") as file:
+        rows = csv.reader(file, delimiter="\t")
+        next(rows)
+        for query_id, passage_id, relevance in rows:
+            labels[query_id][passage_id] = int(relevance)
 
-    qrels = {
-        queries[query_id]: query_documents
-        for query_id, query_documents in qrels.items()
+    queries = {
+        query_id: text for query_id, text in all_queries.items() if query_id in labels
     }
-
+    qrels = {queries[query_id]: relevant for query_id, relevant in labels.items()}
     documents_ids = {index: document["id"] for index, document in enumerate(documents)}
 
     return documents, queries, qrels, documents_ids
@@ -110,7 +130,7 @@ def evaluate(
 
     Examples:
     --------
-    >>> from fast_plaid import evaluation
+    >>> from xtr_warp import evaluation
 
     >>> scores = [
     ...     [{"id": "1", "score": 0.9}, {"id": "2", "score": 0.8}],

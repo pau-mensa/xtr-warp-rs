@@ -2,8 +2,11 @@ import os
 import shutil
 
 import numpy as np
-import torch
 from xtr_warp.search import XTRWarp
+
+
+def randn(*shape):
+    return np.random.standard_normal(shape).astype(np.float32)
 
 
 def test():
@@ -14,9 +17,9 @@ def test():
         shutil.rmtree(index_name)
     index = XTRWarp(index=index_name)
 
-    documents_embeddings = [torch.randn(300, 128, device="cpu") for _ in range(100)]
+    documents_embeddings = [randn(300, 128) for _ in range(100)]
 
-    queries_embeddings = torch.randn(10, 30, 128, device="cpu")
+    queries_embeddings = randn(10, 30, 128)
     index.create(
         embeddings_source=documents_embeddings,
         kmeans_niters=4,
@@ -47,9 +50,9 @@ def test():
 
 def test_int8_is_default_and_can_be_disabled(monkeypatch, tmp_path):
     """Unset uses int8 scoring, while XTR_WARP_INT8=0 selects f32 scoring."""
-    torch.manual_seed(42)
-    documents_embeddings = [torch.randn(32, 128) for _ in range(32)]
-    queries_embeddings = torch.randn(3, 16, 128)
+    np.random.seed(42)
+    documents_embeddings = [randn(32, 128) for _ in range(32)]
+    queries_embeddings = randn(3, 16, 128)
 
     index = XTRWarp(index=str(tmp_path / "int8_default_index"))
     index.create(
@@ -93,25 +96,25 @@ def test_embeddings_from_path():
     os.makedirs(emb_dir, exist_ok=True)
 
     # Create 100 documents and split into two files (50 each)
-    documents_embeddings = [torch.randn(300, 128, device="cpu") for _ in range(100)]
+    documents_embeddings = [randn(300, 128) for _ in range(100)]
 
     # Split 1: first 50 documents
     split1_docs = documents_embeddings[:50]
-    split1_data = torch.cat(split1_docs, dim=0).numpy()
+    split1_data = np.concatenate(split1_docs)
     split1_doclens = np.array([doc.shape[0] for doc in split1_docs])
     np.save(os.path.join(emb_dir, "emb_0.npy"), split1_data)
     np.save(os.path.join(emb_dir, "emb_0.doclens.npy"), split1_doclens)
 
     # Split 2: last 50 documents
     split2_docs = documents_embeddings[50:]
-    split2_data = torch.cat(split2_docs, dim=0).numpy()
+    split2_data = np.concatenate(split2_docs)
     split2_doclens = np.array([doc.shape[0] for doc in split2_docs])
     np.save(os.path.join(emb_dir, "emb_1.npy"), split2_data)
     np.save(os.path.join(emb_dir, "emb_1.doclens.npy"), split2_doclens)
 
     index = XTRWarp(index=index_name)
 
-    queries_embeddings = torch.randn(10, 30, 128, device="cpu")
+    queries_embeddings = randn(10, 30, 128)
     index.create(
         embeddings_source=emb_dir,
         kmeans_niters=4,
@@ -150,8 +153,8 @@ def test_nprobe_and_bound_larger_than_num_centroids():
     index = XTRWarp(index=index_name)
 
     # Small corpus → few centroids (well under 1000)
-    documents_embeddings = [torch.randn(50, 128, device="cpu") for _ in range(20)]
-    queries_embeddings = torch.randn(2, 10, 128, device="cpu")
+    documents_embeddings = [randn(50, 128) for _ in range(20)]
+    queries_embeddings = randn(2, 10, 128)
 
     index.create(
         embeddings_source=documents_embeddings,
@@ -189,8 +192,8 @@ def test_subset_with_nonexistent_pids():
         shutil.rmtree(index_name)
     index = XTRWarp(index=index_name)
 
-    documents_embeddings = [torch.randn(50, 128, device="cpu") for _ in range(20)]
-    queries_embeddings = torch.randn(2, 10, 128, device="cpu")
+    documents_embeddings = [randn(50, 128) for _ in range(20)]
+    queries_embeddings = randn(2, 10, 128)
 
     index.create(
         embeddings_source=documents_embeddings,
@@ -233,8 +236,8 @@ def test_max_candidates_does_not_discard_top_results():
     index = XTRWarp(index=index_name)
 
     n_docs = 500
-    documents_embeddings = [torch.randn(50, 128, device="cpu") for _ in range(n_docs)]
-    queries_embeddings = torch.randn(5, 20, 128, device="cpu")
+    documents_embeddings = [randn(50, 128) for _ in range(n_docs)]
+    queries_embeddings = randn(5, 20, 128)
 
     index.create(
         embeddings_source=documents_embeddings,
