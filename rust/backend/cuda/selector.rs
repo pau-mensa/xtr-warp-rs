@@ -1,0 +1,507 @@
+//! CUDA centroid selection with device-owned score and prefix buffers.
+
+use super::{dense::launch_dense, CudaCentroidIndex, CudaRuntime, DenseKernel};
+use anyhow::{ensure, Context, Result};
+use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Function, Module, Stream};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+const TILE: u32 = 256;
+const FINISH_BLOCK: u32 = 128;
+const INITIAL_PREFIX: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+pub struct SelectionOptions {
+    pub bound: usize,
+    pub nprobe: usize,
+    pub t_prime: i64,
+    pub threshold: f32,
+}
+
+pub struct CudaPostingSizes(DeviceBuffer<i64>);
+
+/// Output uses token-major probe order and one missing similarity per token.
+#[derive(Debug, PartialEq)]
+pub struct CentroidSelection {
+    pub ids: Vec<i32>,
+    pub scores: Vec<f32>,
+    pub valid: Vec<u8>,
+    pub missing_similarity: Vec<f32>,
+}
+
+#[derive(Clone)]
+pub(super) struct SelectionKernels {
+    tiles: Function,
+    merge: Function,
+    finish: Function,
+}
+
+impl SelectionKernels {
+    pub(super) fn load(module: &Arc<Module>) -> Result<Self> {
+        Ok(Self {
+            tiles: module.load_function("xtr_sort_centroid_tiles")?,
+            merge: module.load_function("xtr_merge_centroid_prefixes")?,
+            finish: module.load_function("xtr_finish_native_selection")?,
+        })
+    }
+}
+
+/// Shape for one level of token-local, sorted centroid runs.
+#[derive(Clone, Copy)]
+struct Runs {
+    count: u32,
+    width: u32,
+}
+
+impl Runs {
+    fn next(self, prefix: u32) -> Self {
+        Self {
+            count: self.count.div_ceil(2),
+            width: self.width.saturating_mul(2).min(prefix),
+        }
+    }
+
+    fn len(self, tokens: u32) -> Result<usize> {
+        (tokens as usize)
+            .checked_mul(self.count as usize)
+            .and_then(|n| n.checked_mul(self.width as usize))
+            .context("Centroid prefix storage size overflow")
+    }
+}
+
+struct DeviceSelection {
+    ids: DeviceBuffer<i32>,
+    scores: DeviceBuffer<f32>,
+    valid: DeviceBuffer<u8>,
+    mse: DeviceBuffer<f32>,
+}
+
+impl DeviceSelection {
+    fn new(stream: &Arc<Stream>, tokens: u32, nprobe: u32) -> Result<Self> {
+        let probes = (tokens as usize)
+            .checked_mul(nprobe as usize)
+            .context("Probe count overflow")?;
+        // SAFETY: the finish kernel writes every element on this stream
+        // before any consumer or readback runs.
+        unsafe {
+            Ok(Self {
+                ids: DeviceBuffer::uninitialized_async(stream, probes)?,
+                scores: DeviceBuffer::uninitialized_async(stream, probes)?,
+                valid: DeviceBuffer::uninitialized_async(stream, probes)?,
+                mse: DeviceBuffer::uninitialized_async(stream, tokens as usize)?,
+            })
+        }
+    }
+
+    fn read(&self, stream: &Stream) -> Result<CentroidSelection> {
+        Ok(CentroidSelection {
+            ids: self.ids.to_host_vec(stream)?,
+            scores: self.scores.to_host_vec(stream)?,
+            valid: self.valid.to_host_vec(stream)?,
+            missing_similarity: self.mse.to_host_vec(stream)?,
+        })
+    }
+}
+
+impl CudaRuntime {
+    pub fn upload_posting_sizes(&mut self, values: &[i64]) -> Result<CudaPostingSizes> {
+        i32::try_from(values.len()).context("Centroid count exceeds selected ID ABI")?;
+        values.iter().try_fold(0i64, |sum, &size| {
+            ensure!(size >= 0, "Negative posting size");
+            sum.checked_add(size).context("Posting count overflow")
+        })?;
+        Ok(CudaPostingSizes(DeviceBuffer::from_host(
+            &self.compute_stream,
+            values,
+        )?))
+    }
+
+    /// Score and select on one stream. Only the selected probes and missing
+    /// similarities cross back to the host.
+    pub fn select_centroids(
+        &mut self,
+        index: &CudaCentroidIndex,
+        sizes: &CudaPostingSizes,
+        queries: &[f32],
+        variant: DenseKernel,
+        options: SelectionOptions,
+    ) -> Result<CentroidSelection> {
+        ensure!(
+            sizes.0.len() == index.count && queries.len() % index.dim == 0,
+            "Centroid or query shape mismatch"
+        );
+        ensure!(
+            options.nprobe <= options.bound && options.bound <= index.count,
+            "Invalid centroid selection limits"
+        );
+        ensure!(
+            sizes.0.storage().context().as_ref() == self.context.as_ref()
+                && index.centroids.storage().context().as_ref() == self.context.as_ref(),
+            "Centroid selection inputs belong to a different CUDA context"
+        );
+        let rows = queries.len() / index.dim;
+        if rows == 0 || options.bound == 0 {
+            return Ok(CentroidSelection {
+                ids: Vec::new(),
+                scores: Vec::new(),
+                valid: Vec::new(),
+                missing_similarity: vec![0.0; rows],
+            });
+        }
+
+        let tokens = u32::try_from(rows)?;
+        let centroids = u32::try_from(index.count)?;
+        let dim = u32::try_from(index.dim)?;
+        let limits = self.context.launch_limits()?.max_grid_dim();
+        let dense_grid = variant.grid(tokens, centroids, limits)?;
+        let prefix = u32::try_from(options.bound.min(options.nprobe.max(INITIAL_PREFIX)))?;
+        let initial = Runs {
+            count: centroids.div_ceil(TILE),
+            width: prefix.min(TILE),
+        };
+        let tile_grid = initial
+            .count
+            .checked_mul(tokens)
+            .context("Centroid tile count overflow")?;
+        ensure!(
+            tile_grid <= limits.0 && tokens <= limits.0,
+            "Centroid selection exceeds CUDA grid limits"
+        );
+
+        let mask: Vec<u8> = queries
+            .chunks_exact(index.dim)
+            .map(|row| u8::from(row.iter().any(|&value| value != 0.0)))
+            .collect();
+        let stream = &self.compute_stream;
+        let mask = DeviceBuffer::from_host(stream, &mask)?;
+        let queries = DeviceBuffer::from_host(stream, queries)?;
+        let dense_len = rows
+            .checked_mul(index.count)
+            .context("Dense score size overflow")?;
+        // SAFETY: GEMM fills the complete score matrix on this stream.
+        let dense = unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, dense_len)? };
+        // A later level can be wider than its predecessor when an odd run
+        // needs padding. Size each ping-pong buffer for every level that uses it.
+        let mut capacity = [0; 2];
+        let mut runs = initial;
+        let mut slot = 0;
+        loop {
+            capacity[slot] = capacity[slot].max(runs.len(tokens)?);
+            if runs.count == 1 {
+                break;
+            }
+            runs = runs.next(prefix);
+            slot ^= 1;
+        }
+        // SAFETY: each pass initializes its entire logical run layout, and
+        // the next same-stream pass reads only that layout.
+        let first = unsafe { DeviceBuffer::<i64>::uninitialized_async(stream, capacity[0])? };
+        let second = unsafe { DeviceBuffer::<i64>::uninitialized_async(stream, capacity[1])? };
+        let output = DeviceSelection::new(stream, tokens, u32::try_from(options.nprobe)?)?;
+
+        let function = self.dense.get(variant);
+        let result = (|| {
+            // SAFETY: all buffers are correctly sized, disjoint, and live on
+            // this runtime's context and stream through the final readback.
+            unsafe {
+                launch_dense(
+                    function,
+                    stream,
+                    dense_grid,
+                    queries.cu_deviceptr(),
+                    index.centroids.cu_deviceptr(),
+                    dense.cu_deviceptr(),
+                    tokens,
+                    centroids,
+                    dim,
+                )?;
+            }
+            self.selection
+                .sort_tiles(stream, &dense, &first, centroids, initial, tile_grid)?;
+            let mut active = &first;
+            let mut scratch = &second;
+            let mut runs = initial;
+            while runs.count > 1 {
+                let next = runs.next(prefix);
+                self.selection
+                    .merge_runs(stream, active, scratch, tokens, runs, next, limits.0)?;
+                std::mem::swap(&mut active, &mut scratch);
+                runs = next;
+            }
+            // One partial tile can contain fewer than 256 centroids. Its
+            // retained run already has the requested prefix length.
+            debug_assert_eq!(runs.width, prefix);
+            self.selection.finish(
+                stream, &dense, active, sizes, &mask, &output, centroids, prefix, options,
+            )?;
+            output.read(stream)
+        })();
+        if result.is_err() && stream.synchronize().is_err() {
+            std::mem::forget((
+                mask,
+                queries,
+                dense,
+                first,
+                second,
+                output,
+                index.centroids.storage().clone(),
+                sizes.0.storage().clone(),
+                function.clone(),
+                self.selection.clone(),
+                stream.clone(),
+            ));
+        }
+        result
+    }
+}
+
+impl SelectionKernels {
+    fn sort_tiles(
+        &self,
+        stream: &Stream,
+        scores: &DeviceBuffer<f32>,
+        keys: &DeviceBuffer<i64>,
+        mut centroids: u32,
+        runs: Runs,
+        grid: u32,
+    ) -> Result<()> {
+        let mut scores = scores.cu_deviceptr();
+        let mut keys = keys.cu_deviceptr();
+        let Runs {
+            count: mut tiles,
+            width: mut keep,
+        } = runs;
+        let mut args = [
+            arg(&mut scores),
+            arg(&mut keys),
+            arg(&mut centroids),
+            arg(&mut tiles),
+            arg(&mut keep),
+        ];
+        // SAFETY: the caller allocated a score row and an output run per tile.
+        unsafe {
+            launch_kernel_on_stream(
+                &self.tiles,
+                (grid, 1, 1),
+                (TILE, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+        .context("Sorting centroid tiles")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_runs(
+        &self,
+        stream: &Stream,
+        input: &DeviceBuffer<i64>,
+        output: &DeviceBuffer<i64>,
+        tokens: u32,
+        runs: Runs,
+        next: Runs,
+        max_grid: u32,
+    ) -> Result<()> {
+        let len = runs.len(tokens)?;
+        let grid = u32::try_from(len.div_ceil(TILE as usize))?;
+        ensure!(
+            grid <= max_grid,
+            "Centroid prefix merge exceeds CUDA grid limits"
+        );
+        let mut input = input.cu_deviceptr();
+        let mut output = output.cu_deviceptr();
+        let mut len = u64::try_from(len)?;
+        let Runs {
+            count: mut runs,
+            mut width,
+        } = runs;
+        let mut keep = next.width;
+        let mut args = [
+            arg(&mut input),
+            arg(&mut output),
+            arg(&mut len),
+            arg(&mut runs),
+            arg(&mut width),
+            arg(&mut keep),
+        ];
+        // SAFETY: the caller keeps two distinct buffers sized for the input
+        // and output runs. Each key gets a unique output rank or is discarded.
+        unsafe {
+            launch_kernel_on_stream(
+                &self.merge,
+                (grid, 1, 1),
+                (TILE, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+        .context("Merging centroid prefixes")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        stream: &Stream,
+        dense: &DeviceBuffer<f32>,
+        keys: &DeviceBuffer<i64>,
+        sizes: &CudaPostingSizes,
+        mask: &DeviceBuffer<u8>,
+        output: &DeviceSelection,
+        mut centroids: u32,
+        mut prefix: u32,
+        options: SelectionOptions,
+    ) -> Result<()> {
+        let tokens = u32::try_from(mask.len())?;
+        let mut dense = dense.cu_deviceptr();
+        let mut keys = keys.cu_deviceptr();
+        let mut sizes = sizes.0.cu_deviceptr();
+        let mut mask = mask.cu_deviceptr();
+        let mut ids = output.ids.cu_deviceptr();
+        let mut scores = output.scores.cu_deviceptr();
+        let mut valid = output.valid.cu_deviceptr();
+        let mut mse = output.mse.cu_deviceptr();
+        let mut bound = u32::try_from(options.bound)?;
+        let mut nprobe = u32::try_from(options.nprobe)?;
+        let mut target = options.t_prime;
+        let mut threshold = options.threshold;
+        let mut args = [
+            arg(&mut dense),
+            arg(&mut keys),
+            arg(&mut sizes),
+            arg(&mut mask),
+            arg(&mut ids),
+            arg(&mut scores),
+            arg(&mut valid),
+            arg(&mut mse),
+            arg(&mut centroids),
+            arg(&mut bound),
+            arg(&mut prefix),
+            arg(&mut nprobe),
+            arg(&mut target),
+            arg(&mut threshold),
+        ];
+        // SAFETY: every token has one complete prefix and accesses only its
+        // score row and output segment. The size table covers all centroid IDs.
+        unsafe {
+            launch_kernel_on_stream(
+                &self.finish,
+                (tokens, 1, 1),
+                (FINISH_BLOCK, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+        .context("Selecting probes and missing similarities")
+    }
+}
+
+fn arg<T>(value: &mut T) -> *mut c_void {
+    std::ptr::from_mut(value).cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
+    fn native_selection_matches_stable_reference() -> Result<()> {
+        let mut runtime = CudaRuntime::new(0)?;
+        let dim = 8;
+        let mut queries = vec![0.0; 5 * dim];
+        for token in 0..3 {
+            queries[token * dim + token] = 1.0;
+        }
+        queries[4 * dim] = f32::NAN;
+        for count in [1, 257, 513, 1025] {
+            let mut centroids = vec![0.0; count * dim];
+            let mut sizes = vec![0; count];
+            for i in 0..count {
+                centroids[i * dim] = -(i as f32) / 1024.0;
+                centroids[i * dim + 1] = (i % 5) as f32;
+                centroids[i * dim + 2] = -2.0;
+                sizes[i] = if i % 7 == 0 { 0 } else { (i % 17) as i64 };
+            }
+            let index = runtime.upload_centroids(&centroids, dim)?;
+            let device_sizes = runtime.upload_posting_sizes(&sizes)?;
+            for (bound, nprobe) in [
+                (0, 0),
+                (1, 0),
+                (count.min(195), count.min(4)),
+                (count, count.min(130)),
+                (count, count),
+            ] {
+                for target in [0, 1, 333, 3000, i64::MAX] {
+                    let actual = runtime.select_centroids(
+                        &index,
+                        &device_sizes,
+                        &queries,
+                        DenseKernel::Tile32x64,
+                        SelectionOptions {
+                            bound,
+                            nprobe,
+                            t_prime: target,
+                            threshold: -1.0,
+                        },
+                    )?;
+                    let expected = reference(&centroids, &sizes, dim, bound, nprobe, target);
+                    assert_eq!(
+                        actual, expected,
+                        "centroids {count}, bound {bound}, nprobe {nprobe}, target {target}"
+                    );
+                }
+            }
+        }
+        assert!(runtime.upload_posting_sizes(&[-1]).is_err());
+        assert!(runtime.upload_posting_sizes(&[i64::MAX, 1]).is_err());
+        Ok(())
+    }
+
+    fn reference(
+        centroids: &[f32],
+        sizes: &[i64],
+        dim: usize,
+        bound: usize,
+        nprobe: usize,
+        target: i64,
+    ) -> CentroidSelection {
+        let mut result = CentroidSelection {
+            ids: vec![0; 5 * nprobe],
+            scores: vec![0.0; 5 * nprobe],
+            valid: vec![0; 5 * nprobe],
+            missing_similarity: vec![0.0; 5],
+        };
+        if bound == 0 {
+            return result;
+        }
+        // The first two inputs select one coordinate each. Tokens 2 to 4
+        // are below threshold, all zeros, and nonfinite, respectively.
+        for token in 0..2 {
+            let score = |i: usize| centroids[i * dim + token];
+            let mut order: Vec<_> = (0..sizes.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                score(b).partial_cmp(&score(a)).unwrap().then(a.cmp(&b))
+            });
+            let mut cumulative = 0;
+            let missing = order[..bound]
+                .iter()
+                .copied()
+                .find(|&id| {
+                    cumulative += sizes[id];
+                    cumulative >= target
+                })
+                .unwrap_or(order[bound - 1]);
+            result.missing_similarity[token] = score(missing);
+            for (i, &id) in order[..nprobe].iter().enumerate() {
+                let pos = token * nprobe + i;
+                result.ids[pos] = id as i32;
+                result.scores[pos] = score(id);
+                result.valid[pos] = 1;
+            }
+        }
+        result
+    }
+}

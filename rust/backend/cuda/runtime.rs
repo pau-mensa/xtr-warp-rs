@@ -1,5 +1,6 @@
 use super::dense::DenseKernels;
 use super::residual::ScoringKernels;
+use super::selector::SelectionKernels;
 use anyhow::{ensure, Context as _, Result};
 use cuda_core::{launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function, Module};
 use std::ffi::c_void;
@@ -39,6 +40,7 @@ pub struct CudaRuntime {
     decode_4bit: Function,
     pub(super) scoring: ScoringKernels,
     pub(super) dense: DenseKernels,
+    pub(super) selection: SelectionKernels,
 }
 
 impl CudaRuntime {
@@ -52,6 +54,8 @@ impl CudaRuntime {
             .context("Resolving 4-bit decode kernel")?;
         let scoring = ScoringKernels::load(&module).context("Resolving packed scoring kernels")?;
         let dense = DenseKernels::load(&module).context("Resolving dense centroid kernels")?;
+        let selection =
+            SelectionKernels::load(&module).context("Resolving centroid selection kernels")?;
         let compute_stream = context.new_stream()?;
         let copy_stream = context.new_stream()?;
         Ok(Self {
@@ -62,6 +66,7 @@ impl CudaRuntime {
             decode_4bit,
             scoring,
             dense,
+            selection,
         })
     }
 

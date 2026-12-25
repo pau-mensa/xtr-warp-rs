@@ -36,6 +36,38 @@ class DenseTests(unittest.TestCase):
                 empty, _ = scorer.score(queries[:0], variant)
                 self.assertEqual(empty.shape, (0, len(centroids)))
 
+    @unittest.skipUnless(
+        os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1", "requires GPU"
+    )
+    def test_selects_probes_and_missing_similarity(self):
+        rng = np.random.default_rng(42)
+        centroids = rng.integers(-32, 32, (1025, 96)).astype(np.float32)
+        queries = rng.integers(-32, 32, (5, 96)).astype(np.float32)
+        queries[-1] = 0
+        sizes = np.arange(len(centroids), dtype=np.int64) % 17
+        scorer = DenseScorer(centroids)
+        dense = queries @ centroids.T
+        order = np.argsort(-dense[:-1], axis=1, kind="stable")
+        for bound, nprobe, target in [(1, 0, 0), (259, 4, 1400), (997, 769, 4000)]:
+            ids, scores, valid, mse = scorer.select(
+                queries, sizes, bound, nprobe, target, -1.0
+            )
+            expected = order[:, :nprobe]
+            np.testing.assert_array_equal(ids.reshape(5, nprobe)[:-1], expected)
+            np.testing.assert_array_equal(
+                scores.reshape(5, nprobe)[:-1],
+                np.take_along_axis(dense[:-1], expected, axis=1),
+            )
+            reached = (np.cumsum(sizes[order[:, :bound]], axis=1) < target).sum(axis=1)
+            ranks = np.minimum(reached, bound - 1)
+            np.testing.assert_array_equal(
+                mse[:-1], dense[np.arange(4), order[np.arange(4), ranks]]
+            )
+            np.testing.assert_array_equal(
+                valid.reshape(5, nprobe).sum(axis=1), [nprobe] * 4 + [0]
+            )
+            self.assertEqual(mse[-1], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

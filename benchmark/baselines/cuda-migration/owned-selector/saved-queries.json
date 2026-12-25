@@ -1,0 +1,88 @@
+{
+  "parent": "584b00e",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "scope": "Host NumPy inputs, including repeated size upload, CUDA dense scoring and selection and probe readback",
+  "reference": "Stable descending rank of identical native FP32 scores, with lower centroid ID on ties",
+  "runs": [
+    {
+      "dataset": "quora",
+      "tokens": 256,
+      "active": 256,
+      "centroids": 32768,
+      "dim": 96,
+      "bound": 128,
+      "nprobe": 4,
+      "t_prime": 8000,
+      "retries": 0,
+      "exact": true,
+      "median_wall_ms": 0.7805989999951635,
+      "wall_ms": [
+        0.9294960000261199,
+        0.7852389999811749,
+        0.7086159999971642,
+        0.7175360000246656,
+        0.7805989999951635
+      ]
+    },
+    {
+      "dataset": "quora",
+      "tokens": 256,
+      "active": 256,
+      "centroids": 32768,
+      "dim": 96,
+      "bound": 1638,
+      "nprobe": 4,
+      "t_prime": 15000,
+      "retries": 0,
+      "exact": true,
+      "median_wall_ms": 0.7924899999807167,
+      "wall_ms": [
+        0.7986510000250746,
+        0.7924899999807167,
+        0.7860590000063894,
+        0.7896399999935966,
+        0.8247510000387592
+      ]
+    },
+    {
+      "dataset": "lotte_lifestyle_dev_search",
+      "tokens": 256,
+      "active": 256,
+      "centroids": 65536,
+      "dim": 128,
+      "bound": 128,
+      "nprobe": 4,
+      "t_prime": 8000,
+      "retries": 0,
+      "exact": true,
+      "median_wall_ms": 1.552347999961512,
+      "wall_ms": [
+        1.5393069999731779,
+        1.7786699999646771,
+        1.552347999961512,
+        1.7701190000138922,
+        1.3886790000015026
+      ]
+    },
+    {
+      "dataset": "lotte_lifestyle_dev_search",
+      "tokens": 256,
+      "active": 256,
+      "centroids": 65536,
+      "dim": 128,
+      "bound": 3276,
+      "nprobe": 4,
+      "t_prime": 15000,
+      "retries": 0,
+      "exact": true,
+      "median_wall_ms": 1.438661999998203,
+      "wall_ms": [
+        1.4106900000001588,
+        2.3666380000122444,
+        1.415441999995437,
+        1.438661999998203,
+        1.6803940000045259
+      ]
+    }
+  ]
+}

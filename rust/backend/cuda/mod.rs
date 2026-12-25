@@ -4,8 +4,6 @@ mod assignment;
 mod dense;
 mod encoding;
 pub(crate) mod kmeans;
-mod residual;
-mod runtime;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
@@ -22,9 +20,13 @@ pub(crate) mod legacy_runtime;
 pub(crate) mod legacy_selector;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy_transfer;
+mod residual;
+mod runtime;
+mod selector;
 
 pub use assignment::CudaCentroidAssigner;
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};
 pub use encoding::CudaResidualEncoder;
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
 pub use runtime::{cuda_device_count, CudaRuntime};
+pub use selector::{CentroidSelection, CudaPostingSizes, SelectionOptions};

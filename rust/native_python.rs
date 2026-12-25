@@ -55,6 +55,14 @@ struct DenseScorer {
 }
 
 #[cfg(feature = "cuda")]
+type ProbeArrays = (
+    Py<PyArray1<i32>>,
+    Py<PyArray1<f32>>,
+    Py<PyArray1<u8>>,
+    Py<PyArray1<f32>>,
+);
+
+#[cfg(feature = "cuda")]
 #[pymethods]
 impl DenseScorer {
     #[new]
@@ -133,6 +141,48 @@ impl DenseScorer {
         Ok((
             PyArray2::from_owned_array(py, scores).unbind(),
             result.kernel_ms,
+        ))
+    }
+
+    /// Return flat IDs, scores, validity and one missing similarity per token.
+    #[pyo3(signature = (queries, sizes, bound, nprobe, t_prime, threshold = 0.4))]
+    fn select(
+        &mut self,
+        py: Python<'_>,
+        queries: PyReadonlyArray2<'_, f32>,
+        sizes: PyReadonlyArray1<'_, i64>,
+        bound: usize,
+        nprobe: usize,
+        t_prime: i64,
+        threshold: f32,
+    ) -> PyResult<ProbeArrays> {
+        if queries.shape()[1] != self.dim || sizes.len() != self.count {
+            return Err(PyValueError::new_err("Centroid or query shape mismatch"));
+        }
+        let sizes = self
+            .runtime
+            .upload_posting_sizes(sizes.as_slice()?)
+            .map_err(runtime_error)?;
+        let result = self
+            .runtime
+            .select_centroids(
+                &self.index,
+                &sizes,
+                queries.as_slice()?,
+                cuda::DenseKernel::Tile32x64,
+                cuda::SelectionOptions {
+                    bound,
+                    nprobe,
+                    t_prime,
+                    threshold,
+                },
+            )
+            .map_err(runtime_error)?;
+        Ok((
+            PyArray1::from_vec(py, result.ids).unbind(),
+            PyArray1::from_vec(py, result.scores).unbind(),
+            PyArray1::from_vec(py, result.valid).unbind(),
+            PyArray1::from_vec(py, result.missing_similarity).unbind(),
         ))
     }
 }

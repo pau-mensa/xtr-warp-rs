@@ -8,6 +8,7 @@ mod assignment;
 mod dense;
 mod encoding;
 mod merger;
+mod native_selector;
 mod residual;
 mod selector;
 

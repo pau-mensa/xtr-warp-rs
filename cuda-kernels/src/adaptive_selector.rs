@@ -5,7 +5,7 @@ use cuda_device::{SharedArray, kernel, thread};
 const BLOCK_SIZE: usize = 128;
 
 #[inline(always)]
-fn score_order(score: f32) -> i32 {
+pub(super) fn score_order(score: f32) -> i32 {
     if score.is_nan() {
         return i32::MAX;
     }
@@ -29,7 +29,7 @@ fn decode_score(order: i32) -> f32 {
 }
 
 #[inline(always)]
-fn key_score(key: i64) -> f32 {
+pub(super) fn key_score(key: i64) -> f32 {
     decode_score((key >> 32) as i32)
 }
 
@@ -54,8 +54,8 @@ pub unsafe fn xtr_centroid_rank_keys(
 // score bits avoids sorting the full row. Within a tied score group the MSE
 // is identical for every ordering, so centroid ID bits are unnecessary here.
 #[inline(always)]
-unsafe fn weighted_rank(
-    keys: *const i64,
+pub(super) unsafe fn weighted_rank<const RAW_SCORES: bool>(
+    scores: *const u8,
     sizes: *const i64,
     centroids: usize,
     mut ranks: u32,
@@ -74,7 +74,12 @@ unsafe fn weighted_rank(
         let mut size = 0i64;
         let mut centroid = tid;
         while centroid < centroids {
-            let order = (unsafe { *keys.add(centroid) } >> 32) as u32 ^ 0x8000_0000;
+            let order = if RAW_SCORES {
+                score_order(unsafe { *scores.cast::<f32>().add(centroid) })
+            } else {
+                (unsafe { *scores.cast::<i64>().add(centroid) } >> 32) as i32
+            } as u32
+                ^ 0x8000_0000;
             if order & mask == upper {
                 count += 1;
                 size += unsafe { *sizes.add(centroid) };
@@ -189,8 +194,8 @@ pub unsafe fn xtr_select_prefix(
     // or dynamic allocation is required. All lanes select the same radix path.
     thread::sync_threads();
     let mse = unsafe {
-        weighted_rank(
-            all_keys.add(token * centroids as usize),
+        weighted_rank::<false>(
+            all_keys.add(token * centroids as usize).cast(),
             sizes,
             centroids as usize,
             bound,

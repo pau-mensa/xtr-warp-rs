@@ -22,6 +22,11 @@ A CPU-only wheel can also be built on a host without CUDA development tools.
 maturin build --manifest-path cuda-probe/Cargo.toml --release --locked --no-default-features --strip --out /tmp/xtr-probe-cpu-wheels
 ```
 
+On CUDA, `DenseScorer.select(queries, sizes, bound, nprobe, t_prime)`
+keeps the dense score matrix and centroid prefixes on the GPU. It returns
+token-major centroid IDs, probe scores, validity and missing similarities.
+Tied scores use ascending centroid ID.
+
 `CpuSearcher` reads an existing compacted index into owned native buffers.
 It accepts contiguous FP32 NumPy arrays and CPU DLPack producers of shape `[tokens, dim]` or
 `[batch, padded_tokens, dim]` and returns one list of (PID, score) pairs

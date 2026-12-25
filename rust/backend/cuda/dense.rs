@@ -58,9 +58,9 @@ impl DenseKernels {
 
 /// The centroids remain row-major in GPU memory across score requests.
 pub struct CudaCentroidIndex {
-    centroids: DeviceBuffer<f32>,
-    dim: usize,
-    count: usize,
+    pub(super) centroids: DeviceBuffer<f32>,
+    pub(super) dim: usize,
+    pub(super) count: usize,
 }
 
 pub struct DenseScores {
