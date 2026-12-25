@@ -117,20 +117,24 @@ impl CudaIndex {
                     input.to_mut()[i * width..(i + 1) * width].fill(0.0);
                 }
             }
-            self.visit_scored_queries(
+            self.visit_score_blocks(
                 &input,
                 tokens,
                 selection,
                 options.max_rows_per_query,
-                |query| {
+                true,
+                |query, complete_tokens| {
                     let filter = subset_for(output.len());
-                    output.push(reducer.finish(
+                    if let Some(result) = reducer.reduce(
                         query,
+                        complete_tokens,
                         selection.nprobe,
                         options,
                         filter,
                         &self.deleted,
-                    ));
+                    ) {
+                        output.push(result);
+                    }
                 },
             )?;
         }
@@ -147,22 +151,25 @@ impl CudaIndex {
 struct HostReducer {
     token_maxima: HashMap<i64, f32>,
     document_deltas: HashMap<i64, f32>,
+    baseline: f32,
+    complete_tokens: usize,
 }
 
 impl HostReducer {
-    fn finish(
+    fn reduce(
         &mut self,
         query: ScoredPostingQuery,
+        complete_tokens: usize,
         nprobe: usize,
         options: &CudaSearchOptions,
         subset: Option<&HashSet<i64>>,
         deleted: &HashSet<i64>,
-    ) -> CpuSearchResult {
-        self.document_deltas.clear();
-        let mut baseline = 0.0f32;
-        for (token, &mse) in query.missing_similarity.iter().enumerate() {
-            baseline += mse;
-            self.token_maxima.clear();
+    ) -> Option<CpuSearchResult> {
+        let tokens = query.missing_similarity.len();
+        // The last token in a window can continue in the next window.
+        // Keep only that token's unfinished maxima between callbacks.
+        for token in self.complete_tokens..complete_tokens.saturating_add(1).min(tokens) {
+            let mse = query.missing_similarity[token];
             let start = query.cell_offsets[token * nprobe] as usize;
             let end = query.cell_offsets[(token + 1) * nprobe] as usize;
             for (&pid, &score) in query.pids[start..end].iter().zip(&query.scores[start..end]) {
@@ -176,18 +183,31 @@ impl HostReducer {
                         .or_insert(delta);
                 }
             }
+            if token == complete_tokens {
+                break;
+            }
+            self.baseline += mse;
             for (&pid, &delta) in &self.token_maxima {
                 *self.document_deltas.entry(pid).or_default() += delta;
             }
+            self.token_maxima.clear();
         }
-        finish_ranked(
+        self.complete_tokens = complete_tokens;
+        if complete_tokens < tokens {
+            return None;
+        }
+        let result = finish_ranked(
             self.document_deltas
                 .iter()
-                .map(|(&pid, &delta)| (pid, baseline + delta)),
+                .map(|(&pid, &delta)| (pid, self.baseline + delta)),
             options.k,
             options.max_candidates,
             deleted,
-        )
+        );
+        self.baseline = 0.0;
+        self.complete_tokens = 0;
+        self.document_deltas.clear();
+        Some(result)
     }
 }
 
@@ -200,22 +220,25 @@ mod tests {
         let mut reducer = HostReducer::default();
         let big = 1i64 << 40;
         let reduce = |reducer: &mut HostReducer, subset: Option<&HashSet<i64>>| {
-            reducer.finish(
-                ScoredPostingQuery {
-                    pids: vec![big, 3, 3, -1, 7, big, 7],
-                    scores: vec![0.0, 0.5, 0.75, 4.0, 0.25, 1.0, f32::NAN],
-                    cell_offsets: vec![0, 2, 4, 5, 7],
-                    missing_similarity: vec![0.25, 0.5],
-                },
-                2,
-                &CudaSearchOptions {
-                    k: 3,
-                    max_candidates: 3,
-                    ..CudaSearchOptions::default()
-                },
-                subset,
-                &HashSet::from([3]),
-            )
+            reducer
+                .reduce(
+                    ScoredPostingQuery {
+                        pids: vec![big, 3, 3, -1, 7, big, 7],
+                        scores: vec![0.0, 0.5, 0.75, 4.0, 0.25, 1.0, f32::NAN],
+                        cell_offsets: vec![0, 2, 4, 5, 7],
+                        missing_similarity: vec![0.25, 0.5],
+                    },
+                    2,
+                    2,
+                    &CudaSearchOptions {
+                        k: 3,
+                        max_candidates: 3,
+                        ..CudaSearchOptions::default()
+                    },
+                    subset,
+                    &HashSet::from([3]),
+                )
+                .unwrap()
         };
         let full = reduce(&mut reducer, None);
         assert_eq!(full.passage_ids, [big, 7]);

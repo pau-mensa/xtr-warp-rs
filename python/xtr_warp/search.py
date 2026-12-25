@@ -277,7 +277,6 @@ class XTRWarp:
             finally:
                 store.close()
 
-        self._metadata = None
         if compact_threshold is not None:
             meta = self._load_metadata()
             if meta and meta.get("num_passages", 0) > 0:
@@ -495,8 +494,7 @@ class XTRWarp:
                     self.index, list(ratios.items()), mmap=mmap
                 )
             name = searcher.scoring_device
-        self._metadata = None
-        self._load_metadata()
+        self._metadata = json.loads(searcher.metadata_json())
         self._searcher = searcher
         self._device_arg = device
         self._mmap = mmap

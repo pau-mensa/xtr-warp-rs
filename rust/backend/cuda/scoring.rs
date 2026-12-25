@@ -1,10 +1,6 @@
 //! Fused range scoring over a CUDA-owned index and query batch.
 
-use super::{
-    ranges::{DevicePostingRanges, RangeShape},
-    selector::DeviceSelection,
-    CudaIndex, DenseKernel, SelectionOptions,
-};
+use super::{ranges::RangeShape, CudaIndex, DenseKernel, SelectionOptions};
 use anyhow::{ensure, Context, Result};
 use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Function, Module};
 use std::ffi::c_void;
@@ -64,19 +60,28 @@ impl CudaIndex {
         max_rows_per_query: usize,
     ) -> Result<Vec<ScoredPostingQuery>> {
         let mut results = Vec::new();
-        self.visit_scored_queries(queries, tokens, options, max_rows_per_query, |result| {
-            results.push(result)
-        })?;
+        self.visit_score_blocks(
+            queries,
+            tokens,
+            options,
+            max_rows_per_query,
+            false,
+            |result, _| results.push(result),
+        )?;
         Ok(results)
     }
 
-    pub(super) fn visit_scored_queries(
+    /// Score token-major windows. The callback also receives the number of
+    /// complete tokens, including empty tokens, in the current query.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn visit_score_blocks(
         &self,
         queries: &[f32],
         tokens: usize,
         options: SelectionOptions,
         max_rows_per_query: usize,
-        mut visit: impl FnMut(ScoredPostingQuery),
+        split_large_queries: bool,
+        mut visit: impl FnMut(ScoredPostingQuery, usize),
     ) -> Result<()> {
         ensure!(
             max_rows_per_query > 0,
@@ -84,20 +89,30 @@ impl CudaIndex {
         );
         let shape = RangeShape::for_queries(queries, self.metadata.dim, tokens, options.nprobe)?;
         let result = self.runtime.with_posting_ranges(
-            &self.centroids, &self.sizes, self.local_sizes.as_ref().unwrap_or(&self.sizes), queries, tokens,
-            DenseKernel::Tile32x64, options, &shape,
+            &self.centroids,
+            &self.sizes,
+            self.local_sizes.as_ref().unwrap_or(&self.sizes),
+            queries,
+            tokens,
+            DenseKernel::Tile32x64,
+            options,
+            &shape,
             |_, queries, selected, ranges| {
                 let stream = &self.runtime.compute_stream;
                 let totals = ranges.totals.to_host_vec(stream)?;
                 let budget = i64::try_from(max_rows_per_query).unwrap_or(i64::MAX);
                 for (i, &total) in totals.iter().enumerate() {
+                    ensure!(total >= 0, "Invalid posting count for query {i}");
                     ensure!(
-                        (0..=budget).contains(&total),
+                        split_large_queries || total <= budget,
                         "Query {i} requires {total} posting rows, exceeding the {max_rows_per_query}-row budget",
                     );
                 }
-                // The diagnostic result includes the descriptors needed for
-                // a reference reducer. Scoring consumes their GPU buffers.
+                let begins = if totals.iter().any(|&count| count > budget) {
+                    Some(ranges.begins.to_host_vec(stream)?)
+                } else {
+                    None
+                };
                 let offsets = ranges.row_offsets.to_host_vec(stream)?;
                 let mse = selected.mse.to_host_vec(stream)?;
                 let lut_len = tokens.checked_mul(self.metadata.dim)
@@ -105,18 +120,60 @@ impl CudaIndex {
                 // SAFETY: the LUT kernel writes all values for each query
                 // before the same-stream scorer starts using them.
                 let lut = unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, lut_len)? };
-                let calls: Result<()> = totals.into_iter().zip(offsets.chunks_exact(shape.cells_per_query as usize + 1))
-                    .zip(mse.chunks_exact(tokens)).enumerate().try_for_each(|(i, ((rows, offsets), mse))| {
-                        let (pids, scores) = if rows == 0 {
-                            (Vec::new(), Vec::new())
-                        } else {
-                            self.score_one(queries, selected, ranges, &lut, tokens, options.nprobe, i, usize::try_from(rows)?)?
-                        };
+                let cells = shape.cells_per_query as usize;
+                let results = totals.into_iter().zip(offsets.chunks_exact(cells + 1))
+                    .zip(mse.chunks_exact(tokens)).enumerate();
+                let calls: Result<()> = results.into_iter().try_for_each(|(i, ((rows, offsets), mse))| {
+                    let rows = usize::try_from(rows)?;
+                    if rows == 0 {
+                        visit(ScoredPostingQuery {
+                            cell_offsets: offsets.to_vec(), missing_similarity: mse.to_vec(),
+                            ..ScoredPostingQuery::default()
+                        }, tokens);
+                        return Ok(());
+                    }
+
+                    let first = i * cells;
+                    let scores = selected.scores.slice(first..first + cells)?.cu_deviceptr();
+                    let width = tokens * self.metadata.dim;
+                    self.enqueue_query_lut(queries, &lut, i * width, width)?;
+                    if rows <= max_rows_per_query {
+                        let args = [
+                            ranges.begins.slice(first..first + cells)?.cu_deviceptr(),
+                            ranges.counts.slice(first..first + cells)?.cu_deviceptr(),
+                            ranges.row_offsets.slice(i * (cells + 1)..(i + 1) * (cells + 1))?.cu_deviceptr(),
+                            ranges.tile_ends.slice(first..first + cells)?.cu_deviceptr(),
+                            scores,
+                        ];
+                        let (pids, scores) = self.score_one(&lut, args, cells, options.nprobe, rows)?;
                         visit(ScoredPostingQuery {
                             pids, scores, cell_offsets: offsets.to_vec(), missing_similarity: mse.to_vec(),
-                        });
-                        Ok(())
-                    });
+                        }, tokens);
+                    } else {
+                        let begins = &begins.as_ref().unwrap()[first..first + cells];
+                        for start in (0..rows).step_by(max_rows_per_query) {
+                            let end = start.saturating_add(max_rows_per_query).min(rows);
+                            let block = PostingBlock::new(begins, offsets, start as i64, end as i64);
+                            let device = block.upload(stream)?;
+                            let (pids, scores) = self.score_one(
+                                &lut,
+                                [device[0].cu_deviceptr(), device[1].cu_deviceptr(),
+                                 device[2].cu_deviceptr(), device[3].cu_deviceptr(), scores],
+                                cells, options.nprobe, end - start,
+                            ).inspect_err(|_| {
+                                if stream.synchronize().is_err() {
+                                    std::mem::forget(device.each_ref().map(|buffer| buffer.storage().clone()));
+                                }
+                            })?;
+                            let complete = offsets.iter().skip(options.nprobe).step_by(options.nprobe)
+                                .take_while(|&&offset| offset <= end as i64).count();
+                            visit(ScoredPostingQuery {
+                                pids, scores, cell_offsets: block.offsets, missing_similarity: mse.to_vec(),
+                            }, complete);
+                        }
+                    }
+                    Ok(())
+                });
                 if calls.is_err() && stream.synchronize().is_err() {
                     std::mem::forget((
                         lut, self.weights.storage().clone(),
@@ -128,35 +185,68 @@ impl CudaIndex {
         )?;
         if result.is_none() {
             for _ in 0..shape.queries {
-                visit(ScoredPostingQuery {
-                    cell_offsets: vec![0; shape.cells_per_query as usize + 1],
-                    missing_similarity: vec![0.0; tokens],
-                    ..ScoredPostingQuery::default()
-                });
+                visit(
+                    ScoredPostingQuery {
+                        cell_offsets: vec![0; shape.cells_per_query as usize + 1],
+                        missing_similarity: vec![0.0; tokens],
+                        ..ScoredPostingQuery::default()
+                    },
+                    tokens,
+                );
             }
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn score_one(
+    fn enqueue_query_lut(
         &self,
         queries: &DeviceBuffer<f32>,
-        selected: &DeviceSelection,
-        ranges: &DevicePostingRanges,
         lut: &DeviceBuffer<f32>,
-        tokens: usize,
+        start: usize,
+        width: usize,
+    ) -> Result<()> {
+        let grid = u32::try_from(lut.len().div_ceil(TILE as usize))?;
+        ensure!(
+            grid <= self.runtime.context.launch_limits()?.max_grid_dim().0,
+            "Query LUT exceeds CUDA grid limits"
+        );
+        let query = queries.slice(start..start + width)?;
+        let mut query_ptr = query.cu_deviceptr();
+        let mut weight_ptr = self.weights.cu_deviceptr();
+        let mut lut_ptr = lut.cu_deviceptr();
+        let mut lut_len = u64::try_from(lut.len())?;
+        let mut nbits = u32::from(self.metadata.nbits);
+        let mut args = [
+            arg(&mut query_ptr),
+            arg(&mut weight_ptr),
+            arg(&mut lut_ptr),
+            arg(&mut lut_len),
+            arg(&mut nbits),
+        ];
+        // SAFETY: the query slice and weight table cover the LUT layout,
+        // and all buffers belong to the same context and stream.
+        unsafe {
+            launch_kernel_on_stream(
+                &self.runtime.range_scoring.lut,
+                (grid, 1, 1),
+                (TILE, 1, 1),
+                0,
+                &self.runtime.compute_stream,
+                &mut args,
+            )
+        }
+        .context("Building native CUDA query LUT")
+    }
+
+    fn score_one(
+        &self,
+        lut: &DeviceBuffer<f32>,
+        ranges: [u64; 5],
+        cells: usize,
         nprobe: usize,
-        query: usize,
         rows: usize,
     ) -> Result<(Vec<i64>, Vec<f32>)> {
         let stream = &self.runtime.compute_stream;
-        let cells = tokens * nprobe;
-        let first = query * cells;
-        let offsets = query * (cells + 1);
-        let query_width = tokens * self.metadata.dim;
-        let query_start = query * query_width;
-        let lut_grid = u32::try_from(lut.len().div_ceil(TILE as usize))?;
         let tiles = u32::try_from(
             rows.div_ceil(TILE as usize)
                 .checked_add(cells)
@@ -164,55 +254,29 @@ impl CudaIndex {
         )?;
         let grid_limit = self.runtime.context.launch_limits()?.max_grid_dim().0;
         ensure!(
-            lut_grid <= grid_limit && tiles <= grid_limit,
+            tiles <= grid_limit,
             "Packed scoring exceeds CUDA grid limits"
         );
-        let kernels = &self.runtime.range_scoring;
-        let function = kernels.scorer(self.metadata.nbits, self.metadata.dim);
+        let function = self
+            .runtime
+            .range_scoring
+            .scorer(self.metadata.nbits, self.metadata.dim);
 
         // SAFETY: every row in the scanned range is written once by the
         // scorer before the destination is read on this stream.
         let pids = unsafe { DeviceBuffer::<i64>::uninitialized_async(stream, rows)? };
         let scores = unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, rows)? };
         let result = (|| {
-            let query = queries.slice(query_start..query_start + query_width)?;
-            let mut query_ptr = query.cu_deviceptr();
-            let mut weight_ptr = self.weights.cu_deviceptr();
-            let mut lut_ptr = lut.cu_deviceptr();
-            let mut lut_len = u64::try_from(lut.len())?;
-            let mut nbits = u32::from(self.metadata.nbits);
-            let mut lut_args = [
-                arg(&mut query_ptr),
-                arg(&mut weight_ptr),
-                arg(&mut lut_ptr),
-                arg(&mut lut_len),
-                arg(&mut nbits),
-            ];
-            // SAFETY: the query slice and weight table cover the LUT layout,
-            // and all buffers belong to the same context and stream.
-            unsafe {
-                launch_kernel_on_stream(
-                    &kernels.lut,
-                    (lut_grid, 1, 1),
-                    (TILE, 1, 1),
-                    0,
-                    stream,
-                    &mut lut_args,
-                )
-            }
-            .context("Building native CUDA query LUT")?;
+            let [begins, counts, offsets, tile_ends, centroid_scores] = ranges;
             let mut pointers = [
                 self.residuals.cu_deviceptr(),
                 self.pids.cu_deviceptr(),
                 lut.cu_deviceptr(),
-                ranges.begins.slice(first..first + cells)?.cu_deviceptr(),
-                ranges.counts.slice(first..first + cells)?.cu_deviceptr(),
-                ranges
-                    .row_offsets
-                    .slice(offsets..offsets + cells + 1)?
-                    .cu_deviceptr(),
-                ranges.tile_ends.slice(first..first + cells)?.cu_deviceptr(),
-                selected.scores.slice(first..first + cells)?.cu_deviceptr(),
+                begins,
+                counts,
+                offsets,
+                tile_ends,
+                centroid_scores,
                 0, // Token IDs are implicit in the token-major cell order.
                 scores.cu_deviceptr(),
                 pids.cu_deviceptr(),
@@ -248,6 +312,49 @@ impl CudaIndex {
             ));
         }
         result
+    }
+}
+
+struct PostingBlock {
+    begins: Vec<i64>,
+    counts: Vec<i64>,
+    offsets: Vec<i64>,
+    tile_ends: Vec<i64>,
+}
+
+impl PostingBlock {
+    fn new(begins: &[i64], offsets: &[i64], start: i64, end: i64) -> Self {
+        let mut block = Self {
+            begins: Vec::with_capacity(begins.len()),
+            counts: Vec::with_capacity(begins.len()),
+            offsets: Vec::with_capacity(offsets.len()),
+            tile_ends: Vec::with_capacity(begins.len()),
+        };
+        let mut tiles = 0;
+        for (&begin, range) in begins.iter().zip(offsets.windows(2)) {
+            let first = range[0].clamp(start, end);
+            let count = range[1].clamp(start, end) - first;
+            block.begins.push(if count == 0 {
+                0
+            } else {
+                begin + (first - range[0])
+            });
+            block.counts.push(count);
+            block.offsets.push(first - start);
+            tiles += (count as u64).div_ceil(u64::from(TILE)) as i64;
+            block.tile_ends.push(tiles);
+        }
+        block.offsets.push(end - start);
+        block
+    }
+
+    fn upload(&self, stream: &Arc<cuda_core::Stream>) -> Result<[DeviceBuffer<i64>; 4]> {
+        Ok([
+            DeviceBuffer::from_host(stream, &self.begins)?,
+            DeviceBuffer::from_host(stream, &self.counts)?,
+            DeviceBuffer::from_host(stream, &self.offsets)?,
+            DeviceBuffer::from_host(stream, &self.tile_ends)?,
+        ])
     }
 }
 
@@ -292,6 +399,7 @@ mod tests {
             let index = CudaIndex {
                 centroids,
                 sizes,
+                local_sizes: None,
                 pids: DeviceBuffer::from_host(stream, &pid_bytes)?,
                 residuals: DeviceBuffer::from_host(stream, &packed)?,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
@@ -323,6 +431,23 @@ mod tests {
                 threshold: 0.4,
             };
             let result = index.score_queries(&queries, tokens, options, 516)?;
+            let search = |max_rows_per_query| {
+                index.search(
+                    &queries,
+                    3,
+                    tokens,
+                    &crate::backend::cuda::CudaSearchOptions {
+                        selection: options,
+                        max_rows_per_query,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            };
+            let expected = search(516)?;
+            for budget in [129, 256, 257, 258, 515] {
+                assert_eq!(search(budget)?, expected, "window budget {budget}");
+            }
             assert_eq!(result.len(), 3);
             assert!(result[1].pids.is_empty());
             for (query, expected) in [

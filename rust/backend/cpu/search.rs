@@ -216,7 +216,7 @@ impl TokenScorer {
 }
 
 impl CpuIndex {
-    #[cfg(feature = "cuda")]
+    #[cfg(all(feature = "cuda", feature = "native-python"))]
     pub(crate) fn score_selected_token(
         &self,
         token: &[f32],

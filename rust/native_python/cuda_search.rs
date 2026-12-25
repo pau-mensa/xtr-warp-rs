@@ -22,7 +22,7 @@ impl CudaSearcher {
     #[pyo3(signature = (index_path, ordinal = 0))]
     fn new(py: Python<'_>, index_path: PathBuf, ordinal: usize) -> PyResult<Self> {
         let index = py
-            .allow_threads(move || CudaIndex::load(&index_path, ordinal))
+            .detach(move || CudaIndex::load(&index_path, ordinal))
             .map_err(runtime_error)?;
         Ok(Self {
             index: CudaSearchIndex::Single(Box::new(index)),
@@ -43,7 +43,7 @@ impl CudaSearcher {
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(runtime_error)?;
         let index = py
-            .allow_threads(move || ShardedIndex::load(&index_path, &placements, mmap))
+            .detach(move || ShardedIndex::load(&index_path, &placements, mmap))
             .map_err(runtime_error)?;
         Ok(Self {
             index: CudaSearchIndex::Sharded(index),
@@ -52,10 +52,11 @@ impl CudaSearcher {
 
     #[getter]
     fn dim(&self) -> usize {
-        match &self.index {
-            CudaSearchIndex::Single(index) => index.metadata().dim,
-            CudaSearchIndex::Sharded(index) => index.dim(),
-        }
+        self.metadata().dim
+    }
+
+    fn metadata_json(&self) -> PyResult<String> {
+        serde_json::to_string(self.metadata()).map_err(|error| runtime_error(error.into()))
     }
 
     #[getter]
@@ -117,7 +118,7 @@ impl CudaSearcher {
             batch_size,
             max_rows_per_query,
         };
-        py.allow_threads(|| match &self.index {
+        py.detach(|| match &self.index {
             CudaSearchIndex::Single(index) => {
                 index.search(&queries, batch, tokens, &options, subsets.as_deref())
             },
@@ -138,6 +139,15 @@ impl CudaSearcher {
         match &mut self.index {
             CudaSearchIndex::Single(index) => index.update_tombstones(&passage_ids),
             CudaSearchIndex::Sharded(index) => index.update_tombstones(&passage_ids),
+        }
+    }
+}
+
+impl CudaSearcher {
+    fn metadata(&self) -> &crate::storage::metadata::IndexMetadata {
+        match &self.index {
+            CudaSearchIndex::Single(index) => index.metadata(),
+            CudaSearchIndex::Sharded(index) => index.metadata(),
         }
     }
 }

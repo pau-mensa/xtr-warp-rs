@@ -20,7 +20,7 @@ pub use encoding::CudaResidualEncoder;
 pub use index::CudaIndex;
 pub use ranges::PreparedPostingRanges;
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
-pub use runtime::{cuda_device_count, cuda_free_bytes, CudaRuntime};
+pub use runtime::{cuda_device_count, cuda_device_name, cuda_free_bytes, CudaRuntime};
 pub use scoring::ScoredPostingQuery;
 pub use search::CudaSearchOptions;
 pub use selector::{CentroidSelection, CudaPostingSizes, SelectionOptions};

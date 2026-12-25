@@ -3,14 +3,14 @@
 use anyhow::{ensure, Result};
 use std::ops::Range;
 
-#[cfg(any(feature = "cuda", feature = "native-python"))]
+#[cfg(feature = "native-python")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SearchDevice {
     Cpu,
     Cuda(usize),
 }
 
-#[cfg(any(feature = "cuda", feature = "native-python"))]
+#[cfg(feature = "native-python")]
 impl SearchDevice {
     pub(crate) fn is_cuda(self) -> bool {
         matches!(self, Self::Cuda(_))

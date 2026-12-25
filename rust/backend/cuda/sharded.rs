@@ -7,8 +7,8 @@ use crate::backend::cpu::{
     CentroidLayout,
 };
 use crate::storage::{
-    compacted::CompactedLayout, posting_publish::read_guard, sharding::shard_boundaries,
-    sharding::SearchDevice, tombstones::load_tombstones,
+    compacted::CompactedLayout, metadata::IndexMetadata, posting_publish::read_guard,
+    sharding::shard_boundaries, sharding::SearchDevice, tombstones::load_tombstones,
 };
 use anyhow::{ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -67,7 +67,11 @@ impl ShardedIndex {
     }
 
     pub(crate) fn dim(&self) -> usize {
-        self.cuda[0].metadata().dim
+        self.metadata().dim
+    }
+
+    pub(crate) fn metadata(&self) -> &IndexMetadata {
+        self.cuda[0].metadata()
     }
 
     pub(crate) fn scoring_ordinal(&self) -> usize {
@@ -142,12 +146,13 @@ impl ShardedIndex {
             }
             let mut missing = vec![0.0; tokens];
             for index in &self.cuda {
-                index.visit_scored_queries(
+                index.visit_score_blocks(
                     query,
                     tokens,
                     selection,
                     options.max_rows_per_query,
-                    |scored| {
+                    true,
+                    |scored, _| {
                         missing.copy_from_slice(&scored.missing_similarity);
                         merge_cuda(scored, selection.nprobe, filter, &mut maxima);
                     },

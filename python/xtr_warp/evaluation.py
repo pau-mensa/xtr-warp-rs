@@ -100,9 +100,7 @@ def load_beir(dataset_name: str, split: str = "test") -> tuple[list, list, dict,
         for query_id, passage_id, relevance in rows:
             labels[query_id][passage_id] = int(relevance)
 
-    queries = {
-        query_id: text for query_id, text in all_queries.items() if query_id in labels
-    }
+    queries = {query_id: all_queries[query_id] for query_id in labels}
     qrels = {queries[query_id]: relevant for query_id, relevant in labels.items()}
     documents_ids = {index: document["id"] for index, document in enumerate(documents)}
 

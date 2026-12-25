@@ -57,7 +57,7 @@ pub(super) fn plan_gpu_shards(
     index_path: PathBuf,
     free_bytes: Vec<(String, u64)>,
 ) -> PyResult<Vec<(String, f64)>> {
-    py.allow_threads(move || -> anyhow::Result<_> {
+    py.detach(move || -> anyhow::Result<_> {
         let devices = free_bytes
             .iter()
             .map(|(name, bytes)| Ok((name.parse()?, *bytes)))
@@ -77,7 +77,7 @@ pub(super) fn estimate_gpu_shards(
     index_path: PathBuf,
     placement: Vec<(String, f64)>,
 ) -> PyResult<Vec<(u64, u64)>> {
-    py.allow_threads(move || -> anyhow::Result<_> {
+    py.detach(move || -> anyhow::Result<_> {
         let devices = placement
             .into_iter()
             .map(|(name, ratio)| Ok((name.parse()?, ratio)))
@@ -109,7 +109,7 @@ pub(super) fn build_from_codec(
         compression_batch_size,
         ..FrozenBuildOptions::default()
     };
-    py.allow_threads(move || {
+    py.detach(move || {
         if resume {
             indexing::resume_build_from_codec(&embeddings_path, &codec_index, &index_path, &options)
         } else {
@@ -151,7 +151,7 @@ pub(super) fn build_from_centroids(
         codec_sample_max_tokens,
         seed,
     };
-    py.allow_threads(move || {
+    py.detach(move || {
         indexing::build_from_centroids(
             &embeddings_path,
             &centroids_path,
@@ -216,7 +216,7 @@ pub(super) fn build_index(
         kmeans_centroid_chunk_size,
         cuda_kmeans,
     };
-    py.allow_threads(move || {
+    py.detach(move || {
         indexing::build_index(
             &embeddings_path,
             &index_path,
@@ -266,7 +266,7 @@ pub(super) fn add_from_npy(
         compression_batch_size,
         ..FrozenBuildOptions::default()
     };
-    py.allow_threads(move || match growth {
+    py.detach(move || match growth {
         Some((min_outliers, max_growth_rate, max_points_per_centroid)) => {
             indexing::add_with_centroid_growth(
                 &embeddings_path,
@@ -305,7 +305,7 @@ pub(super) fn update_from_npy(
         compression_batch_size,
         ..FrozenBuildOptions::default()
     };
-    py.allow_threads(move || {
+    py.detach(move || {
         indexing::update_from_npy(&embeddings_path, &index_path, &passage_ids, &options)
     })
     .map_err(runtime_error)
@@ -314,7 +314,7 @@ pub(super) fn update_from_npy(
 /// Physically reclaim tombstoned and superseded postings.
 #[pyfunction]
 pub(super) fn compact_index(py: Python<'_>, index_path: PathBuf) -> PyResult<()> {
-    py.allow_threads(move || indexing::compact(&index_path))
+    py.detach(move || indexing::compact(&index_path))
         .map_err(runtime_error)
 }
 
@@ -327,7 +327,7 @@ pub(super) fn append_centroids(
 ) -> PyResult<()> {
     let dim = centroids.shape()[1];
     let values = centroids.as_array().iter().copied().collect::<Vec<_>>();
-    py.allow_threads(move || indexing::append_centroids(&index_path, &values, dim))
+    py.detach(move || indexing::append_centroids(&index_path, &values, dim))
         .map_err(runtime_error)
 }
 
@@ -338,7 +338,7 @@ pub(super) fn delete_passages(
     index_path: PathBuf,
     passage_ids: Vec<i64>,
 ) -> PyResult<()> {
-    py.allow_threads(move || delete_from_index(&passage_ids, &index_path))
+    py.detach(move || delete_from_index(&passage_ids, &index_path))
         .map_err(runtime_error)
 }
 
@@ -368,7 +368,7 @@ impl CpuSearcher {
             },
         };
         let index = py
-            .allow_threads(move || CpuIndex::load_snapshot(&index_path, layout, mmap))
+            .detach(move || CpuIndex::load_snapshot(&index_path, layout, mmap))
             .map_err(runtime_error)?;
         Ok(Self { index })
     }
@@ -376,6 +376,10 @@ impl CpuSearcher {
     #[getter]
     fn dim(&self) -> usize {
         self.index.metadata().dim
+    }
+
+    fn metadata_json(&self) -> PyResult<String> {
+        serde_json::to_string(self.index.metadata()).map_err(|error| runtime_error(error.into()))
     }
 
     #[pyo3(signature = (queries, top_k, nprobe=4, bound=128, t_prime=None,
@@ -432,7 +436,7 @@ impl CpuSearcher {
         // Python writer cannot mutate the buffer during Rayon processing.
         let values = queries.as_slice()?.to_vec();
         let results = py
-            .allow_threads(move || {
+            .detach(move || {
                 self.index
                     .search(&values, batch, tokens, &options, subsets.as_deref())
             })

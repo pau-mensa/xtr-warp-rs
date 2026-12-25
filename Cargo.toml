@@ -18,8 +18,8 @@ anyhow = "1.0.102"
 cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e", optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
-pyo3 = { version = "0.24.2", features = ["extension-module"], optional = true }
-numpy = { version = "0.24", optional = true }
+pyo3 = { version = "0.27", features = ["extension-module"], optional = true }
+numpy = { version = "0.27", optional = true }
 rand = "0.9.1"
 chrono = { version = "0.4", default-features = false, features = ["now"] }
 memmap2 = "0.9.10"

@@ -29,6 +29,10 @@ pub fn cuda_free_bytes(ordinal: usize) -> Result<usize> {
     Ok(free)
 }
 
+pub fn cuda_device_name(ordinal: usize) -> Result<String> {
+    Ok(CudaContext::new(ordinal)?.name()?)
+}
+
 pub(super) fn load_packed_module(ordinal: usize) -> Result<(Arc<CudaContext>, Arc<Module>)> {
     let context =
         CudaContext::new(ordinal).with_context(|| format!("Initializing CUDA device {ordinal}"))?;

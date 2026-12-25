@@ -7,7 +7,7 @@ import os
 import unittest
 
 import numpy as np
-from xtr_warp_cuda_probe import DenseScorer
+from xtr_warp_cuda_probe import DenseScorer, copy_cuda_array
 
 
 class CudaDriver:
@@ -155,10 +155,11 @@ class ForeignProducer:
         advertised=(2, 0),
         capsule_ordinal=0,
         dtype_code=2,
+        dtype_bits=32,
     ):
         self.storage = tensor
-        self.shape = (ct.c_int64 * 2)(*shape)
-        self.strides = None if strides is None else (ct.c_int64 * 2)(*strides)
+        self.shape = (ct.c_int64 * len(shape))(*shape)
+        self.strides = None if strides is None else (ct.c_int64 * len(shape))(*strides)
         self.version = version
         self.advertised = advertised
         self.calls = 0
@@ -168,8 +169,8 @@ class ForeignProducer:
         raw = DLTensor(
             tensor.data_ptr(),
             DLDevice(2, capsule_ordinal),
-            2,
-            DLDataType(dtype_code, 32, 1),
+            len(shape),
+            DLDataType(dtype_code, dtype_bits, 1),
             self.shape,
             self.strides,
             byte_offset,
@@ -250,6 +251,16 @@ class DLPackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scorer.score(source)
             self.assertEqual(source.deletions, 1)
+
+    def test_copy_batched_cuda_input_to_numpy(self):
+        batch = self.queries.reshape(2, 3, 128).astype(np.float16)
+        storage = DeviceArray(self.driver, batch)
+        self.addCleanup(storage.close)
+        source = ForeignProducer(storage, batch.shape, dtype_bits=16)
+        actual = copy_cuda_array(source)
+        self.assertEqual(actual.dtype, np.float32)
+        np.testing.assert_array_equal(actual, batch)
+        self.assertEqual(source.deletions, 1)
 
     def test_invalid_layouts_and_errors_release_ownership(self):
         scorer = DenseScorer(self.centroids)
