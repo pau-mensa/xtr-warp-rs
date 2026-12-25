@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import xtr_warp_cuda_probe as probe
 from xtr_warp_cuda_probe import (
     CpuSearcher,
     add_from_npy,
@@ -210,6 +211,8 @@ class CpuSearchTests(unittest.TestCase):
 
     def check_disk_mutations(self, output, device, embeddings):
         """Check coalescing, percentile blending, and successive replacements."""
+        if device == "cuda:0":
+            self.check_cuda_search(output)
         source = output.with_name(output.name + "_new.npy")
         lengths = source.with_suffix(".doclens.npy")
         np.save(source, embeddings[[0, 2, 4]].astype(np.float32))
@@ -262,6 +265,33 @@ class CpuSearchTests(unittest.TestCase):
                 metadata["next_passage_id"],
             ),
             (6, 5, 7),
+        )
+
+    def check_cuda_search(self, index):
+        """Search a saved index on CUDA with masks, filters and deletions."""
+        searcher = probe.CudaSearcher(index)
+        queries = np.zeros((3, 2, 8), np.float32)
+        queries[0, 0, 0] = queries[2, 1, 0] = 1.0
+        results = searcher.search(
+            queries, top_k=5, nprobe=1, bound=1, batch_size=2, subsets=[[2], [], [0, 2]]
+        )
+        self.assertEqual(results, [[(2, 1.0)], [], [(0, 1.0), (2, 1.0)]])
+        searcher.update_tombstones([0])
+        self.assertEqual(
+            searcher.search(queries[0], top_k=5, nprobe=1, bound=1), [[(2, 1.0)]]
+        )
+        with self.assertRaisesRegex(RuntimeError, "exceeding the 1-row budget"):
+            searcher.search(queries, top_k=5, nprobe=1, bound=1, max_rows_per_query=1)
+        self.assertEqual(
+            searcher.search(
+                queries[0],
+                top_k=5,
+                nprobe=1,
+                bound=1,
+                max_rows_per_query=1,
+                subsets=[[]],
+            ),
+            [[]],
         )
 
     def test_trained_codec_uses_a_bounded_document_sample(self):

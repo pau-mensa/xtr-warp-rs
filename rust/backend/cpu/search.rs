@@ -43,6 +43,38 @@ pub struct CpuSearchResult {
     pub scores: Vec<f32>,
 }
 
+pub(crate) fn finish_ranked(
+    scores: impl IntoIterator<Item = (i64, f32)>,
+    k: usize,
+    max_candidates: usize,
+    deleted: &HashSet<i64>,
+) -> CpuSearchResult {
+    let mut ranked: Vec<_> = scores
+        .into_iter()
+        .filter(|&(_, score)| score.is_finite())
+        .collect();
+    let budget = k
+        .max(max_candidates)
+        .min(k.saturating_add(deleted.len()))
+        .min(ranked.len());
+    let order =
+        |a: &(i64, f32), b: &(i64, f32)| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0));
+    if budget < ranked.len() {
+        ranked.select_nth_unstable_by(budget, order);
+        ranked.truncate(budget);
+    }
+    ranked.sort_unstable_by(order);
+    let (passage_ids, scores) = ranked
+        .into_iter()
+        .filter(|(pid, _)| !deleted.contains(pid))
+        .take(k)
+        .unzip();
+    CpuSearchResult {
+        passage_ids,
+        scores,
+    }
+}
+
 struct ResolvedOptions {
     nprobe: usize,
     bound: usize,
@@ -316,33 +348,14 @@ impl CpuIndex {
             }
         }
 
-        let mut ranked: Vec<_> = document_deltas
-            .into_iter()
-            .map(|(pid, delta)| (pid, baseline + delta))
-            .filter(|&(_, score)| score.is_finite())
-            .collect();
-        let budget = options
-            .k
-            .max(options.max_candidates)
-            .min(options.k.saturating_add(self.deleted.len()))
-            .min(ranked.len());
-        let order = |a: &(i64, f32), b: &(i64, f32)| {
-            b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0))
-        };
-        if budget < ranked.len() {
-            ranked.select_nth_unstable_by(budget, order);
-            ranked.truncate(budget);
-        }
-        ranked.sort_unstable_by(order);
-        let (passage_ids, scores) = ranked
-            .into_iter()
-            .filter(|(pid, _)| !self.deleted.contains(pid))
-            .take(options.k)
-            .unzip();
-        Ok(CpuSearchResult {
-            passage_ids,
-            scores,
-        })
+        Ok(finish_ranked(
+            document_deltas
+                .into_iter()
+                .map(|(pid, delta)| (pid, baseline + delta)),
+            options.k,
+            options.max_candidates,
+            &self.deleted,
+        ))
     }
 
     fn score_cell(

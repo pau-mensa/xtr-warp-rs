@@ -57,12 +57,27 @@ impl CudaIndex {
     /// device. Candidate counts are read once for the batch. This diagnostic
     /// API exposes candidate scores before document reduction.
     pub fn score_queries(
-        &mut self,
+        &self,
         queries: &[f32],
         tokens: usize,
         options: SelectionOptions,
         max_rows_per_query: usize,
     ) -> Result<Vec<ScoredPostingQuery>> {
+        let mut results = Vec::new();
+        self.visit_scored_queries(queries, tokens, options, max_rows_per_query, |result| {
+            results.push(result)
+        })?;
+        Ok(results)
+    }
+
+    pub(super) fn visit_scored_queries(
+        &self,
+        queries: &[f32],
+        tokens: usize,
+        options: SelectionOptions,
+        max_rows_per_query: usize,
+        mut visit: impl FnMut(ScoredPostingQuery),
+    ) -> Result<()> {
         ensure!(
             max_rows_per_query > 0,
             "Posting row budget must be positive"
@@ -90,17 +105,18 @@ impl CudaIndex {
                 // SAFETY: the LUT kernel writes all values for each query
                 // before the same-stream scorer starts using them.
                 let lut = unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, lut_len)? };
-                let calls: Result<Vec<_>> = totals.into_iter().zip(offsets.chunks_exact(shape.cells_per_query as usize + 1))
-                    .zip(mse.chunks_exact(tokens)).enumerate().map(|(i, ((rows, offsets), mse))| {
+                let calls: Result<()> = totals.into_iter().zip(offsets.chunks_exact(shape.cells_per_query as usize + 1))
+                    .zip(mse.chunks_exact(tokens)).enumerate().try_for_each(|(i, ((rows, offsets), mse))| {
                         let (pids, scores) = if rows == 0 {
                             (Vec::new(), Vec::new())
                         } else {
                             self.score_one(queries, selected, ranges, &lut, tokens, options.nprobe, i, usize::try_from(rows)?)?
                         };
-                        Ok(ScoredPostingQuery {
+                        visit(ScoredPostingQuery {
                             pids, scores, cell_offsets: offsets.to_vec(), missing_similarity: mse.to_vec(),
-                        })
-                    }).collect();
+                        });
+                        Ok(())
+                    });
                 if calls.is_err() && stream.synchronize().is_err() {
                     std::mem::forget((
                         lut, self.weights.storage().clone(),
@@ -110,15 +126,16 @@ impl CudaIndex {
                 calls
             },
         )?;
-        Ok(result.unwrap_or_else(|| {
-            (0..shape.queries)
-                .map(|_| ScoredPostingQuery {
+        if result.is_none() {
+            for _ in 0..shape.queries {
+                visit(ScoredPostingQuery {
                     cell_offsets: vec![0; shape.cells_per_query as usize + 1],
                     missing_similarity: vec![0.0; tokens],
                     ..ScoredPostingQuery::default()
-                })
-                .collect()
-        }))
+                });
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -272,12 +289,13 @@ mod tests {
             let centroids = runtime.upload_centroids(&centers, dim)?;
             let sizes = runtime.upload_posting_sizes(&counts)?;
             let stream = &runtime.compute_stream;
-            let mut index = CudaIndex {
+            let index = CudaIndex {
                 centroids,
                 sizes,
                 pids: DeviceBuffer::from_host(stream, &pid_bytes)?,
                 residuals: DeviceBuffer::from_host(stream, &packed)?,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
+                deleted: Default::default(),
                 pid_width: pid_width as u32,
                 runtime,
                 metadata: IndexMetadata {

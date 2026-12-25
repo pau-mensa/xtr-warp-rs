@@ -9,9 +9,11 @@ use crate::storage::{
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
     posting_publish::read_guard,
+    tombstones::load_tombstones,
 };
 use anyhow::{ensure, Context, Result};
 use cuda_core::{memory::memcpy_htod_async, DeviceBuffer, PinnedHostBuffer};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -27,6 +29,7 @@ pub struct CudaIndex {
     pub(super) pid_width: u32,
     pub(super) residuals: DeviceBuffer<u8>,
     pub(super) weights: DeviceBuffer<f32>,
+    pub(super) deleted: HashSet<i64>,
 }
 
 impl CudaIndex {
@@ -78,6 +81,7 @@ impl CudaIndex {
         let (residuals, _) = runtime
             .upload_payload(&mut residual_file, residual_bytes, staging)
             .context("Uploading packed residuals")?;
+        let deleted = load_tombstones(index_path)?;
         Ok(Self {
             runtime,
             metadata,
@@ -87,6 +91,7 @@ impl CudaIndex {
             pid_width: u32::try_from(pid_header.dtype.element_size())?,
             residuals,
             weights,
+            deleted,
         })
     }
 

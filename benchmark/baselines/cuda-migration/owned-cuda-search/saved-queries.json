@@ -1,0 +1,92 @@
+{
+  "parent": "91e43c8",
+  "gpu": "RTX 5090",
+  "controls": "Legacy Torch adapter with deterministic ranked selection, native packed scoring and native PID merge",
+  "native": "Standalone CUDA index with same-stream scoring and Rust host document reduction",
+  "runs": [
+    {
+      "dataset": "quora",
+      "dims": 96,
+      "queries": 32,
+      "subset_size": null,
+      "top_k": 10,
+      "exact_ranked_ids": true,
+      "max_score_delta": 7.62939453125e-06,
+      "legacy_median_ms": 33.549708999998984,
+      "native_host_reducer_median_ms": 44.85665299989705,
+      "legacy_ms": [
+        33.53167900013432,
+        33.6798999999246,
+        33.549708999998984
+      ],
+      "native_ms": [
+        47.26756800005205,
+        44.85665299989705,
+        44.24845399989863
+      ]
+    },
+    {
+      "dataset": "quora",
+      "dims": 96,
+      "queries": 32,
+      "subset_size": 10000,
+      "top_k": 10,
+      "exact_ranked_ids": true,
+      "max_score_delta": 5.7220458984375e-06,
+      "legacy_median_ms": 44.966079000005266,
+      "native_host_reducer_median_ms": 24.549109000190583,
+      "legacy_ms": [
+        38.01027300005444,
+        52.11974899998495,
+        44.966079000005266
+      ],
+      "native_ms": [
+        24.549109000190583,
+        27.035866000005626,
+        24.436598000193044
+      ]
+    },
+    {
+      "dataset": "lotte_lifestyle_dev_search",
+      "dims": 128,
+      "queries": 8,
+      "subset_size": null,
+      "top_k": 10,
+      "exact_ranked_ids": true,
+      "max_score_delta": 3.814697265625e-06,
+      "legacy_median_ms": 46.10176500000307,
+      "native_host_reducer_median_ms": 862.0798780000314,
+      "legacy_ms": [
+        44.39321999984713,
+        46.10176500000307,
+        47.421874000065145
+      ],
+      "native_ms": [
+        858.932723999942,
+        862.0798780000314,
+        1016.7642480000723
+      ]
+    },
+    {
+      "dataset": "lotte_lifestyle_dev_search",
+      "dims": 128,
+      "queries": 8,
+      "subset_size": 10000,
+      "top_k": 10,
+      "exact_ranked_ids": true,
+      "max_score_delta": 3.814697265625e-06,
+      "legacy_median_ms": 56.691637999847444,
+      "native_host_reducer_median_ms": 297.17857900004674,
+      "legacy_ms": [
+        53.737303999923824,
+        58.97608199984461,
+        56.691637999847444
+      ],
+      "native_ms": [
+        303.03981099996236,
+        297.17857900004674,
+        294.475637000005
+      ]
+    }
+  ]
+}

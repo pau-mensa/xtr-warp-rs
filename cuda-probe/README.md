@@ -27,6 +27,13 @@ keeps the dense score matrix and centroid prefixes on the GPU. It returns
 token-major centroid IDs, probe scores, validity and missing similarities.
 Tied scores use ascending centroid ID.
 
+The CUDA wheel also exposes `CudaSearcher(index_path)` for a single GPU.
+Its `search` method accepts contiguous float32 NumPy queries of shape
+`[tokens, dim]` or `[batch, padded_tokens, dim]`. Selection and packed
+scoring run on CUDA, with a Rust host reference reducer for document
+scores and top-k. The optional `max_rows_per_query` sets the capacity
+limit before candidate buffers are allocated.
+
 `CpuSearcher` reads an existing compacted index into owned native buffers.
 It accepts contiguous FP32 NumPy arrays and CPU DLPack producers of shape `[tokens, dim]` or
 `[batch, padded_tokens, dim]` and returns one list of (PID, score) pairs

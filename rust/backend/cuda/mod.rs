@@ -25,6 +25,7 @@ mod ranges;
 mod residual;
 mod runtime;
 mod scoring;
+mod search;
 mod selector;
 
 pub use assignment::CudaCentroidAssigner;
@@ -35,4 +36,5 @@ pub use ranges::PreparedPostingRanges;
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
 pub use runtime::{cuda_device_count, CudaRuntime};
 pub use scoring::ScoredPostingQuery;
+pub use search::CudaSearchOptions;
 pub use selector::{CentroidSelection, CudaPostingSizes, SelectionOptions};

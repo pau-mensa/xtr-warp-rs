@@ -10,6 +10,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 mod cpu;
 #[cfg(feature = "cuda")]
+mod cuda_search;
+#[cfg(feature = "cuda")]
 mod dlpack;
 
 fn runtime_error(error: anyhow::Error) -> PyErr {
@@ -347,6 +349,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     {
         module.add_class::<PackedScorer>()?;
         module.add_class::<DenseScorer>()?;
+        module.add_class::<cuda_search::CudaSearcher>()?;
     }
     module.add_function(wrap_pyfunction!(cuda_device_count, module)?)?;
     Ok(())
