@@ -1,0 +1,304 @@
+//! Prepare compact posting descriptors directly from CUDA selection output.
+
+use super::{
+    selector::DeviceSelection, CudaCentroidIndex, CudaPostingSizes, CudaRuntime, DenseKernel,
+    SelectionOptions,
+};
+use anyhow::{ensure, Context, Result};
+use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Stream};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+const LANES: u32 = 128;
+
+/// Flat token-major ranges. The row prefix repeats its initial zero per
+/// query, and each tile prefix holds one end per cell.
+#[derive(Debug, PartialEq)]
+pub struct PreparedPostingRanges {
+    pub begins: Vec<i64>,
+    pub counts: Vec<i64>,
+    pub row_offsets: Vec<i64>,
+    pub tile_ends: Vec<i64>,
+    pub totals: Vec<i64>,
+}
+
+struct RangeShape {
+    queries: u32,
+    cells_per_query: u32,
+    cells: usize,
+    offsets: usize,
+}
+
+impl RangeShape {
+    fn new(queries: usize, tokens_per_query: usize, nprobe: usize) -> Result<Self> {
+        let per_query = tokens_per_query
+            .checked_mul(nprobe)
+            .context("Posting cell count overflow")?;
+        let cells = queries
+            .checked_mul(per_query)
+            .context("Posting batch size overflow")?;
+        Ok(Self {
+            queries: u32::try_from(queries)?,
+            cells_per_query: u32::try_from(per_query)?,
+            cells,
+            offsets: cells
+                .checked_add(queries)
+                .context("Posting offsets size overflow")?,
+        })
+    }
+
+    fn empty(&self) -> PreparedPostingRanges {
+        PreparedPostingRanges {
+            begins: vec![0; self.cells],
+            counts: vec![0; self.cells],
+            row_offsets: vec![0; self.offsets],
+            tile_ends: vec![0; self.cells],
+            totals: vec![0; self.queries as usize],
+        }
+    }
+}
+
+struct DevicePostingRanges {
+    begins: DeviceBuffer<i64>,
+    counts: DeviceBuffer<i64>,
+    row_offsets: DeviceBuffer<i64>,
+    tile_ends: DeviceBuffer<i64>,
+    totals: DeviceBuffer<i64>,
+}
+
+impl DevicePostingRanges {
+    fn new(stream: &Arc<Stream>, shape: &RangeShape) -> Result<Self> {
+        // SAFETY: the prepare kernel fills every element on this stream,
+        // including the initial offset and total for every empty query.
+        unsafe {
+            Ok(Self {
+                begins: DeviceBuffer::uninitialized_async(stream, shape.cells)?,
+                counts: DeviceBuffer::uninitialized_async(stream, shape.cells)?,
+                row_offsets: DeviceBuffer::uninitialized_async(stream, shape.offsets)?,
+                tile_ends: DeviceBuffer::uninitialized_async(stream, shape.cells)?,
+                totals: DeviceBuffer::uninitialized_async(stream, shape.queries as usize)?,
+            })
+        }
+    }
+
+    fn read(&self, stream: &Stream) -> Result<PreparedPostingRanges> {
+        Ok(PreparedPostingRanges {
+            begins: self.begins.to_host_vec(stream)?,
+            counts: self.counts.to_host_vec(stream)?,
+            row_offsets: self.row_offsets.to_host_vec(stream)?,
+            tile_ends: self.tile_ends.to_host_vec(stream)?,
+            totals: self.totals.to_host_vec(stream)?,
+        })
+    }
+}
+
+impl CudaRuntime {
+    /// Diagnostic entry point for the device handoff from selection to
+    /// scoring. Dense scores and selected IDs are never read by the host.
+    pub fn prepare_posting_ranges(
+        &mut self,
+        centroids: &CudaCentroidIndex,
+        sizes: &CudaPostingSizes,
+        queries: &[f32],
+        tokens_per_query: usize,
+        variant: DenseKernel,
+        options: SelectionOptions,
+    ) -> Result<PreparedPostingRanges> {
+        let width = tokens_per_query
+            .checked_mul(centroids.dim)
+            .context("Query shape overflow")?;
+        ensure!(
+            width > 0 && queries.len() % width == 0,
+            "Invalid padded query batch shape"
+        );
+        let shape = RangeShape::new(queries.len() / width, tokens_per_query, options.nprobe)?;
+        ensure!(
+            shape.queries <= self.context.launch_limits()?.max_grid_dim().0,
+            "Query count exceeds CUDA grid limits"
+        );
+        // Each token selects distinct centroid lists, so this bounds every
+        // inclusive row and tile sum in the scan, including partial blocks.
+        sizes
+            .total
+            .checked_mul(i64::try_from(tokens_per_query)?)
+            .context("Posting range count exceeds i64")?;
+        self.with_selection(
+            centroids,
+            sizes,
+            queries,
+            variant,
+            options,
+            |runtime, _, selected| {
+                let stream = &runtime.compute_stream;
+                let ranges = DevicePostingRanges::new(stream, &shape)?;
+                let result = runtime
+                    .enqueue_posting_ranges(&shape, selected, sizes, &ranges)
+                    .and_then(|_| ranges.read(stream));
+                if result.is_err() && stream.synchronize().is_err() {
+                    std::mem::forget((
+                        ranges,
+                        sizes.offsets.storage().clone(),
+                        runtime.prepare_ranges.clone(),
+                        stream.clone(),
+                    ));
+                }
+                result
+            },
+        )
+        .map(|ranges| ranges.unwrap_or_else(|| shape.empty()))
+    }
+
+    fn enqueue_posting_ranges(
+        &self,
+        shape: &RangeShape,
+        selected: &DeviceSelection,
+        sizes: &CudaPostingSizes,
+        output: &DevicePostingRanges,
+    ) -> Result<()> {
+        ensure!(
+            selected.ids.len() == shape.cells,
+            "Selected posting cell count mismatch"
+        );
+        let mut pointers = [
+            selected.ids.cu_deviceptr(),
+            selected.valid.cu_deviceptr(),
+            sizes.offsets.cu_deviceptr(),
+            output.begins.cu_deviceptr(),
+            output.counts.cu_deviceptr(),
+            output.row_offsets.cu_deviceptr(),
+            output.tile_ends.cu_deviceptr(),
+            output.totals.cu_deviceptr(),
+        ];
+        let mut cells = shape.cells_per_query;
+        let mut args: Vec<*mut c_void> = pointers
+            .iter_mut()
+            .map(|ptr| std::ptr::from_mut(ptr).cast())
+            .collect();
+        args.push(std::ptr::from_mut(&mut cells).cast());
+        // SAFETY: selected IDs and masks were written by the preceding
+        // same-stream selector against this size table. Every block owns
+        // its query's complete, disjoint slices of the output buffers.
+        unsafe {
+            launch_kernel_on_stream(
+                &self.prepare_ranges,
+                (shape.queries, 1, 1),
+                (LANES, 1, 1),
+                0,
+                &self.compute_stream,
+                &mut args,
+            )
+        }
+        .context("Preparing selected CUDA posting ranges")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
+    fn device_ranges_match_reference_across_scan_blocks() -> Result<()> {
+        let mut runtime = CudaRuntime::new(0)?;
+        let dim = 8;
+        let nprobe = 4;
+        let tokens = 129;
+        let sizes = [0i64, (1 << 33) + 1, 255, 256, 257, 513];
+        let mut centroids = vec![0.0; sizes.len() * dim];
+        for i in 0..sizes.len() {
+            centroids[i * dim] = (i + 1) as f32;
+            centroids[i * dim + 1] = (sizes.len() - i) as f32;
+        }
+        let mut queries = vec![0.0; 3 * tokens * dim];
+        for (i, row) in queries.chunks_exact_mut(dim).enumerate() {
+            if i / tokens != 1 && i % 3 != 0 {
+                row[i / tokens / 2] = 1.0;
+            }
+        }
+        let options = SelectionOptions {
+            bound: sizes.len(),
+            nprobe,
+            t_prime: 5,
+            threshold: 0.4,
+        };
+        let index = runtime.upload_centroids(&centroids, dim)?;
+        let device_sizes = runtime.upload_posting_sizes(&sizes)?;
+        let expected = reference(
+            &runtime.select_centroids(
+                &index,
+                &device_sizes,
+                &queries,
+                DenseKernel::Tile32x64,
+                options,
+            )?,
+            &sizes,
+            tokens,
+            nprobe,
+        );
+        assert_eq!(
+            runtime.prepare_posting_ranges(
+                &index,
+                &device_sizes,
+                &queries,
+                tokens,
+                DenseKernel::Tile32x64,
+                options
+            )?,
+            expected,
+        );
+        let no_probes = SelectionOptions {
+            nprobe: 0,
+            ..options
+        };
+        assert_eq!(
+            runtime.prepare_posting_ranges(
+                &index,
+                &device_sizes,
+                &queries,
+                tokens,
+                DenseKernel::Tile32x64,
+                no_probes
+            )?,
+            RangeShape::new(3, tokens, 0)?.empty(),
+        );
+        Ok(())
+    }
+
+    fn reference(
+        selected: &super::super::CentroidSelection,
+        sizes: &[i64],
+        tokens: usize,
+        probes: usize,
+    ) -> PreparedPostingRanges {
+        let mut offsets = vec![0];
+        for &size in sizes {
+            offsets.push(offsets.last().unwrap() + size);
+        }
+        let cells = tokens * probes;
+        let shape = RangeShape::new(selected.ids.len() / cells, tokens, probes).unwrap();
+        let mut result = shape.empty();
+        for (query, (ids, valid)) in selected
+            .ids
+            .chunks_exact(cells)
+            .zip(selected.valid.chunks_exact(cells))
+            .enumerate()
+        {
+            let mut rows = 0;
+            let mut tiles = 0;
+            for (i, (&id, &valid)) in ids.iter().zip(valid).enumerate() {
+                let pos = query * cells + i;
+                if valid != 0 {
+                    let id = id as usize;
+                    result.begins[pos] = offsets[id];
+                    result.counts[pos] = sizes[id];
+                    rows += sizes[id];
+                    tiles += (sizes[id] + 255) / 256;
+                }
+                result.row_offsets[query * (cells + 1) + i + 1] = rows;
+                result.tile_ends[pos] = tiles;
+            }
+            result.totals[query] = rows;
+        }
+        result
+    }
+}

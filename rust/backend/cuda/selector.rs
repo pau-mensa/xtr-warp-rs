@@ -18,7 +18,11 @@ pub struct SelectionOptions {
     pub threshold: f32,
 }
 
-pub struct CudaPostingSizes(DeviceBuffer<i64>);
+pub struct CudaPostingSizes {
+    sizes: DeviceBuffer<i64>,
+    pub(super) offsets: DeviceBuffer<i64>,
+    pub(super) total: i64,
+}
 
 /// Output uses token-major probe order and one missing similarity per token.
 #[derive(Debug, PartialEq)]
@@ -69,11 +73,11 @@ impl Runs {
     }
 }
 
-struct DeviceSelection {
-    ids: DeviceBuffer<i32>,
-    scores: DeviceBuffer<f32>,
-    valid: DeviceBuffer<u8>,
-    mse: DeviceBuffer<f32>,
+pub(super) struct DeviceSelection {
+    pub(super) ids: DeviceBuffer<i32>,
+    pub(super) scores: DeviceBuffer<f32>,
+    pub(super) valid: DeviceBuffer<u8>,
+    pub(super) mse: DeviceBuffer<f32>,
 }
 
 impl DeviceSelection {
@@ -106,14 +110,19 @@ impl DeviceSelection {
 impl CudaRuntime {
     pub fn upload_posting_sizes(&mut self, values: &[i64]) -> Result<CudaPostingSizes> {
         i32::try_from(values.len()).context("Centroid count exceeds selected ID ABI")?;
-        values.iter().try_fold(0i64, |sum, &size| {
+        let mut offsets = Vec::with_capacity(values.len() + 1);
+        offsets.push(0);
+        let mut total = 0i64;
+        for &size in values {
             ensure!(size >= 0, "Negative posting size");
-            sum.checked_add(size).context("Posting count overflow")
-        })?;
-        Ok(CudaPostingSizes(DeviceBuffer::from_host(
-            &self.compute_stream,
-            values,
-        )?))
+            total = total.checked_add(size).context("Posting count overflow")?;
+            offsets.push(total);
+        }
+        Ok(CudaPostingSizes {
+            sizes: DeviceBuffer::from_host(&self.compute_stream, values)?,
+            offsets: DeviceBuffer::from_host(&self.compute_stream, &offsets)?,
+            total,
+        })
     }
 
     /// Score and select on one stream. Only the selected probes and missing
@@ -126,8 +135,37 @@ impl CudaRuntime {
         variant: DenseKernel,
         options: SelectionOptions,
     ) -> Result<CentroidSelection> {
+        self.with_selection(
+            index,
+            sizes,
+            queries,
+            variant,
+            options,
+            |runtime, _, output| output.read(&runtime.compute_stream),
+        )
+        .map(|selected| {
+            selected.unwrap_or_else(|| CentroidSelection {
+                ids: Vec::new(),
+                scores: Vec::new(),
+                valid: Vec::new(),
+                missing_similarity: vec![0.0; queries.len() / index.dim],
+            })
+        })
+    }
+
+    /// Keep the query and selection buffers alive for a same-stream consumer.
+    /// The consumer must complete or retain its own outstanding accesses.
+    pub(super) fn with_selection<T>(
+        &self,
+        index: &CudaCentroidIndex,
+        sizes: &CudaPostingSizes,
+        queries: &[f32],
+        variant: DenseKernel,
+        options: SelectionOptions,
+        consume: impl FnOnce(&Self, &DeviceBuffer<f32>, &DeviceSelection) -> Result<T>,
+    ) -> Result<Option<T>> {
         ensure!(
-            sizes.0.len() == index.count && queries.len() % index.dim == 0,
+            sizes.sizes.len() == index.count && queries.len() % index.dim == 0,
             "Centroid or query shape mismatch"
         );
         ensure!(
@@ -135,18 +173,13 @@ impl CudaRuntime {
             "Invalid centroid selection limits"
         );
         ensure!(
-            sizes.0.storage().context().as_ref() == self.context.as_ref()
+            sizes.sizes.storage().context().as_ref() == self.context.as_ref()
                 && index.centroids.storage().context().as_ref() == self.context.as_ref(),
             "Centroid selection inputs belong to a different CUDA context"
         );
         let rows = queries.len() / index.dim;
         if rows == 0 || options.bound == 0 {
-            return Ok(CentroidSelection {
-                ids: Vec::new(),
-                scores: Vec::new(),
-                valid: Vec::new(),
-                missing_similarity: vec![0.0; rows],
-            });
+            return Ok(None);
         }
 
         let tokens = u32::try_from(rows)?;
@@ -234,7 +267,7 @@ impl CudaRuntime {
             self.selection.finish(
                 stream, &dense, active, sizes, &mask, &output, centroids, prefix, options,
             )?;
-            output.read(stream)
+            consume(self, &queries, &output)
         })();
         if result.is_err() && stream.synchronize().is_err() {
             std::mem::forget((
@@ -245,13 +278,13 @@ impl CudaRuntime {
                 second,
                 output,
                 index.centroids.storage().clone(),
-                sizes.0.storage().clone(),
+                sizes.sizes.storage().clone(),
                 function.clone(),
                 self.selection.clone(),
                 stream.clone(),
             ));
         }
-        result
+        result.map(Some)
     }
 }
 
@@ -356,7 +389,7 @@ impl SelectionKernels {
         let tokens = u32::try_from(mask.len())?;
         let mut dense = dense.cu_deviceptr();
         let mut keys = keys.cu_deviceptr();
-        let mut sizes = sizes.0.cu_deviceptr();
+        let mut sizes = sizes.sizes.cu_deviceptr();
         let mut mask = mask.cu_deviceptr();
         let mut ids = output.ids.cu_deviceptr();
         let mut scores = output.scores.cu_deviceptr();

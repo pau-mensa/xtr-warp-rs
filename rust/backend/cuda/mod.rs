@@ -20,6 +20,7 @@ pub(crate) mod legacy_runtime;
 pub(crate) mod legacy_selector;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy_transfer;
+mod ranges;
 mod residual;
 mod runtime;
 mod selector;
@@ -27,6 +28,7 @@ mod selector;
 pub use assignment::CudaCentroidAssigner;
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};
 pub use encoding::CudaResidualEncoder;
+pub use ranges::PreparedPostingRanges;
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
 pub use runtime::{cuda_device_count, CudaRuntime};
 pub use selector::{CentroidSelection, CudaPostingSizes, SelectionOptions};

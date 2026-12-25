@@ -9,6 +9,7 @@ mod dense;
 mod encoding;
 mod merger;
 mod native_selector;
+mod posting_ranges;
 mod residual;
 mod selector;
 

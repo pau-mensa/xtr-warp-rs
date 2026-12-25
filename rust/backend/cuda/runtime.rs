@@ -41,6 +41,7 @@ pub struct CudaRuntime {
     pub(super) scoring: ScoringKernels,
     pub(super) dense: DenseKernels,
     pub(super) selection: SelectionKernels,
+    pub(super) prepare_ranges: Function,
 }
 
 impl CudaRuntime {
@@ -56,6 +57,7 @@ impl CudaRuntime {
         let dense = DenseKernels::load(&module).context("Resolving dense centroid kernels")?;
         let selection =
             SelectionKernels::load(&module).context("Resolving centroid selection kernels")?;
+        let prepare_ranges = module.load_function("xtr_prepare_posting_ranges")?;
         let compute_stream = context.new_stream()?;
         let copy_stream = context.new_stream()?;
         Ok(Self {
@@ -67,6 +69,7 @@ impl CudaRuntime {
             scoring,
             dense,
             selection,
+            prepare_ranges,
         })
     }
 
