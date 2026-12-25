@@ -216,6 +216,35 @@ impl TokenScorer {
 }
 
 impl CpuIndex {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn score_selected_token(
+        &self,
+        token: &[f32],
+        ids: &[i32],
+        scores: &[f32],
+        valid: &[u8],
+        filter: Option<&HashSet<i64>>,
+        mut visit: impl FnMut(i64, f32),
+    ) -> Result<()> {
+        let scorer = TokenScorer::new(self, token, false)?;
+        let mut cell_scores = Vec::new();
+        for ((&cell, &score), &valid) in ids.iter().zip(scores).zip(valid) {
+            if valid != 0 {
+                self.score_cell(
+                    usize::try_from(cell)?,
+                    score,
+                    &scorer,
+                    filter,
+                    &mut cell_scores,
+                )?;
+                for &(pid, score) in &cell_scores {
+                    visit(pid, score);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Rank a contiguous [batch, padded tokens, dim] FP32 query buffer.
     /// Subsets may be broadcast (one list) or supplied once per query.
     /// Result lengths can be below k when the sorted budget contains deletions.

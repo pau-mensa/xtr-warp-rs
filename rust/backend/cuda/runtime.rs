@@ -3,7 +3,9 @@ use super::residual::ScoringKernels;
 use super::scoring::RangeScoringKernels;
 use super::selector::SelectionKernels;
 use anyhow::{ensure, Context as _, Result};
-use cuda_core::{launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function, Module};
+use cuda_core::{
+    launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function, IntoResult, Module,
+};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -15,6 +17,16 @@ pub fn cuda_device_count() -> Result<usize> {
     Ok(usize::try_from(
         CudaContext::device_count().context("Querying CUDA devices")?,
     )?)
+}
+
+pub fn cuda_free_bytes(ordinal: usize) -> Result<usize> {
+    let context = CudaContext::new(ordinal)?;
+    context.bind_to_thread()?;
+    let mut free = 0;
+    let mut total = 0;
+    // SAFETY: the CUDA context is current and both size outputs are valid.
+    unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) }.result()?;
+    Ok(free)
 }
 
 pub(super) fn load_packed_module(ordinal: usize) -> Result<(Arc<CudaContext>, Arc<Module>)> {

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import logging
 
-import torch
-
 from . import xtr_warp_rs
 
 logger = logging.getLogger(__name__)
@@ -13,8 +11,9 @@ logger = logging.getLogger(__name__)
 
 def _free_cuda_bytes(device: str) -> int:
     ordinal = int(device.split(":", 1)[1]) if ":" in device else 0
-    free, _ = torch.cuda.mem_get_info(ordinal)
-    return free
+    if not hasattr(xtr_warp_rs, "cuda_free_bytes"):
+        raise RuntimeError("This build does not include CUDA support")
+    return xtr_warp_rs.cuda_free_bytes(ordinal)
 
 
 def compute_device_ratios(devices: list[str], index: str) -> dict[str, float]:
@@ -48,9 +47,7 @@ def compute_device_ratios(devices: list[str], index: str) -> dict[str, float]:
 
 def warn_on_vram_overflow(ratios: dict[str, float], index: str) -> None:
     """Compare VRAM with the rounded shard layout and reference workspace."""
-    if not torch.cuda.is_available() or not any(
-        device.lower().startswith("cuda") for device in ratios
-    ):
+    if not any(device.lower().startswith("cuda") for device in ratios):
         return
     try:
         estimates = xtr_warp_rs.estimate_gpu_shards(index, list(ratios.items()))

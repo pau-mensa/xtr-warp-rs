@@ -128,7 +128,7 @@ impl CudaRuntime {
     /// Score and select on one stream. Only the selected probes and missing
     /// similarities cross back to the host.
     pub fn select_centroids(
-        &mut self,
+        &self,
         index: &CudaCentroidIndex,
         sizes: &CudaPostingSizes,
         queries: &[f32],

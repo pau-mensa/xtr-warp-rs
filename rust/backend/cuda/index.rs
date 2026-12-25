@@ -15,7 +15,8 @@ use anyhow::{ensure, Context, Result};
 use cuda_core::{memory::memcpy_htod_async, DeviceBuffer, PinnedHostBuffer};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 const UPLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -25,6 +26,7 @@ pub struct CudaIndex {
     pub(super) metadata: IndexMetadata,
     pub(super) centroids: CudaCentroidIndex,
     pub(super) sizes: CudaPostingSizes,
+    pub(super) local_sizes: Option<CudaPostingSizes>,
     pub(super) pids: DeviceBuffer<u8>,
     pub(super) pid_width: u32,
     pub(super) residuals: DeviceBuffer<u8>,
@@ -38,7 +40,16 @@ impl CudaIndex {
     pub fn load(index_path: &Path, ordinal: usize) -> Result<Self> {
         let _publication = read_guard(index_path)?;
         let layout = CompactedLayout::open_locked(index_path)?;
-        let metadata = layout.metadata;
+        Self::load_partition(index_path, &layout, 0..layout.sizes.len(), ordinal)
+    }
+
+    pub(crate) fn load_partition(
+        index_path: &Path,
+        layout: &CompactedLayout,
+        cells: Range<usize>,
+        ordinal: usize,
+    ) -> Result<Self> {
+        let metadata = layout.metadata.clone();
         let mut runtime = CudaRuntime::new(ordinal)?;
         let centroids = read_floats(
             &index_path.join("centroids.npy"),
@@ -49,6 +60,13 @@ impl CudaIndex {
         )?;
         let centroids = runtime.upload_centroids(&centroids, metadata.dim)?;
         let sizes = runtime.upload_posting_sizes(&layout.sizes)?;
+        let local_sizes = if cells == (0..layout.sizes.len()) {
+            None
+        } else {
+            let mut list_sizes = vec![0; layout.sizes.len()];
+            list_sizes[cells.clone()].copy_from_slice(&layout.sizes[cells.clone()]);
+            Some(runtime.upload_posting_sizes(&list_sizes)?)
+        };
         let weights = read_floats(
             &index_path.join("bucket_weights.npy"),
             &[1 << metadata.nbits],
@@ -69,8 +87,14 @@ impl CudaIndex {
                 && residual_header.shape == [metadata.num_embeddings, layout.packed_dim],
             "Compacted residual layout changed during load"
         );
-        let pid_bytes = usize::try_from(pid_header.data_len)?;
-        let residual_bytes = usize::try_from(residual_header.data_len)?;
+        let start = layout.offsets[cells.start];
+        let rows = layout.offsets[cells.end] - start;
+        let pid_range = pid_header.row_range(start, rows)?;
+        let residual_range = residual_header.row_range(start, rows)?;
+        pid_file.seek(SeekFrom::Start(pid_range.start))?;
+        residual_file.seek(SeekFrom::Start(residual_range.start))?;
+        let pid_bytes = usize::try_from(pid_range.end - pid_range.start)?;
+        let residual_bytes = usize::try_from(residual_range.end - residual_range.start)?;
         let staging = PinnedHostBuffer::zeroed(
             &runtime.context,
             UPLOAD_BYTES.min(pid_bytes.max(residual_bytes)),
@@ -87,6 +111,7 @@ impl CudaIndex {
             metadata,
             centroids,
             sizes,
+            local_sizes,
             pids,
             pid_width: u32::try_from(pid_header.dtype.element_size())?,
             residuals,

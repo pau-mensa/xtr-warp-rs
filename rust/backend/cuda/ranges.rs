@@ -125,6 +125,7 @@ impl CudaRuntime {
         self.with_posting_ranges(
             centroids,
             sizes,
+            sizes,
             queries,
             tokens_per_query,
             variant,
@@ -140,6 +141,7 @@ impl CudaRuntime {
         &self,
         centroids: &CudaCentroidIndex,
         sizes: &CudaPostingSizes,
+        local_sizes: &CudaPostingSizes,
         queries: &[f32],
         tokens_per_query: usize,
         variant: DenseKernel,
@@ -158,7 +160,7 @@ impl CudaRuntime {
         );
         // Each token selects distinct centroid lists, so this bounds every
         // inclusive row and tile sum in the scan, including partial blocks.
-        sizes
+        local_sizes
             .total
             .checked_mul(i64::try_from(tokens_per_query)?)
             .context("Posting range count exceeds i64")?;
@@ -172,12 +174,12 @@ impl CudaRuntime {
                 let stream = &runtime.compute_stream;
                 let ranges = DevicePostingRanges::new(stream, shape)?;
                 let result = runtime
-                    .enqueue_posting_ranges(shape, selected, sizes, &ranges)
+                    .enqueue_posting_ranges(shape, selected, local_sizes, &ranges)
                     .and_then(|_| consume(runtime, queries, selected, &ranges));
                 if result.is_err() && stream.synchronize().is_err() {
                     std::mem::forget((
                         ranges,
-                        sizes.offsets.storage().clone(),
+                        local_sizes.offsets.storage().clone(),
                         runtime.prepare_ranges.clone(),
                         stream.clone(),
                     ));

@@ -4,7 +4,7 @@ use crate::indexing::{self, BuildDevice, CodecTrainingOptions, FrozenBuildOption
 use crate::storage::tombstones::delete_from_index;
 use crate::storage::{
     compacted::CompactedLayout, embedding_source::NpyEmbeddingSource, npy::NpyHeader,
-    posting_publish::read_guard,
+    posting_publish::read_guard, shard_memory::ShardMemory,
 };
 use numpy::{PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -46,6 +46,42 @@ pub(super) fn estimate_index_memory(
         Ok(bytes)
     };
     estimate().map_err(runtime_error)
+}
+
+#[pyfunction]
+pub(super) fn plan_gpu_shards(
+    py: Python<'_>,
+    index_path: PathBuf,
+    free_bytes: Vec<(String, u64)>,
+) -> PyResult<Vec<(String, f64)>> {
+    py.allow_threads(move || -> anyhow::Result<_> {
+        let devices = free_bytes
+            .iter()
+            .map(|(name, bytes)| Ok((name.parse()?, *bytes)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(ShardMemory::open(&index_path)?
+            .plan(&devices)?
+            .into_iter()
+            .map(|(position, ratio)| (free_bytes[position].0.clone(), ratio))
+            .collect())
+    })
+    .map_err(runtime_error)
+}
+
+#[pyfunction]
+pub(super) fn estimate_gpu_shards(
+    py: Python<'_>,
+    index_path: PathBuf,
+    placement: Vec<(String, f64)>,
+) -> PyResult<Vec<(u64, u64)>> {
+    py.allow_threads(move || -> anyhow::Result<_> {
+        let devices = placement
+            .into_iter()
+            .map(|(name, ratio)| Ok((name.parse()?, ratio)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        ShardMemory::open(&index_path)?.estimate_map(&devices)
+    })
+    .map_err(runtime_error)
 }
 
 /// Build a new index from NPY rows and a saved residual codec.
@@ -296,8 +332,13 @@ pub(super) struct CpuSearcher {
 #[pymethods]
 impl CpuSearcher {
     #[new]
-    #[pyo3(signature = (index_path, centroid_layout="rows"))]
-    fn new(py: Python<'_>, index_path: PathBuf, centroid_layout: &str) -> PyResult<Self> {
+    #[pyo3(signature = (index_path, centroid_layout="rows", mmap=false))]
+    fn new(
+        py: Python<'_>,
+        index_path: PathBuf,
+        centroid_layout: &str,
+        mmap: bool,
+    ) -> PyResult<Self> {
         let layout = match centroid_layout {
             "rows" => CentroidLayout::Rows,
             "panels" => CentroidLayout::Panels,
@@ -308,7 +349,7 @@ impl CpuSearcher {
             },
         };
         let index = py
-            .allow_threads(move || CpuIndex::load_with_centroid_layout(&index_path, layout))
+            .allow_threads(move || CpuIndex::load_snapshot(&index_path, layout, mmap))
             .map_err(runtime_error)?;
         Ok(Self { index })
     }

@@ -16,6 +16,7 @@ from typing import Iterator
 import numpy as np
 
 from . import xtr_warp_rs
+from .device_planner import compute_device_ratios, warn_on_vram_overflow
 from .embedding_input import embedding_path, query_batch
 from .filtering import MetadataStore
 from .hyperparams import optimize as _optimize_hyperparams
@@ -416,7 +417,12 @@ class XTRWarp:
         dtype=np.float32,
         mmap: bool = True,
     ) -> "XTRWarp":
-        """Load a native search snapshot into CPU or CUDA memory."""
+        """Load a snapshot on a device or place whole posting lists across devices.
+
+        A list of devices uses their available memory to choose a placement.
+        A dictionary specifies relative placement weights. CPU postings can
+        be memory-mapped with ``mmap=True``.
+        """
         if self._searcher is not None:
             logger.warning(
                 "Index is already loaded, use free() before calling load() again."
@@ -427,6 +433,8 @@ class XTRWarp:
             ratios = {
                 _device_name(name): float(ratio) for name, ratio in device.items()
             }
+            if len(ratios) != len(device):
+                raise ValueError("Duplicate physical devices in shard map")
         elif isinstance(device, list):
             ratios = self.recommend_device_map(device)
         else:
@@ -436,21 +444,28 @@ class XTRWarp:
         total = sum(ratios.values())
         if not math.isfinite(total) or total <= 0:
             raise ValueError("Device ratios must sum to a finite positive number")
-        active = [name for name, ratio in ratios.items() if ratio > 0]
-        if len(active) != 1:
-            raise ValueError("Select one device for native search")
-        name = active[0]
+        cuda_devices = [name for name in ratios if name.startswith("cuda:")]
         precision = str(dtype).split(".")[-1]
         if precision not in {"float32", "float16", "bfloat16", "float64"}:
             precision = np.dtype(dtype).name
         if precision not in {"float32", "float16", "bfloat16", "float64"}:
             raise ValueError(f"Unsupported search dtype {dtype!r}")
-        if name == "cpu":
-            searcher = xtr_warp_rs.CpuSearcher(self.index)
+        if not cuda_devices:
+            searcher = xtr_warp_rs.CpuSearcher(self.index, mmap=mmap)
+            name = "cpu"
         else:
             if not hasattr(xtr_warp_rs, "CudaSearcher"):
                 raise RuntimeError("This build does not include CUDA support")
-            searcher = xtr_warp_rs.CudaSearcher(self.index, int(name[5:]))
+            warn_on_vram_overflow(ratios, self.index)
+            if len(ratios) == 1:
+                searcher = xtr_warp_rs.CudaSearcher(
+                    self.index, int(cuda_devices[0][5:])
+                )
+            else:
+                searcher = xtr_warp_rs.CudaSearcher.sharded(
+                    self.index, list(ratios.items()), mmap=mmap
+                )
+            name = searcher.scoring_device
         self._metadata = None
         self._load_metadata()
         self._searcher = searcher
@@ -471,9 +486,9 @@ class XTRWarp:
 
     def recommend_device_map(self, devices: list[str]) -> dict[str, float]:
         """Suggest a device map for loading this index."""
-        if len(devices) != 1:
-            raise ValueError("Select one device for native search")
-        return {_device_name(devices[0]): 1.0}
+        return compute_device_ratios(
+            [_device_name(name) for name in devices], self.index
+        )
 
     def optimize_hyperparams(
         self, top_k: int, queries_embeddings: np.ndarray

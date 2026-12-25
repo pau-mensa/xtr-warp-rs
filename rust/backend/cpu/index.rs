@@ -4,12 +4,15 @@ use super::dense::{CentroidLayout, CentroidTable};
 use crate::storage::{
     compacted::CompactedLayout,
     metadata::IndexMetadata,
-    npy::{read_floats, read_payload, Dtype},
+    npy::{read_floats, Dtype, NpyHeader},
     tombstones::load_tombstones,
 };
 use anyhow::{ensure, Result};
+use memmap2::{Mmap, MmapOptions};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::ops::{Deref, Range};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -20,14 +23,54 @@ pub struct CpuIndex {
     pub(super) centroids: CentroidTable,
     pub(super) weights: Vec<f32>,
     pub(super) pids: PidRows,
-    pub(super) residuals: Vec<u8>,
+    pub(super) residuals: PostingBytes,
     pub(super) deleted: HashSet<i64>,
     pools: Mutex<HashMap<usize, Arc<ThreadPool>>>,
 }
 
+pub(super) enum PostingBytes {
+    Owned(Vec<u8>),
+    Mapped(Mmap),
+}
+
+impl Deref for PostingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Mapped(bytes) => bytes,
+        }
+    }
+}
+
+impl PostingBytes {
+    fn load(file: &mut File, header: &NpyHeader, rows: Range<i64>, mmap: bool) -> Result<Self> {
+        if mmap && !rows.is_empty() {
+            let bytes = header.row_range(rows.start, rows.end - rows.start)?;
+            // SAFETY: the publication guard protects opening the generation.
+            // Writers publish replacements by renaming complete files and
+            // never mutate a loaded generation in place.
+            let map = unsafe {
+                MmapOptions::new()
+                    .offset(bytes.start)
+                    .len(usize::try_from(bytes.end - bytes.start)?)
+                    .map(&*file)?
+            };
+            Ok(Self::Mapped(map))
+        } else {
+            Ok(Self::Owned(header.read_rows(
+                file,
+                rows.start,
+                rows.end - rows.start,
+            )?))
+        }
+    }
+}
+
 pub(super) enum PidRows {
-    I32(Vec<u8>),
-    I64(Vec<u8>),
+    I32(PostingBytes),
+    I64(PostingBytes),
 }
 
 impl PidRows {
@@ -54,30 +97,59 @@ impl CpuIndex {
         index_path: &Path,
         centroid_layout: CentroidLayout,
     ) -> Result<Self> {
+        Self::load_snapshot(index_path, centroid_layout, false)
+    }
+
+    pub fn load_snapshot(
+        index_path: &Path,
+        centroid_layout: CentroidLayout,
+        mmap: bool,
+    ) -> Result<Self> {
         let _publication = crate::storage::posting_publish::read_guard(index_path)?;
         let layout = CompactedLayout::open_locked(index_path)?;
-        let metadata = layout.metadata;
+        Self::load_partition(
+            index_path,
+            &layout,
+            0..layout.sizes.len(),
+            centroid_layout,
+            mmap,
+        )
+    }
+
+    pub(crate) fn load_partition(
+        index_path: &Path,
+        layout: &CompactedLayout,
+        cells: Range<usize>,
+        centroid_layout: CentroidLayout,
+        mmap: bool,
+    ) -> Result<Self> {
+        let metadata = layout.metadata.clone();
+        let rows = layout.offsets[cells.start]..layout.offsets[cells.end];
         let offsets = layout
             .offsets
-            .into_iter()
-            .map(usize::try_from)
+            .iter()
+            .map(|&offset| usize::try_from(offset.clamp(rows.start, rows.end) - rows.start))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let (header, bytes) = read_payload(&layout.codes_path)?;
+        let mut pid_file = File::open(&layout.codes_path)?;
+        let header = NpyHeader::read(&mut pid_file)?;
         ensure!(
             header.shape == [metadata.num_embeddings],
             "Compacted PID layout changed during load"
         );
+        let bytes = PostingBytes::load(&mut pid_file, &header, rows.clone(), mmap)?;
         let pids = match header.dtype {
             Dtype::I32 => PidRows::I32(bytes),
             Dtype::I64 => PidRows::I64(bytes),
             _ => anyhow::bail!("Invalid compacted PID dtype"),
         };
-        let (header, residuals) = read_payload(&layout.residuals_path)?;
+        let mut residual_file = File::open(&layout.residuals_path)?;
+        let header = NpyHeader::read(&mut residual_file)?;
         ensure!(
             header.dtype == Dtype::U8
                 && header.shape == [metadata.num_embeddings, layout.packed_dim],
             "Compacted residual layout changed during load"
         );
+        let residuals = PostingBytes::load(&mut residual_file, &header, rows, mmap)?;
         let centroids = read_floats(
             &index_path.join("centroids.npy"),
             &[metadata.num_centroids as i64, metadata.dim as i64],

@@ -27,6 +27,8 @@ mod runtime;
 mod scoring;
 mod search;
 mod selector;
+#[cfg(feature = "native-python")]
+pub(crate) mod sharded;
 
 pub use assignment::CudaCentroidAssigner;
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};
@@ -34,7 +36,7 @@ pub use encoding::CudaResidualEncoder;
 pub use index::CudaIndex;
 pub use ranges::PreparedPostingRanges;
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
-pub use runtime::{cuda_device_count, CudaRuntime};
+pub use runtime::{cuda_device_count, cuda_free_bytes, CudaRuntime};
 pub use scoring::ScoredPostingQuery;
 pub use search::CudaSearchOptions;
 pub use selector::{CentroidSelection, CudaPostingSizes, SelectionOptions};

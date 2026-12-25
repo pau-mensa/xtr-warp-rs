@@ -84,7 +84,7 @@ impl CudaIndex {
         );
         let shape = RangeShape::for_queries(queries, self.metadata.dim, tokens, options.nprobe)?;
         let result = self.runtime.with_posting_ranges(
-            &self.centroids, &self.sizes, queries, tokens,
+            &self.centroids, &self.sizes, self.local_sizes.as_ref().unwrap_or(&self.sizes), queries, tokens,
             DenseKernel::Tile32x64, options, &shape,
             |_, queries, selected, ranges| {
                 let stream = &self.runtime.compute_stream;

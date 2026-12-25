@@ -6,6 +6,8 @@ pub mod embedding_source;
 pub mod metadata;
 pub mod npy;
 pub(crate) mod posting_publish;
+#[cfg(feature = "native-python")]
+pub(crate) mod shard_memory;
 pub mod sharding;
 pub mod tombstones;
 

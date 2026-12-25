@@ -3,6 +3,36 @@
 use anyhow::{ensure, Result};
 use std::ops::Range;
 
+#[cfg(any(feature = "cuda", feature = "native-python"))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SearchDevice {
+    Cpu,
+    Cuda(usize),
+}
+
+#[cfg(any(feature = "cuda", feature = "native-python"))]
+impl SearchDevice {
+    pub(crate) fn is_cuda(self) -> bool {
+        matches!(self, Self::Cuda(_))
+    }
+}
+
+#[cfg(feature = "native-python")]
+impl std::str::FromStr for SearchDevice {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "cpu" => Ok(Self::Cpu),
+            "cuda" => Ok(Self::Cuda(0)),
+            _ => match name.strip_prefix("cuda:") {
+                Some(ordinal) => Ok(Self::Cuda(ordinal.parse()?)),
+                None => anyhow::bail!("Unsupported device {name}"),
+            },
+        }
+    }
+}
+
 pub fn shard_ratio_sum(ratios: &[f64]) -> Result<f64> {
     ensure!(
         ratios

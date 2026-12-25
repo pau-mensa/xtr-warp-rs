@@ -26,6 +26,12 @@ fn cuda_device_count() -> PyResult<usize> {
     Ok(0)
 }
 
+#[cfg(feature = "cuda")]
+#[pyfunction]
+fn cuda_free_bytes(ordinal: usize) -> PyResult<usize> {
+    cuda::cuda_free_bytes(ordinal).map_err(runtime_error)
+}
+
 enum DecoderBackend {
     Cpu,
     #[cfg(feature = "cuda")]
@@ -348,11 +354,14 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(cpu::recover_compaction, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::embedding_count, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::estimate_index_memory, module)?)?;
+    module.add_function(wrap_pyfunction!(cpu::plan_gpu_shards, module)?)?;
+    module.add_function(wrap_pyfunction!(cpu::estimate_gpu_shards, module)?)?;
     #[cfg(feature = "cuda")]
     {
         module.add_class::<PackedScorer>()?;
         module.add_class::<DenseScorer>()?;
         module.add_class::<cuda_search::CudaSearcher>()?;
+        module.add_function(wrap_pyfunction!(cuda_free_bytes, module)?)?;
     }
     module.add_function(wrap_pyfunction!(cuda_device_count, module)?)?;
     Ok(())
