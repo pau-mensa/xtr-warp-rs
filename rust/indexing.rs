@@ -531,6 +531,7 @@ fn ensure_empty_directory(index_path: &Path) -> Result<()> {
         let name = name.to_string_lossy();
         ensure!(
             name == ".compaction.lock"
+                || name == "build_state.json"
                 || ((name.starts_with(".compaction-") || name == CHECKPOINT)
                     && item.file_type()?.is_dir()),
             "Output index directory already contains {}",

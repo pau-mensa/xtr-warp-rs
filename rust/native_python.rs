@@ -345,6 +345,9 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(cpu::append_centroids, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::add_from_npy, module)?)?;
     module.add_function(wrap_pyfunction!(cpu::update_from_npy, module)?)?;
+    module.add_function(wrap_pyfunction!(cpu::recover_compaction, module)?)?;
+    module.add_function(wrap_pyfunction!(cpu::embedding_count, module)?)?;
+    module.add_function(wrap_pyfunction!(cpu::estimate_index_memory, module)?)?;
     #[cfg(feature = "cuda")]
     {
         module.add_class::<PackedScorer>()?;

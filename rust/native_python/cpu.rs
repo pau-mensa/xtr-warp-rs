@@ -2,10 +2,51 @@ use super::runtime_error;
 use crate::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
 use crate::indexing::{self, BuildDevice, CodecTrainingOptions, FrozenBuildOptions, KMeansOptions};
 use crate::storage::tombstones::delete_from_index;
+use crate::storage::{
+    compacted::CompactedLayout, embedding_source::NpyEmbeddingSource, npy::NpyHeader,
+    posting_publish::read_guard,
+};
 use numpy::{PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::path::PathBuf;
+
+#[pyfunction]
+pub(super) fn recover_compaction(index_path: PathBuf) -> PyResult<()> {
+    let _publication = read_guard(&index_path).map_err(runtime_error)?;
+    Ok(())
+}
+
+#[pyfunction]
+pub(super) fn embedding_count(path: PathBuf) -> PyResult<usize> {
+    NpyEmbeddingSource::open(&path)
+        .map(|source| source.num_docs())
+        .map_err(runtime_error)
+}
+
+#[pyfunction]
+pub(super) fn estimate_index_memory(
+    index_path: PathBuf,
+) -> PyResult<std::collections::HashMap<&'static str, u64>> {
+    let estimate = || -> anyhow::Result<_> {
+        let _publication = read_guard(&index_path)?;
+        let layout = CompactedLayout::open_locked(&index_path)?;
+        let cells = u64::try_from(layout.metadata.num_centroids)?;
+        let mut bytes = std::collections::HashMap::from([
+            ("centroids", cells * u64::try_from(layout.metadata.dim)? * 4),
+            ("bucket_weights", 4 << layout.metadata.nbits),
+            ("pids", NpyHeader::open(&layout.codes_path)?.data_len),
+            (
+                "residuals",
+                NpyHeader::open(&layout.residuals_path)?.data_len,
+            ),
+            ("sizes_and_offsets", (2 * cells + 1) * 8),
+        ]);
+        bytes.insert("total", bytes.values().sum());
+        Ok(bytes)
+    };
+    estimate().map_err(runtime_error)
+}
 
 /// Build a new index from NPY rows and a saved residual codec.
 #[pyfunction]
