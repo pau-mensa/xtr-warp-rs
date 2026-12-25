@@ -3,6 +3,7 @@
 mod assignment;
 mod dense;
 mod encoding;
+mod index;
 pub(crate) mod kmeans;
 #[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
 pub(crate) mod legacy;
@@ -28,6 +29,7 @@ mod selector;
 pub use assignment::CudaCentroidAssigner;
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};
 pub use encoding::CudaResidualEncoder;
+pub use index::CudaIndex;
 pub use ranges::PreparedPostingRanges;
 pub use residual::{CudaPackedIndex, PackedScores, ScoreKernel, SelectedCell};
 pub use runtime::{cuda_device_count, CudaRuntime};
