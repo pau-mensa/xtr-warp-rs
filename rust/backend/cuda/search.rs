@@ -14,6 +14,7 @@ pub struct CudaSearchOptions {
     pub k: usize,
     pub max_candidates: usize,
     pub batch_size: usize,
+    /// Maximum candidate rows scored in one window, even for an oversized query.
     pub max_rows_per_query: usize,
 }
 

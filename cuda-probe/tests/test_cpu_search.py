@@ -280,8 +280,11 @@ class CpuSearchTests(unittest.TestCase):
         self.assertEqual(
             searcher.search(queries[0], top_k=5, nprobe=1, bound=1), [[(2, 1.0)]]
         )
-        with self.assertRaisesRegex(RuntimeError, "exceeding the 1-row budget"):
-            searcher.search(queries, top_k=5, nprobe=1, bound=1, max_rows_per_query=1)
+        expected = searcher.search(queries, top_k=5, nprobe=1, bound=1)
+        self.assertEqual(
+            searcher.search(queries, top_k=5, nprobe=1, bound=1, max_rows_per_query=1),
+            expected,
+        )
         self.assertEqual(
             searcher.search(
                 queries[0],
