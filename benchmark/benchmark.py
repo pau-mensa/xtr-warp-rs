@@ -1,42 +1,20 @@
-# /// script
-# dependencies = [
-#    "beir>=2.2.0",
-#    "fast_plaid==1.7.0.2110",
-#    "ranx",
-#    "psutil",
-#    "pyyaml",
-#    "duckdb"
-# ]
-# ///
-
 import argparse
 import gc
-import glob
 import json
 import math
 import os
-import shutil
 import statistics
-import sys
 import threading
 import time
+from contextlib import contextmanager, nullcontext
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-PY_PKG = REPO_ROOT / "python"
-
-for entry in (REPO_ROOT, PY_PKG):
-    entry_str = str(entry)
-    if entry_str not in sys.path:
-        sys.path.insert(0, entry_str)
-
 import numpy as np
 import psutil
-import torch
-from fast_plaid import search
-from pylate import models
+from xtr_warp import xtr_warp_rs
 from xtr_warp.evaluation import evaluate, load_beir
 from xtr_warp.search import XTRWarp
 
@@ -59,27 +37,18 @@ def get_cpu_memory_mb():
     return total / 1024 / 1024
 
 
-def get_gpu_memory_mb():
-    if torch.cuda.is_available():
-        return torch.cuda.memory_allocated() / 1024 / 1024
-    return 0
-
-
-def get_gpu_peak_mb():
-    if torch.cuda.is_available():
-        return torch.cuda.max_memory_allocated() / 1024 / 1024
-    return 0
-
-
-def reset_gpu_peak():
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
+def _gpu_free_bytes():
+    try:
+        return sum(
+            xtr_warp_rs.cuda_free_bytes(ordinal)
+            for ordinal in range(xtr_warp_rs.cuda_device_count())
+        )
+    except RuntimeError:
+        return 0
 
 
 def get_stable_baseline():
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
     readings = []
     for _ in range(10):
@@ -89,7 +58,9 @@ def get_stable_baseline():
 
 
 class MemoryMonitor:
-    def __init__(self, sample_interval=0.005):
+    def __init__(self, sample_interval=0.005, *, cuda=False):
+        self.cuda = cuda
+        self.gpu_baseline = 0
         self.cpu_baseline = None
         self.cpu_peak = 0
         self.gpu_peak = 0
@@ -102,7 +73,9 @@ class MemoryMonitor:
     def _monitor(self):
         while self.monitoring:
             current_cpu = get_cpu_memory_mb()
-            current_gpu = get_gpu_memory_mb()
+            current_gpu = (
+                (self.gpu_baseline - _gpu_free_bytes()) / 2**20 if self.cuda else 0
+            )
 
             self.cpu_samples.append(current_cpu)
             if current_cpu > self.cpu_peak:
@@ -121,9 +94,7 @@ class MemoryMonitor:
 
     def start(self):
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            reset_gpu_peak()
+        self.gpu_baseline = _gpu_free_bytes() if self.cuda else 0
 
         self.cpu_baseline = self._sample_baseline()
         self.cpu_peak = self.cpu_baseline
@@ -144,14 +115,9 @@ class MemoryMonitor:
             self.cpu_peak = current_cpu
 
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
         final_cpu_peak = self.cpu_peak
         final_gpu_peak = self.gpu_peak
-
-        torch_gpu_peak = get_gpu_peak_mb()
-        final_gpu_peak = max(final_gpu_peak, torch_gpu_peak)
 
         cpu_baseline = self.cpu_baseline if self.cpu_baseline is not None else 0
         cpu_p95 = _percentile(self.cpu_samples, 0.95)
@@ -217,25 +183,35 @@ def _embedding_chunk_sort_key(path: str) -> tuple[int, int | str]:
     return (1, name)
 
 
-def _load_documents_embeddings(embeddings_dir: Path) -> list[torch.Tensor]:
+def _load_documents_embeddings(embeddings_dir: Path) -> list[np.ndarray]:
     documents_embeddings = []
-    npy_files = glob.glob(os.path.join(embeddings_dir, "*.npy"))
-    embd_files = sorted(
-        [path for path in npy_files if "doclens" not in path],
-        key=_embedding_chunk_sort_key,
+    sidecars = sorted(
+        embeddings_dir.glob("*.doclens.npy"), key=_embedding_chunk_sort_key
     )
-    doclens_files = sorted(
-        [path for path in npy_files if "doclens" in path],
-        key=_embedding_chunk_sort_key,
-    )
-    for embd_f, doclen_f in zip(embd_files, doclens_files):
-        flat = torch.from_numpy(np.load(embd_f))
-        sidecar = torch.from_numpy(np.load(doclen_f))
+    for sidecar in sidecars:
+        flat = np.load(
+            sidecar.with_name(sidecar.name.removesuffix(".doclens.npy") + ".npy"),
+            mmap_mode="r",
+        )
         counter = 0
-        for doc_len in sidecar:
+        for doc_len in np.load(sidecar):
             documents_embeddings.append(flat[counter : counter + doc_len])
             counter += doc_len
     return documents_embeddings
+
+
+@contextmanager
+def _document_cache(root):
+    """Expose just paired document arrays to the streaming index reader."""
+    with TemporaryDirectory(prefix="xtr-warp-benchmark-") as directory:
+        path = Path(directory)
+        for sidecar in root.glob("*.doclens.npy"):
+            values = sidecar.with_name(
+                sidecar.name.removesuffix(".doclens.npy") + ".npy"
+            )
+            for source in (values, sidecar):
+                (path / source.name).symlink_to(source.resolve())
+        yield path
 
 
 def measure_single_query_latency(
@@ -249,10 +225,7 @@ def measure_single_query_latency(
 
     Each iteration submits exactly one query and waits for its result before
     starting the next — this is the opposite of the throughput benchmark's
-    batch_size=1024 concurrent search. For GPU runs we `cuda.synchronize()`
-    before starting and after finishing each measurement so the timer
-    captures end-to-end latency (submission + kernels + D2H), not just
-    async submission.
+    batch workload. Search returns ranked results on the host.
 
     `search_fn(query_tensor)` is a framework-specific closure that performs
     exactly one search — callers bind their own config (num_threads, nprobe,
@@ -271,7 +244,6 @@ def measure_single_query_latency(
     if n_queries == 0:
         return None
 
-    cuda = torch.cuda.is_available()
     latencies_ms: list[float] = []
     total_iters = num_samples + warmup
 
@@ -280,12 +252,8 @@ def measure_single_query_latency(
         # which could unfairly benefit any caching path.
         q = queries_embeddings[i % n_queries : (i % n_queries) + 1]
 
-        if cuda:
-            torch.cuda.synchronize()
         t0 = time.perf_counter()
         _ = search_fn(q)
-        if cuda:
-            torch.cuda.synchronize()
         t1 = time.perf_counter()
 
         if i >= warmup:
@@ -324,11 +292,11 @@ def run_xtr_warp(
     print(f"🏗️  Building index for {dataset_name}...")
     # print(f"Document shape: {documents_embeddings[0].shape}")
 
-    index_monitor = MemoryMonitor()
+    index_monitor = MemoryMonitor(cuda=str(config["device"]).startswith("cuda"))
     index_monitor.start()
 
     start_index = time.time()
-    if config["device"] == "cuda":
+    if not config.get("reuse_index", False):
         index.create(
             embeddings_source=embeddings_source,  # embeddings_path,
             kmeans_niters=4,
@@ -352,10 +320,10 @@ def run_xtr_warp(
 
     print(f"🔍 Searching on {dataset_name}...")
 
-    precision_dtype = getattr(torch, config["precision"])
+    precision_dtype = config["precision"]
     index.load(config["device"], dtype=precision_dtype, mmap=config.get("mmap", False))
 
-    search_monitor = MemoryMonitor()
+    search_monitor = MemoryMonitor(cuda=str(config["device"]).startswith("cuda"))
     search_monitor.start()
 
     start_search = time.time()
@@ -380,7 +348,7 @@ def run_xtr_warp(
         f"GPU: +{search_memory['gpu_increase_mb']:.2f} MB"
     )
 
-    large_queries_embeddings = torch.cat(
+    large_queries_embeddings = np.concatenate(
         ([queries_embeddings] * ((1000 // queries_embeddings.shape[0]) + 1))[:1000]
     )[:10000]
 
@@ -522,7 +490,7 @@ def run_pylate(
 
     retriever = retrieve.ColBERT(index=index)
 
-    index_monitor = MemoryMonitor()
+    index_monitor = MemoryMonitor(cuda=str(config["device"]).startswith("cuda"))
     index_monitor.start()
 
     start = time.time()
@@ -542,7 +510,7 @@ def run_pylate(
         f"GPU: +{index_memory['gpu_increase_mb']:.2f} MB"
     )
 
-    search_monitor = MemoryMonitor()
+    search_monitor = MemoryMonitor(cuda=str(config["device"]).startswith("cuda"))
     search_monitor.start()
 
     start = time.time()
@@ -560,7 +528,7 @@ def run_pylate(
         f"GPU: +{search_memory['gpu_increase_mb']:.2f} MB"
     )
 
-    large_queries_embeddings = torch.cat(
+    large_queries_embeddings = np.concatenate(
         ([queries_embeddings] * ((1000 // queries_embeddings.shape[0]) + 1))[:1000]
     )
 
@@ -629,7 +597,9 @@ def run_fast_plaid(
     dataset_name,
     output_dir,
 ):
-    print(f"\n=== 🚀 FastPlaid Evaluation ===")
+    from fast_plaid import search
+
+    print("\n=== 🚀 FastPlaid Evaluation ===")
 
     pre_index_memory = get_stable_baseline()
     print(f"🧠 Memory before FastPlaid index: {pre_index_memory:.2f} MB")
@@ -639,12 +609,11 @@ def run_fast_plaid(
 
     print(f"🏗️  Building index for {dataset_name}...")
 
-    index_monitor = MemoryMonitor()
+    index_monitor = MemoryMonitor(cuda=str(config["device"]).startswith("cuda"))
     index_monitor.start()
 
     start_index = time.time()
-    if config["device"] == "cuda":
-        index.create(documents_embeddings=documents_embeddings, kmeans_niters=4)
+    index.create(documents_embeddings=documents_embeddings, kmeans_niters=4)
     end_index = time.time()
 
     index_memory = index_monitor.stop()
@@ -659,7 +628,7 @@ def run_fast_plaid(
 
     print(f"🔍 Searching on {dataset_name}...")
 
-    search_monitor = MemoryMonitor()
+    search_monitor = MemoryMonitor(cuda=str(config["device"]).startswith("cuda"))
     search_monitor.start()
 
     start_search = time.time()
@@ -680,7 +649,7 @@ def run_fast_plaid(
         f"GPU: +{search_memory['gpu_increase_mb']:.2f} MB"
     )
 
-    large_queries_embeddings = torch.cat(
+    large_queries_embeddings = np.concatenate(
         ([queries_embeddings] * ((1000 // queries_embeddings.shape[0]) + 1))[:1000]
     )
 
@@ -821,7 +790,16 @@ def main():
         default=False,
         help="Whether to use streaming for efficient memory usage if possible",
     )
+    parser.add_argument(
+        "--reuse-index", action="store_true", help="Search an existing XTR-WARP index"
+    )
     args = parser.parse_args()
+    if args.reuse_index and (
+        args.n_docs is not None or not Path(args.config).stem.startswith("xtr-warp_")
+    ):
+        parser.error(
+            "--reuse-index requires an XTR-WARP config and the original document set"
+        )
 
     config_path = Path(args.config)
     config_name = config_path.stem
@@ -829,6 +807,7 @@ def main():
 
     with open(config_path, "r") as f:
         config = yaml.safe_load(f)
+    config["reuse_index"] = args.reuse_index
 
     dataset_name = args.dataset
     experiments_dir = Path(config_path).parent
@@ -838,15 +817,6 @@ def main():
     print(f"🚀 Starting evaluation for dataset: {dataset_name}")
     print(f"Framework: {framework}, Experiment ID: {experiment_id}")
     print(f"Config: {config}")
-
-    model = models.ColBERT(
-        model_name_or_path="answerdotai/answerai-colbert-small-v1",
-        query_length=QUERY_LENGTH.get(dataset_name, 32),
-        document_length=300,
-    )
-
-    shutil.rmtree(dataset_name, ignore_errors=True)
-    os.makedirs(dataset_name, exist_ok=True)
 
     print(f"📚 Loading BEIR dataset: {dataset_name}")
     documents, queries, qrels, documents_ids = load_beir(
@@ -892,106 +862,82 @@ def main():
 
     embeddings_dir = Path(f"embeddings/{dataset_name}")
     embeddings_dir.mkdir(exist_ok=True)
-    docs_emb_path = embeddings_dir / f"documents_embeddings_{dataset_name}.npy"
-    first_chunk_path = embeddings_dir / f"documents_embeddings_{dataset_name}_0.npy"
-    queries_emb_path = embeddings_dir / f"queries_embeddings_{dataset_name}.pt"
-    documents_embeddings = None
+    first_chunk = embeddings_dir / f"documents_embeddings_{dataset_name}_0.npy"
+    query_path = embeddings_dir / f"queries_embeddings_{dataset_name}.npy"
+    if not query_path.is_file() or (not args.reuse_index and not first_chunk.is_file()):
+        if args.n_docs is not None or args.n_queries is not None:
+            parser.error("Build a full embedding cache before benchmarking a subset")
+        try:
+            from pylate import models
+        except ImportError as error:
+            raise RuntimeError(
+                f"Provide an NPY embedding cache at {embeddings_dir} or install the optional encoder"
+            ) from error
 
-    if first_chunk_path.exists() and queries_emb_path.exists():
-        if framework != "xtr-warp" or (framework == "xtr-warp" and not args.stream):
-            print(f"📂 Loading cached embeddings from {embeddings_dir}")
-            documents_embeddings = _load_documents_embeddings(embeddings_dir)
-            embeddings_source = documents_embeddings
-        elif framework == "xtr-warp" and args.stream:
-            print("Skipping embeddings load, stream mode enabled")
-            embeddings_source = str(docs_emb_path.parents[0])
-
-        queries_embeddings = torch.load(queries_emb_path)
-        if args.n_queries is not None:
-            queries_embeddings = queries_embeddings[: args.n_queries]
-    else:
-        print(f"🧠 Encoding queries for {dataset_name}...")
-        queries_embeddings = model.encode(
-            list(queries.values()),
-            batch_size=256,
-            show_progress_bar=True,
-            is_query=True,
+        model = models.ColBERT(
+            model_name_or_path="answerdotai/answerai-colbert-small-v1",
+            query_length=QUERY_LENGTH.get(dataset_name, 32),
+            document_length=300,
         )
-
-        queries_embeddings = torch.Tensor(np.array(queries_embeddings))
-        queries_embeddings = torch.cat(tensors=[queries_embeddings], dim=0)
-
-        torch.save(queries_embeddings, queries_emb_path)
-
-        print(f"🧠 Encoding documents for {dataset_name}...")
-        if args.docs_per_file is None:
-            documents_embeddings = model.encode(
-                [document["text"] for document in documents],
+        if not query_path.is_file():
+            encoded = model.encode(
+                list(queries.values()),
                 batch_size=256,
                 show_progress_bar=True,
-                is_query=False,
+                is_query=True,
             )
-            documents_embeddings = [
-                torch.tensor(doc_emb) for doc_emb in documents_embeddings
-            ]
-            embeddings_source = documents_embeddings
-            flat = torch.cat(documents_embeddings, dim=0)
-            np.save(first_chunk_path, flat.numpy())
-            doclens = torch.tensor(
-                [d.shape[0] for d in documents_embeddings], dtype=torch.long
+            np.save(
+                query_path, np.asarray(encoded, dtype=np.float32), allow_pickle=False
             )
-            doclens_path = str(docs_emb_path).replace(".npy", "_0.doclens.npy")
-            np.save(doclens_path, doclens.numpy())
-        else:
-            total_docs = len(documents)
-            counter = 0
-            it = 0
-            while counter < total_docs:
-                batch_docs = documents[counter : counter + args.docs_per_file]
-                batch_embeddings = model.encode(
-                    [document["text"] for document in batch_docs],
+
+        if not first_chunk.is_file() and not args.reuse_index:
+            chunk_size = args.docs_per_file or len(documents)
+            for chunk, start in enumerate(range(0, len(documents), chunk_size)):
+                encoded = model.encode(
+                    [
+                        document["text"]
+                        for document in documents[start : start + chunk_size]
+                    ],
                     batch_size=256,
                     show_progress_bar=True,
                     is_query=False,
                 )
-                batch_embeddings = [
-                    torch.tensor(doc_emb) for doc_emb in batch_embeddings
-                ]
-                flat = torch.cat(batch_embeddings, dim=0)
-                doclens = torch.tensor(
-                    [d.shape[0] for d in batch_embeddings], dtype=torch.long
+                path = (
+                    embeddings_dir / f"documents_embeddings_{dataset_name}_{chunk}.npy"
                 )
                 np.save(
-                    str(docs_emb_path).replace(".npy", f"_{it}.npy"),
-                    flat.numpy(),
+                    path, np.concatenate(encoded, dtype=np.float32), allow_pickle=False
                 )
                 np.save(
-                    str(docs_emb_path).replace(".npy", f"_{it}.doclens.npy"),
-                    doclens.numpy(),
+                    path.with_suffix(".doclens.npy"),
+                    np.array([len(doc) for doc in encoded], dtype=np.int64),
                 )
-                counter += args.docs_per_file
-                it += 1
 
-            if framework != "xtr-warp" or (framework == "xtr-warp" and not args.stream):
-                print(f"📂 Loading cached embeddings from {embeddings_dir}")
-                documents_embeddings = _load_documents_embeddings(embeddings_dir)
-                embeddings_source = documents_embeddings
-            else:
-                print("Skipping embeddings load, stream mode enabled")
-                embeddings_source = str(docs_emb_path.parents[0])
-        print(f"💾 Saved embeddings to {embeddings_dir}")
+    queries_embeddings = np.load(query_path, mmap_mode="r")[: len(queries)]
+    stream_documents = framework == "xtr-warp" and args.stream and args.n_docs is None
+    documents_embeddings = (
+        None
+        if args.reuse_index or stream_documents
+        else _load_documents_embeddings(embeddings_dir)[: len(documents)]
+    )
 
     if framework == "xtr-warp":
-        output_data = run_xtr_warp(
-            config,
-            documents,
-            queries,
-            qrels,
-            documents_ids,
-            embeddings_source,
-            queries_embeddings,
-            dataset_name,
+        source = (
+            _document_cache(embeddings_dir)
+            if stream_documents and not args.reuse_index
+            else nullcontext(documents_embeddings)
         )
+        with source as embeddings_source:
+            output_data = run_xtr_warp(
+                config,
+                documents,
+                queries,
+                qrels,
+                documents_ids,
+                embeddings_source,
+                queries_embeddings,
+                dataset_name,
+            )
     elif framework == "pylate":
         output_data = run_pylate(
             config,

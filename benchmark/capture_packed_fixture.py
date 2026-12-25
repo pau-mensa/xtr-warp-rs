@@ -1,11 +1,10 @@
-"""Capture a small packed-residual reference from an existing CUDA index."""
+"""Capture a small packed-residual reference from an saved index."""
 
 import argparse
 import json
 from pathlib import Path
 
 import numpy as np
-import torch
 
 
 def main():
@@ -16,19 +15,15 @@ def main():
     args = parser.parse_args()
     index = Path(".indices") / args.dataset
     query_path = (
-        Path("embeddings") / args.dataset / f"queries_embeddings_{args.dataset}.pt"
+        Path("embeddings") / args.dataset / f"queries_embeddings_{args.dataset}.npy"
     )
-    query = (
-        torch.load(query_path, map_location="cpu", weights_only=True)[0, 0]
-        .float()
-        .cuda()
-    )
-    centroids = torch.from_numpy(np.load(index / "centroids.npy")).float().cuda()
-    centroid_scores = torch.einsum("cd,d->c", centroids, query)
+    query = np.asarray(np.load(query_path, mmap_mode="r")[0, 0], dtype=np.float32)
+    centroids = np.load(index / "centroids.npy").astype(np.float32)
+    centroid_scores = centroids @ query
     sizes = np.load(index / "sizes.compacted.npy")
     offsets = np.load(index / "offsets.compacted.npy")
     cid = next(
-        c for c in centroid_scores.topk(32).indices.cpu().tolist() if sizes[c] > 0
+        c for c in np.argsort(-centroid_scores, kind="stable")[:32] if sizes[c] > 0
     )
     count = min(32, int(sizes[cid]))
     start = int(offsets[cid])
@@ -41,18 +36,15 @@ def main():
     bits = np.unpackbits(packed, axis=1).reshape(count, len(query), nbits)
     bucket_ids = (bits * (1 << np.arange(nbits))).sum(axis=-1)
     weights = np.load(index / "bucket_weights.npy").astype(np.float32)
-    decoded = torch.from_numpy(weights[bucket_ids]).cuda()
-    expected = centroid_scores[cid] + torch.einsum(
-        "nd,nd->n", decoded, query.expand(count, -1)
-    )
+    expected = centroid_scores[cid] + weights[bucket_ids] @ query
     args.output.mkdir(parents=True, exist_ok=True)
     for key, value in {
-        "query": query.cpu().numpy(),
+        "query": query,
         "weights": weights,
         "centroid_id": np.array([cid], np.int64),
-        "centroid_score": centroid_scores[cid].cpu().numpy().reshape(1),
+        "centroid_score": centroid_scores[cid].reshape(1),
         "packed": packed,
-        "scores": expected.cpu().numpy(),
+        "scores": expected,
     }.items():
         np.save(args.output / (key + ".npy"), value)
 

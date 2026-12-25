@@ -2,6 +2,26 @@
 
 ## Quick Start
 
+Use an environment with the local XTR-WARP CPU or CUDA extension installed, plus
+`psutil`, `pyyaml` and `ranx`. Query caches are NumPy arrays at
+`embeddings/<dataset>/queries_embeddings_<dataset>.npy`. Document embeddings
+use paired `.npy` and `.doclens.npy` chunks in the same directory. To reuse a
+saved index, pass `--reuse-index`.
+
+The cached XTR-WARP benchmark and the kernel diagnostics run with the native
+wheel. The optional encoder and comparison frameworks are installed separately.
+
+Run the public CUDA search comparison against the archived control from the
+repository root.
+
+```bash
+python benchmark/cuda_search_adapter.py --output /tmp/public-native-search.json
+```
+
+The measured comparison is in [public native search report](baselines/cuda-migration/public-native-search.md).
+GPU memory in the YAML benchmark is a sampled change in free memory across
+visible devices.
+
 Run all benchmarks across all datasets and configurations:
 ```bash
 uv run benchmark/run_benchmark.py --docs-per-file 25000 --stream

@@ -28,7 +28,7 @@ Compared to the current SOTA (FastPlaid), xtr-warp-rs focuses on doing less work
 
 **Memory**: During search WARP reduces peak CPU memory by **60%** on average vs FastPlaid, reaching **82%** on individual datasets. The sharded execution mode treats RAM+VRAM as a unified pool and cuts peak GPU memory by another **38%** on average over pure CUDA. During index creation the VRAM usage is around **10%** less, with an optional streaming mode that reduces it further by **66%** at a **20-25%** speed cost.
 
-The [historical benchmark section](#benchmarks) covers the previous runtime. The [native CUDA comparison](benchmark/baselines/cuda-migration/public-native-search.json) reports measured migration throughput.
+The [historical benchmark section](#benchmarks) covers the previous runtime. The [native CUDA comparison](benchmark/baselines/cuda-migration/public-native-search.md) reports measured migration throughput.
 
 &nbsp;
 

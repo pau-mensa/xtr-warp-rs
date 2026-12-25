@@ -1,6 +1,6 @@
 """Reproduce the CUDA result-budget experiment on saved D=96/D=128 indexes.
 
-Run from the repository root with the legacy extension installed. The JSON
+Run from the repository root with the native CUDA wheel installed. The JSON
 report records paired timings, ranking comparisons, quality metrics and input hashes.
 """
 
@@ -15,7 +15,6 @@ from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
-import torch
 from xtr_warp import XTRWarp, xtr_warp_rs
 
 
@@ -99,17 +98,16 @@ def main():  # noqa: PLR0915
 
     index_path = Path(".indices") / args.dataset
     query_path = (
-        Path("embeddings") / args.dataset / f"queries_embeddings_{args.dataset}.pt"
+        Path("embeddings") / args.dataset / f"queries_embeddings_{args.dataset}.npy"
     )
-    queries_cpu = torch.load(query_path, map_location="cpu", weights_only=True)
-    queries = queries_cpu.to(device="cuda", dtype=torch.float32)
+    queries = np.load(query_path, mmap_mode="r")
     qrels = load_qrels(args.dataset, Path("evaluation_datasets"))
     if len(qrels) != len(queries):
         error = f"Expected {len(queries)} query judgments, got {len(qrels)}"
         raise ValueError(error)
 
     idx = XTRWarp(index=str(index_path))
-    idx.load("cuda", dtype=torch.float32)
+    idx.load("cuda", dtype=np.float32)
     bound, nprobe, threshold, default_budget, t_prime = idx.optimize_hyperparams(
         args.top_k, queries
     )
@@ -123,7 +121,6 @@ def main():  # noqa: PLR0915
     budgets = {"default": default_budget, "top_k": args.top_k}
     for budget in budgets.values():
         idx.search(queries[:warmup], max_candidates=budget, **options)
-    torch.cuda.synchronize()
 
     runs = {name: [] for name in budgets}
     first_results = {}
@@ -133,16 +130,12 @@ def main():  # noqa: PLR0915
         order = list(budgets) if round_idx % 2 == 0 else list(reversed(budgets))
         for name in order:
             budget = budgets[name]
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
             started = time.perf_counter()
             results = idx.search(queries, max_candidates=budget, **options)
-            torch.cuda.synchronize()
             elapsed = time.perf_counter() - started
             run = {
                 "seconds": elapsed,
                 "qps": len(queries) / elapsed,
-                "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                 **quality(results, qrels, args.top_k),
             }
             if name in first_results:
@@ -162,8 +155,7 @@ def main():  # noqa: PLR0915
     report = {
         "dataset": args.dataset,
         "query_shape": list(queries.shape),
-        "torch": torch.__version__,
-        "gpu": torch.cuda.get_device_name(),
+        "gpu": xtr_warp_rs.cuda_device_name(0),
         "index_metadata": json.loads((index_path / "metadata.json").read_text()),
         "sha256": {str(path): sha256(path) for path in input_files},
         "options": options
@@ -187,7 +179,7 @@ def main():  # noqa: PLR0915
     # Freeze a compact set of exact reference queries and ranked outputs for
     # differential tests in a separate environment. The full inputs are
     # identified by their hashes in the JSON report.
-    fixtures = {"queries": queries_cpu[:32].numpy()}
+    fixtures = {"queries": queries[:32]}
     for name, results in first_results.items():
         pids = np.full((len(fixtures["queries"]), args.top_k), -1, dtype=np.int64)
         scores = np.full(pids.shape, -np.inf, dtype=np.float32)

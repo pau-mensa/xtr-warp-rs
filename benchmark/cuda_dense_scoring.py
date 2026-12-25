@@ -7,9 +7,8 @@ import statistics
 from pathlib import Path
 
 import numpy as np
-import torch
 from cuda_migration_baseline import sha256
-from xtr_warp_cuda_probe import DenseScorer
+from xtr_warp.xtr_warp_rs import DenseScorer, cuda_device_name
 
 
 def compare_scores(reference, actual):
@@ -41,57 +40,34 @@ def main():  # noqa: PLR0915
     args = parser.parse_args()
     if min([args.rounds, args.repeats, *args.rows]) <= 0:
         parser.error("rounds, repeats and row counts must be positive")
-    torch.set_float32_matmul_precision("highest")
     centroid_path = Path(".indices") / args.dataset / "centroids.npy"
     query_path = (
-        Path("embeddings") / args.dataset / f"queries_embeddings_{args.dataset}.pt"
+        Path("embeddings") / args.dataset / f"queries_embeddings_{args.dataset}.npy"
     )
     centroids = np.ascontiguousarray(np.load(centroid_path), dtype=np.float32)
-    queries = (
-        torch.load(query_path, map_location="cpu", weights_only=True)
-        .float()
-        .reshape(-1, centroids.shape[1])
-        .contiguous()
-        .numpy()
+    queries = np.ascontiguousarray(
+        np.load(query_path, mmap_mode="r").reshape(-1, centroids.shape[1]),
+        dtype=np.float32,
     )
     if max(args.rows) > len(queries):
         parser.error("requested more rows than the saved queries provide")
     native = DenseScorer(centroids)
-    centroid_gpu = torch.from_numpy(centroids).cuda()
-    variants = ["torch", "16x32", "32x64"]
+    variants = ["16x32", "32x64"]
     rng = random.Random(42)
     measurements = {}
     for m in args.rows:
         query = queries[:m]
-        query_gpu = torch.from_numpy(query).cuda()
-        output = torch.empty((m, len(centroids)), dtype=torch.float32, device="cuda")
-        torch.mm(query_gpu, centroid_gpu.T, out=output)
-        torch.cuda.synchronize()
-        reference = output.cpu().numpy()
-        for variant in variants[1:]:
+        reference = query @ centroids.T
+        for variant in variants:
             native.score(query, variant)
         runs = {variant: [] for variant in variants}
         for _ in range(args.rounds):
             order = variants.copy()
             rng.shuffle(order)
             for variant in order:
-                if variant == "torch":
-                    start, end = (
-                        torch.cuda.Event(enable_timing=True),
-                        torch.cuda.Event(enable_timing=True),
-                    )
-                    start.record()
-                    for _ in range(args.repeats):
-                        torch.mm(query_gpu, centroid_gpu.T, out=output)
-                    end.record()
-                    end.synchronize()
-                    run = dict(kernel_ms=start.elapsed_time(end) / args.repeats)
-                else:
-                    scores, kernel_ms = native.score(
-                        query, variant, repeats=args.repeats
-                    )
-                    run = dict(kernel_ms=kernel_ms, **compare_scores(reference, scores))
-                    del scores
+                scores, kernel_ms = native.score(query, variant, repeats=args.repeats)
+                run = dict(kernel_ms=kernel_ms, **compare_scores(reference, scores))
+                del scores
                 runs[variant].append(run)
                 print(f"M={m} {variant}: {run}", flush=True)
         measurements[str(m)] = dict(
@@ -104,8 +80,7 @@ def main():  # noqa: PLR0915
     report = dict(
         dataset=args.dataset,
         centroid_shape=list(centroids.shape),
-        torch=torch.__version__,
-        gpu=torch.cuda.get_device_name(),
+        gpu=cuda_device_name(0),
         precision="FP32, highest",
         rounds=args.rounds,
         repeats=args.repeats,

@@ -1,4 +1,4 @@
-"""Paired CPU search experiment with the installed Torch-free probe wheel."""
+"""Paired CPU search experiment with memory-mapped and owned posting buffers."""
 
 import argparse
 import json
@@ -7,8 +7,7 @@ import statistics
 import time
 from pathlib import Path
 
-import torch
-import xtr_warp_cuda_probe as probe
+import numpy as np
 from cuda_migration_baseline import compare, load_qrels, quality, sha256
 from xtr_warp import XTRWarp, xtr_warp_rs
 
@@ -25,39 +24,43 @@ def main():  # noqa: C901, PLR0915
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--conditions", default="")
     parser.add_argument(
+        "--baseline", type=Path, help="Compare against a saved CPU control report"
+    )
+    parser.add_argument(
         "--compare-layouts", action="store_true", help="Compare native rows and panels"
     )
     args = parser.parse_args()
     if min(args.queries, args.rounds, *args.threads) <= 0:
         parser.error("queries, rounds and thread counts must be positive")
 
-    torch.set_num_threads(1)
     index_path = Path(".indices") / args.dataset
     query_path = (
-        Path("embeddings") / args.dataset / f"queries_embeddings_{args.dataset}.pt"
+        Path("embeddings") / args.dataset / f"queries_embeddings_{args.dataset}.npy"
     )
-    queries = (
-        torch.load(query_path, map_location="cpu", weights_only=True)[: args.queries]
-        .float()
-        .contiguous()
-    )
+    queries = np.load(query_path, mmap_mode="r")[: args.queries]
     qrels = load_qrels(args.dataset, Path("evaluation_datasets"))[: len(queries)]
-    legacy = XTRWarp(index=str(index_path))
+    mapped = XTRWarp(index=str(index_path))
     start = time.perf_counter()
-    legacy.load("cpu", dtype=torch.float32, mmap=True)
-    legacy_load = time.perf_counter() - start
+    mapped.load("cpu", dtype=np.float32, mmap=True)
+    mapped_load = time.perf_counter() - start
     start = time.perf_counter()
-    native = probe.CpuSearcher(index_path)
+    native = xtr_warp_rs.CpuSearcher(index_path)
     native_load = time.perf_counter() - start
     panel_searcher = None
     panel_load = None
-    modes = ("legacy", "native")
+    modes = ("mapped", "native")
     if args.compare_layouts:
         start = time.perf_counter()
-        panel_searcher = probe.CpuSearcher(index_path, centroid_layout="panels")
+        panel_searcher = xtr_warp_rs.CpuSearcher(index_path, centroid_layout="panels")
         panel_load = time.perf_counter() - start
         modes = ("native", "panels")
-    bound, nprobe, threshold, budget, t_prime = legacy.optimize_hyperparams(10, queries)
+    control = None if args.baseline is None else json.loads(args.baseline.read_text())
+    if control is not None and (
+        control["dataset"] != args.dataset
+        or control["query_shape"] != list(queries.shape)
+    ):
+        parser.error("The control report must use the same dataset and query shape")
+    bound, nprobe, threshold, budget, t_prime = mapped.optimize_hyperparams(10, queries)
     options = {
         "top_k": 10,
         "bound": bound,
@@ -66,8 +69,13 @@ def main():  # noqa: C901, PLR0915
         "max_candidates": budget,
         "t_prime": t_prime,
     }
+    if control is not None:
+        options = control["options"]
+        controls = {
+            (group["num_threads"], group["int8"]): group["median_qps"]["legacy"]
+            for group in control["runs"]
+        }
     runs = []
-    numpy_queries = queries.numpy()
     for threads in args.threads:
         for int8 in (False, True):
             os.environ["XTR_WARP_INT8"] = str(int(int8))
@@ -75,8 +83,8 @@ def main():  # noqa: C901, PLR0915
             def search(
                 name, count, threads=threads, int8=int8
             ) -> list[list[tuple[int, float]]]:
-                if name == "legacy":
-                    return legacy.search(
+                if name == "mapped":
+                    return mapped.search(
                         queries[:count],
                         show_progress=False,
                         num_threads=threads,
@@ -84,7 +92,7 @@ def main():  # noqa: C901, PLR0915
                     )
                 searcher = panel_searcher if name == "panels" else native
                 return searcher.search(
-                    numpy_queries[:count], int8=int8, num_threads=threads, **options
+                    queries[:count], int8=int8, num_threads=threads, **options
                 )
 
             for mode in modes:
@@ -114,11 +122,20 @@ def main():  # noqa: C901, PLR0915
                 mode: statistics.median(r[mode]["qps"] for r in group["rounds"])
                 for mode in modes
             }
+            if (
+                control is not None
+                and (threads, int8) in controls
+                and "mapped" in modes
+            ):
+                previous = controls[threads, int8]
+                group["legacy_qps"] = previous
+                group["qps_change_percent"] = 100 * (
+                    group["median_qps"]["mapped"] / previous - 1
+                )
             runs.append(group)
-    legacy.free()
+    mapped.free()
     inputs = [
         query_path,
-        Path(probe.xtr_warp_cuda_probe.__file__),
         Path(xtr_warp_rs.__file__),
         index_path / "metadata.json",
         index_path / "centroids.npy",
@@ -130,10 +147,9 @@ def main():  # noqa: C901, PLR0915
     report = {
         "dataset": args.dataset,
         "query_shape": list(queries.shape),
-        "torch": torch.__version__,
         "conditions": args.conditions,
-        "torch_num_threads": torch.get_num_threads(),
-        "legacy_load_seconds": legacy_load,
+        "baseline": None if args.baseline is None else str(args.baseline),
+        "mapped_load_seconds": mapped_load,
         "native_load_seconds": native_load,
         "panel_load_seconds": panel_load,
         "options": options,

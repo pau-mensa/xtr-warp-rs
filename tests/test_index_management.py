@@ -666,14 +666,12 @@ def test_centroid_expansion_with_outliers():
     meta_after = _load_metadata()
     centroids_after = meta_after["num_centroids"]
 
-    # With 200 docs * 128 tokens = 25600 embeddings, many should be outliers
-    # and trigger expansion (if threshold check fires).
-    # Note: expansion may or may not trigger depending on the threshold.
-    # We just verify it doesn't crash and metadata stays consistent.
     assert meta_after["num_passages"] == NUM_DOCS + 200
     assert meta_after["num_embeddings"] == (NUM_DOCS + 200) * DOC_LEN
-    # If expansion triggered, centroids should have increased
-    assert centroids_after >= centroids_before
+    assert centroids_after > centroids_before
+    sizes = np.load(os.path.join(INDEX_DIR, "sizes.compacted.npy"))
+    assert len(sizes) == centroids_after
+    assert not sizes[centroids_before:].any()
 
     _cleanup()
 
