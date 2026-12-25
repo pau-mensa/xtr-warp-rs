@@ -134,7 +134,7 @@ mod tests {
     use serde::Deserialize;
 
     #[test]
-    fn encodes_frozen_torch_rows_with_half_rounding_and_repeated_boundaries() -> Result<()> {
+    fn encodes_frozen_reference_rows_with_half_rounding_and_repeated_boundaries() -> Result<()> {
         #[derive(Deserialize)]
         struct Variant {
             nbits: u8,

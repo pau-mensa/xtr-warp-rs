@@ -1,4 +1,4 @@
-//! Seekable, Torch-free reads of token rows from an NPY embedding source.
+//! Seekable, Reads of token rows from an NPY embedding source.
 
 use super::npy::{Dtype, NpyHeader};
 use anyhow::{bail, ensure, Context, Result};

@@ -1,4 +1,4 @@
-//! Torch-independent indexing from a saved residual codec.
+//! Native indexing from a saved residual codec.
 
 mod codec;
 pub(crate) mod incremental;

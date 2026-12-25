@@ -1,4 +1,4 @@
-//! Torch-free single-GPU search with host document reduction as a reference.
+//! Single-GPU search with host document reduction as a reference.
 
 use super::{CudaIndex, ScoredPostingQuery, SelectionOptions};
 use crate::backend::cpu::search::{finish_ranked, CpuSearchResult};

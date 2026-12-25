@@ -1,4 +1,4 @@
-//! Native FP32 dense centroid scoring, independent of Torch.
+//! Native FP32 dense centroid scoring.
 
 use super::CudaRuntime;
 use anyhow::{ensure, Context, Result};

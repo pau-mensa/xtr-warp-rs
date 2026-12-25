@@ -5,22 +5,6 @@ mod dense;
 mod encoding;
 mod index;
 pub(crate) mod kmeans;
-#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
-pub(crate) mod legacy;
-#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
-pub(crate) mod legacy_assignment;
-#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
-pub(crate) mod legacy_dense;
-#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
-pub(crate) mod legacy_encoding;
-#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
-pub(crate) mod legacy_merger;
-#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
-pub(crate) mod legacy_runtime;
-#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
-pub(crate) mod legacy_selector;
-#[cfg(all(feature = "legacy-torch", xtr_has_cuda_shim))]
-pub(crate) mod legacy_transfer;
 mod ranges;
 mod residual;
 mod runtime;

@@ -11,7 +11,6 @@
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License">
   <a href="https://github.com/rust-lang/rust"><img src="https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white" alt="rust"></a>
   <a href="https://github.com/pyo3"><img src="https://img.shields.io/badge/PyO₃-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white" alt="PyO₃"></a>
-  <a href="https://github.com/LaurentMazare/tch-rs"><img src="https://img.shields.io/badge/tch--rs-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white" alt="tch-rs"></a>
 </p>
 <div align="center">
     Decompression-free multi-vector retrieval
@@ -29,7 +28,7 @@ Compared to the current SOTA (FastPlaid), xtr-warp-rs focuses on doing less work
 
 **Memory**: During search WARP reduces peak CPU memory by **60%** on average vs FastPlaid, reaching **82%** on individual datasets. The sharded execution mode treats RAM+VRAM as a unified pool and cuts peak GPU memory by another **38%** on average over pure CUDA. During index creation the VRAM usage is around **10%** less, with an optional streaming mode that reduces it further by **66%** at a **20-25%** speed cost.
 
-Check the [benchmark section](#benchmarks) for detailed comparisons.
+The [historical benchmark section](#benchmarks) covers the previous runtime. The [native CUDA comparison](benchmark/baselines/cuda-migration/public-native-search.json) reports measured migration throughput.
 
 &nbsp;
 
@@ -39,17 +38,10 @@ Check the [benchmark section](#benchmarks) for detailed comparisons.
 uv pip install xtr-warp-rs
 ```
 
-## PyTorch Compatibility
-
-xtr-warp-rs supports three torch versions:
-
-| xtr-warp-rs Version | PyTorch Version | Installation Command                |
-| ------------------- | --------------- | ----------------------------------- |
-| 2.1.0.2110        | 2.11.0          | `uv pip install xtr-warp-rs==2.1.0.2110` |
-| 2.1.0.2100        | 2.10.0          | `uv pip install xtr-warp-rs==2.1.0.2100` |
-| 2.1.0.290         | 2.9.0           | `uv pip install xtr-warp-rs==2.1.0.290` |
-| 2.1.0.280         | 2.8.0           | `uv pip install xtr-warp-rs==2.1.0.280` |
-| 2.1.0.270         | 2.7.0           | `uv pip install xtr-warp-rs==2.1.0.270` |
+The CPU wheel runs on systems without a CUDA driver. The Linux CUDA wheel is
+distributed as `xtr-warp-rs-cuda` and exposes the same `xtr_warp` Python module.
+Use one of these distributions per environment. CUDA search requires an NVIDIA
+driver compatible with CUDA 13 and a GPU with compute capability 8.0 or newer.
 
 ### Build from Source
 
@@ -72,18 +64,28 @@ pip install uv
 ```bash
 git clone git@github.com:pau-mensa/xtr-warp-rs.git
 cd xtr-warp-rs
-make install # or make install-gpu if you have a GPU available
-make build
+make install
 ```
+
+To build the CUDA extension, install the CUDA 13 development components and
+Clang, set `CUDA_TOOLKIT_PATH` to the toolkit location, and run `make install-gpu`.
+The extension ships with embedded PTX. See `scripts/build_cuda_kernels.sh` for
+rebuilding it with the pinned Rust CUDA toolchain.
 
 ## ⚡️ Quick Start
 
 ```python
-import torch
+import numpy as np
 from xtr_warp import XTRWarp
 
 idx = XTRWarp(index="my_index")
 embedding_dim = 128
+rng = np.random.default_rng(42)
+
+
+def embeddings(*shape):
+    return rng.standard_normal(shape, dtype=np.float32)
+
 
 # 1. Create the index with document metadata
 metadata = [
@@ -92,26 +94,26 @@ metadata = [
     # ... one dict per document
 ]
 idx.create(
-    embeddings_source=[torch.randn(300, embedding_dim) for _ in range(100)],
+    embeddings_source=[embeddings(300, embedding_dim) for _ in metadata],
     device="cpu",
     metadata=metadata,
 )
-idx.load(device="cpu", dtype=torch.float32)
+idx.load(device="cpu", dtype=np.float32)
 
 # 2. Search (returns list of lists of (passage_id, score) tuples)
-results = idx.search(queries_embeddings=torch.randn(2, 50, embedding_dim), top_k=10)
+results = idx.search(queries_embeddings=embeddings(2, 50, embedding_dim), top_k=10)
 
 # 3. Filter by metadata, then search only matching documents
 subset = idx.filter("category = ? AND year >= ?", ["science", 2024])
-results = idx.search(queries_embeddings=torch.randn(2, 50, embedding_dim), top_k=10, subset=subset)
+results = idx.search(queries_embeddings=embeddings(2, 50, embedding_dim), top_k=10, subset=subset)
 
 # 4. Incremental mutations (metadata can be attached to new documents too)
-new_ids = idx.add(new_docs, metadata=[{"category": "art", "year": 2025}])
-idx.update(passage_ids=[5], embeddings_source=[torch.randn(200, embedding_dim)])
-idx.delete(passage_ids=[2, 8])
+new_ids = idx.add([embeddings(200, embedding_dim)], metadata=[{"category": "art", "year": 2025}])
+idx.update(passage_ids=[1], embeddings_source=[embeddings(200, embedding_dim)])
+idx.delete(passage_ids=[0])
 
 # 5. Searches immediately reflect all changes
-results = idx.search(queries_embeddings=torch.randn(2, 50, embedding_dim), top_k=10)
+results = idx.search(queries_embeddings=embeddings(2, 50, embedding_dim), top_k=10)
 
 # 6. Compact when convenient
 idx.compact()
@@ -279,7 +281,7 @@ cuda_streams                None        Per-device CUDA stream pool size for mer
 
 The `create()` method accepts embeddings from multiple sources:
 
-- **In-memory**: `list[torch.Tensor]` or `torch.Tensor` - embeddings already loaded in memory
+- **In-memory**: `list[np.ndarray]` or `np.ndarray` - embeddings already loaded in memory
 - **Path-based**: `str` or `Path` - path to a directory or file containing `.npy` embeddings (enables streaming)
 
 ```python
@@ -318,11 +320,11 @@ xtr_warp.create(
 )
 
 # Load the index
-xtr_warp.load(device="cpu", dtype=torch.float32)
+xtr_warp.load(device="cpu", dtype=np.float32)
 
 # Search for 2 queries, each with 50 tokens, each token is a 128-dim vector
 scores = xtr_warp.search(
-    queries_embeddings=torch.randn(2, 50, embedding_dim),
+    queries_embeddings=embeddings(2, 50, embedding_dim),
     top_k=10,
 )
 
@@ -383,7 +385,7 @@ To help with memory management the API also exposes the `load` and `free` method
 ```python
 Parameter                 Default        Description
 device                    "auto"         Where to load the index. Accepts a single device str ("cpu", "cuda", "cuda:0", "auto"), a list[str] (auto-computed shard ratios filling accelerator VRAM first), or a dict[str, float] mapping each device to an explicit ratio
-dtype                     torch.float32  Dtype to use for the centroids and bucket weights. Lowers the memory footprint but can cause alterations in retrieval metrics
+dtype                     np.float32  Query precision. The native search engines store centroid scores in FP32.
 mmap                      True           Whether or not to load the large tensors ("codes" and "residuals") using memory mapping. Applied to CPU shards only when sharding is enabled
 ```
 
@@ -421,7 +423,7 @@ When the ratio of tombstoned passages exceeds `compact_threshold`, compaction ru
 
 ```python
 new_ids = xtr_warp.add(
-    embeddings_source=[torch.randn(200, 128) for _ in range(10)],
+    embeddings_source=[embeddings(200, 128) for _ in range(10)],
 )
 ```
 
@@ -446,7 +448,7 @@ supports CPU and CUDA-enabled builds and uses the saved codec.
 ```python
 xtr_warp.update(
     passage_ids=[0, 1],
-    embeddings_source=[torch.randn(200, 128), torch.randn(150, 128)],
+    embeddings_source=[embeddings(200, 128), embeddings(150, 128)],
 )
 ```
 

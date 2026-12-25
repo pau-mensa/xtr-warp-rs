@@ -11,11 +11,12 @@ on:
       - 'rust/native_python.rs'
       - 'rust/native_python/**'
       - 'rust/lib.rs'
-      - 'python/xtr_warp/__init__.py'
+      - 'rust/storage/**'
+      - 'rust/indexing/**'
+      - 'python/xtr_warp/**'
       - 'pyproject.toml'
       - 'scripts/build_cuda_kernels.sh'
       - 'Cargo.toml'
-      - 'build.rs'
 
 jobs:
   cpu-only-wheel:

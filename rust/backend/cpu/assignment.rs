@@ -71,7 +71,7 @@ impl CpuCentroidAssigner {
                         queries.extend(tile.iter().map(|value| value.to_f32()));
                         self.centroids.score_tile(&queries, &mut scores);
                         rounded.resize(scores.len(), f16::ZERO);
-                        // Torch takes argmax after converting the accumulated
+                        // The saved codec takes argmax after converting the accumulated
                         // dot to half. Values that tie there keep the first ID.
                         rounded.convert_from_f32_slice(&scores);
                         for (row, code) in rounded.chunks_exact(self.centroids.stride()).zip(codes)

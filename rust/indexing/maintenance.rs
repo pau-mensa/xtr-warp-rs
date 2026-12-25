@@ -1,4 +1,4 @@
-//! Torch-independent full maintenance over the standard chunk files.
+//! Native full maintenance over the standard chunk files.
 
 use super::codec::write_f32;
 use crate::backend::cpu::{codec_stats::nearest_rank_75, residual::decode_packed_bytes};

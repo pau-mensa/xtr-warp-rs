@@ -98,11 +98,6 @@ pub fn nearest_rank_75(norms: &mut [f32]) -> Result<f32> {
     Ok(*value)
 }
 
-#[cfg(feature = "legacy-torch")]
-pub(crate) fn enabled() -> bool {
-    std::env::var("XTR_WARP_NATIVE_CODEC_STATS").as_deref() == Ok("1")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

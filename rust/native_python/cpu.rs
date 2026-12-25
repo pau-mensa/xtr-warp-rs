@@ -323,7 +323,7 @@ pub(super) fn delete_passages(
         .map_err(runtime_error)
 }
 
-/// Torch-independent CPU search over the existing compacted index format.
+/// native CPU search over the existing compacted index format.
 #[pyclass]
 pub(super) struct CpuSearcher {
     index: CpuIndex,

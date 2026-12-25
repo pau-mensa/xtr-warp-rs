@@ -21,11 +21,6 @@ def _load_extension() -> ModuleType | None:
         except ModuleNotFoundError as error:
             if error.name != module_name:
                 raise
-        except ImportError:
-            # Legacy wheels may require Torch's shared libraries to be loaded
-            # before importing the extension. Native wheels import directly.
-            import_module("torch")
-            return import_module(module_name)
 
     warn(
         "xtr_warp_rs module not found. Please build the Rust extension with "
@@ -55,6 +50,9 @@ def __getattr__(name: str) -> type | ModuleType | None:
 try:
     __version__ = _pkg_version("xtr-warp-rs")
 except PackageNotFoundError:
-    __version__ = "0.1"
+    try:
+        __version__ = _pkg_version("xtr-warp-rs-cuda")
+    except PackageNotFoundError:
+        __version__ = "0.1"
 
 __all__ = ["XTRWarp", "evaluate", "load_beir", "xtr_warp_rs"]

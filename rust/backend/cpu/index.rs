@@ -1,4 +1,4 @@
-//! Owned compacted posting buffers for the Torch-independent CPU engine.
+//! Owned compacted posting buffers for the native CPU engine.
 
 use super::dense::{CentroidLayout, CentroidTable};
 use crate::storage::{
