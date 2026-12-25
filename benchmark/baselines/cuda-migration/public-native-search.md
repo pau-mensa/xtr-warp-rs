@@ -17,7 +17,7 @@ three warmed rounds on an RTX 5090 with driver 615.71.09.
 
 The public path matched the standalone native reference scores and ordered
 top-10 IDs in all four cases. The earlier standalone comparison matched the
-previous backend's ranking within (7.63\times 10^{-6}) in shared scores.
+previous backend's ranking with a maximum shared-score difference of 0.00000763.
 The native CUDA path uses a host document reducer, so workloads with large
 posting lists still transfer candidate PIDs and scores to the host.
 
