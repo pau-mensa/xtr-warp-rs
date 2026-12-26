@@ -1,7 +1,7 @@
 use super::{dlpack::CudaArray, runtime_error};
 use crate::backend::cuda::{
-    query::PreparedQueries, sharded::ShardedIndex, CudaIndex, CudaRuntime, CudaSearchOptions,
-    SelectionOptions,
+    query::PreparedQueries, rerank::RerankWorkspace, sharded::ShardedIndex, CudaIndex, CudaRuntime,
+    CudaSearchOptions, SelectionOptions,
 };
 use numpy::{PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -75,6 +75,27 @@ impl QueryArray {
             },
         }
     }
+}
+
+fn upload_arrays(
+    runtime: &CudaRuntime,
+    arrays: Vec<QueryArray>,
+    segments: Vec<(usize, usize)>,
+    len: usize,
+    round_half: bool,
+) -> PyResult<PreparedQueries> {
+    let device = PreparedQueries::new(runtime, len).map_err(runtime_error)?;
+    let result = (|| {
+        for (array, (start, len)) in arrays.iter().zip(segments) {
+            array.copy(runtime, &device, start, len, round_half)?;
+        }
+        device.check(runtime)
+    })();
+    if result.is_err() && runtime.synchronize_queries().is_err() {
+        std::mem::forget(arrays);
+    }
+    result.map_err(runtime_error)?;
+    Ok(device)
 }
 
 /// Standalone CUDA index search.
@@ -190,17 +211,12 @@ impl CudaSearcher {
             .checked_mul(tokens)
             .and_then(|n| n.checked_mul(dim))
             .ok_or_else(|| PyValueError::new_err("Query shape overflow"))?;
-        let device = PreparedQueries::new(runtime, len).map_err(runtime_error)?;
-        let result = (|| {
-            for (i, (array, rows)) in arrays.iter().zip(spans).enumerate() {
-                array.copy(runtime, &device, i * tokens * dim, rows * dim, round_half)?;
-            }
-            device.check(runtime)
-        })();
-        if result.is_err() && runtime.synchronize_queries().is_err() {
-            std::mem::forget(arrays);
-        }
-        result.map_err(runtime_error)?;
+        let segments = spans
+            .into_iter()
+            .enumerate()
+            .map(|(i, rows)| (i * tokens * dim, rows * dim))
+            .collect();
+        let device = upload_arrays(runtime, arrays, segments, len, round_half)?;
         Ok(CudaQueryBatch {
             device,
             batch,
@@ -312,5 +328,135 @@ impl CudaSearcher {
             CudaSearchIndex::Single(index) => index.metadata(),
             CudaSearchIndex::Sharded(index) => index.metadata(),
         }
+    }
+}
+
+#[pyclass]
+pub(super) struct CudaReranker {
+    runtime: CudaRuntime,
+}
+
+#[pymethods]
+impl CudaReranker {
+    #[new]
+    fn new(ordinal: usize) -> PyResult<Self> {
+        Ok(Self {
+            runtime: CudaRuntime::new(ordinal).map_err(runtime_error)?,
+        })
+    }
+
+    fn prepare_queries(&self, queries: &Bound<'_, PyAny>) -> PyResult<CudaQueryBatch> {
+        let input = QueryArray::new(queries, &self.runtime)?;
+        let (batch, tokens, dim) = match *input.shape() {
+            [tokens, dim] => (1, tokens, dim),
+            [batch, tokens, dim] => (batch, tokens, dim),
+            _ => return Err(PyValueError::new_err("Expected a 2D or 3D query array")),
+        };
+        let len = batch
+            .checked_mul(tokens)
+            .and_then(|n| n.checked_mul(dim))
+            .ok_or_else(|| PyValueError::new_err("Query shape overflow"))?;
+        let device = upload_arrays(&self.runtime, vec![input], vec![(0, len)], len, false)?;
+        Ok(CudaQueryBatch {
+            device,
+            batch,
+            tokens,
+            dim,
+        })
+    }
+
+    fn rerank(
+        &self,
+        queries: PyRef<'_, CudaQueryBatch>,
+        query: usize,
+        documents: &Bound<'_, PyList>,
+        passage_ids: Vec<i64>,
+        top_k: usize,
+    ) -> PyResult<Vec<(i64, f32)>> {
+        let dim = queries.dim;
+        if query >= queries.batch
+            || documents.len() != passage_ids.len()
+            || passage_ids.iter().any(|&pid| pid < 0)
+        {
+            return Err(PyValueError::new_err(
+                "Invalid reranking query or candidate list",
+            ));
+        }
+        if passage_ids.is_empty() || top_k == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Preserving passage ID order in slots makes tie ordering independent
+        // of the order in which the caller supplies the candidates.
+        let mut order = passage_ids.into_iter().enumerate().collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&(_, pid)| pid);
+        let runtime = &self.runtime;
+        let workspace = RerankWorkspace::new(runtime, order.len()).map_err(runtime_error)?;
+        let limit = (64 * 1024 * 1024) / size_of::<f32>();
+        let mut arrays = Vec::new();
+        let mut segments = Vec::new();
+        let mut offsets = vec![0];
+        let mut elements = 0usize;
+        let mut first = 0;
+        let start_query = query * queries.tokens * dim;
+        for (slot, &(i, _)) in order.iter().enumerate() {
+            let item = documents.get_item(i)?;
+            let array = QueryArray::new(&item, runtime)?;
+            let [rows, width] = *array.shape() else {
+                return Err(PyValueError::new_err("Expected a document matrix"));
+            };
+            if rows == 0 || width != dim {
+                return Err(PyValueError::new_err(
+                    "Expected a nonempty document matrix with the query dimension",
+                ));
+            }
+            let len = rows
+                .checked_mul(dim)
+                .ok_or_else(|| PyValueError::new_err("Document shape overflow"))?;
+            if !arrays.is_empty() && len > limit.saturating_sub(elements) {
+                let packed = upload_arrays(
+                    runtime,
+                    std::mem::take(&mut arrays),
+                    std::mem::take(&mut segments),
+                    elements,
+                    false,
+                )?;
+                workspace
+                    .score(
+                        &queries.device.values,
+                        start_query,
+                        queries.tokens,
+                        dim,
+                        &packed.values,
+                        &offsets,
+                        first,
+                    )
+                    .map_err(runtime_error)?;
+                offsets.truncate(1);
+                elements = 0;
+                first = slot;
+            }
+            segments.push((elements, len));
+            elements = elements
+                .checked_add(len)
+                .ok_or_else(|| PyValueError::new_err("Document batch size overflow"))?;
+            offsets.push((elements / dim) as u64);
+            arrays.push(array);
+        }
+        let packed = upload_arrays(runtime, arrays, segments, elements, false)?;
+        workspace
+            .score(
+                &queries.device.values,
+                start_query,
+                queries.tokens,
+                dim,
+                &packed.values,
+                &offsets,
+                first,
+            )
+            .map_err(runtime_error)?;
+        let pids = order.into_iter().map(|(_, pid)| pid).collect::<Vec<_>>();
+        let ranked = workspace.finish(&pids, top_k).map_err(runtime_error)?;
+        Ok(ranked.passage_ids.into_iter().zip(ranked.scores).collect())
     }
 }

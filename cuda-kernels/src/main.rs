@@ -11,6 +11,7 @@ mod merger;
 mod native_selector;
 mod posting_ranges;
 mod query;
+mod rerank;
 mod residual;
 mod search;
 mod selector;

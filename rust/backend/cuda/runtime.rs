@@ -64,6 +64,8 @@ pub struct CudaRuntime {
     pub(super) range_scoring: RangeScoringKernels,
     pub(super) search: SearchKernels,
     pub(super) query: QueryKernels,
+    #[cfg(feature = "native-python")]
+    pub(super) maxsim: Function,
 }
 
 impl CudaRuntime {
@@ -83,6 +85,8 @@ impl CudaRuntime {
         let range_scoring = RangeScoringKernels::load(&module)?;
         let search = SearchKernels::load(&module)?;
         let query = QueryKernels::load(&module)?;
+        #[cfg(feature = "native-python")]
+        let maxsim = module.load_function("xtr_rerank_maxsim")?;
         let compute_stream = context.new_stream()?;
         let copy_stream = context.new_stream()?;
         Ok(Self {
@@ -98,6 +102,8 @@ impl CudaRuntime {
             range_scoring,
             search,
             query,
+            #[cfg(feature = "native-python")]
+            maxsim,
         })
     }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from xtr_warp import XTRWarp, xtr_warp_rs
+from xtr_warp.rerank import rerank_with_maxsim
 
 
 def _device_count():
@@ -95,3 +96,21 @@ def test_two_gpu_shards_match_single_gpu(tmp_path, reverse):
     devices = [("cuda:0", 0.6), ("cuda:1", 0.4)]
     index.load(dict(reversed(devices) if reverse else devices))
     _assert_equal(expected, index.search(queries, **options))
+
+
+def test_cuda_maxsim_reranking_keeps_ties_and_negative_scores():
+    queries = np.array([[[1, 0], [0, 1]], [[0, 1], [1, 0]]], dtype=np.float32)
+    docs = [
+        np.array(matrix, dtype=np.float32)
+        for matrix in ([[-1, -3], [-3, -1]], [[-1, -1]], [[-4, -4]], [[1, 2]])
+    ]
+    options = dict(
+        queries_embeddings=queries,
+        documents_embeddings=docs,
+        candidates=[[(2, 0), (1, 0), (0, 0), (3, 0)], []],
+        top_k=3,
+        max_rerank=3,
+    )
+    expected = rerank_with_maxsim(**options, device="cpu")
+    assert expected == [[(0, -2.0), (1, -2.0), (2, -8.0)], []]
+    _assert_equal(expected, rerank_with_maxsim(**options, device="cuda:0"))

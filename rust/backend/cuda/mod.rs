@@ -7,6 +7,8 @@ mod index;
 pub(crate) mod kmeans;
 pub(crate) mod query;
 mod ranges;
+#[cfg(feature = "native-python")]
+pub(crate) mod rerank;
 mod residual;
 mod runtime;
 mod scoring;

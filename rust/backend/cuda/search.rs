@@ -426,22 +426,21 @@ impl CudaIndex {
             )?
         };
         let ranked = workspace.ranker.rank(runtime, &workspace.totals)?;
-        let mut pointers = [
-            ranked.cu_deviceptr(),
-            self.documents.pointer(),
-            workspace.deleted.cu_deviceptr(),
-            workspace
-                .output
-                .slice(query * workspace.k * 2..(query + 1) * workspace.k * 2)?
-                .cu_deviceptr(),
-        ];
-        let mut args = pointers.iter_mut().map(arg).collect::<Vec<_>>();
-        let mut candidates = workspace.candidates;
-        let mut deleted = workspace.deleted.len() as u64;
-        let mut k = u32::try_from(workspace.k)?;
-        args.extend([arg(&mut candidates), arg(&mut deleted), arg(&mut k)]);
-        // SAFETY: ranking completed on this stream and this query owns its output slice.
-        unsafe { launch(runtime, &runtime.search.write, 1, 1, &mut args) }
+        let result = workspace
+            .output
+            .slice(query * workspace.k * 2..(query + 1) * workspace.k * 2)?;
+        // SAFETY: this query owns the output slice, and the rank run and
+        // tombstones were initialized on this stream.
+        unsafe {
+            runtime.write_ranked_results(
+                ranked,
+                self.documents.pointer(),
+                Some(&workspace.deleted),
+                result.cu_deviceptr(),
+                workspace.candidates,
+                u32::try_from(workspace.k)?,
+            )
+        }
     }
 }
 
@@ -536,28 +535,61 @@ impl SearchWorkspace {
         runtime: &CudaRuntime,
         batch: usize,
     ) -> Result<Vec<CpuSearchResult>> {
-        let len = batch * self.k * 2;
-        let view = self.output.slice(0..len)?;
-        // SAFETY: the result kernels initialized the entire prefix and share
-        // its allocation and stream with this read.
-        let prefix =
-            unsafe { DeviceBuffer::<i64>::from_storage_copy(view.storage().clone(), len)? };
-        let output = prefix.to_host_vec(&runtime.compute_stream)?;
-        Ok(output
-            .chunks_exact(self.k * 2)
-            .map(|query| {
-                let (passage_ids, scores) = query
-                    .chunks_exact(2)
-                    .take_while(|pair| pair[0] >= 0)
-                    .map(|pair| (pair[0], f32::from_bits(pair[1] as u32)))
-                    .unzip();
-                CpuSearchResult {
-                    passage_ids,
-                    scores,
-                }
-            })
-            .collect())
+        read_ranked_results(runtime, &self.output, batch, self.k)
     }
+}
+
+impl CudaRuntime {
+    /// Rank keys, PID table and tombstones must be readable on this stream.
+    /// The caller reserves 2 * k i64 entries at output for the whole result.
+    pub(super) unsafe fn write_ranked_results(
+        &self,
+        ranked: &DeviceBuffer<i64>,
+        ids: u64,
+        deleted: Option<&DeviceBuffer<i64>>,
+        output: u64,
+        mut candidates: u32,
+        mut k: u32,
+    ) -> Result<()> {
+        let mut pointers = [
+            ranked.cu_deviceptr(),
+            ids,
+            deleted.map_or(0, DeviceBuffer::cu_deviceptr),
+            output,
+        ];
+        let mut args = pointers.iter_mut().map(arg).collect::<Vec<_>>();
+        let mut deleted = deleted.map_or(0, |ids| ids.len() as u64);
+        args.extend([arg(&mut candidates), arg(&mut deleted), arg(&mut k)]);
+        unsafe { launch(self, &self.search.write, 1, 1, &mut args) }
+    }
+}
+
+pub(super) fn read_ranked_results(
+    runtime: &CudaRuntime,
+    output: &DeviceBuffer<i64>,
+    batch: usize,
+    k: usize,
+) -> Result<Vec<CpuSearchResult>> {
+    let len = batch * k * 2;
+    let view = output.slice(0..len)?;
+    // SAFETY: the result kernels initialized the entire prefix and share
+    // its allocation and stream with this read.
+    let prefix = unsafe { DeviceBuffer::<i64>::from_storage_copy(view.storage().clone(), len)? };
+    let output = prefix.to_host_vec(&runtime.compute_stream)?;
+    Ok(output
+        .chunks_exact(k * 2)
+        .map(|query| {
+            let (passage_ids, scores) = query
+                .chunks_exact(2)
+                .take_while(|pair| pair[0] >= 0)
+                .map(|pair| (pair[0], f32::from_bits(pair[1] as u32)))
+                .unzip();
+            CpuSearchResult {
+                passage_ids,
+                scores,
+            }
+        })
+        .collect())
 }
 
 pub(super) struct TokenWorkspace {
