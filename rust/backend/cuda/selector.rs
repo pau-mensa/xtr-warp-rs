@@ -165,7 +165,7 @@ impl DeviceSelection {
         }
     }
 
-    fn read(&self, stream: &Stream) -> Result<CentroidSelection> {
+    pub(super) fn read(&self, stream: &Stream) -> Result<CentroidSelection> {
         Ok(CentroidSelection {
             ids: self.ids.to_host_vec(stream)?,
             scores: self.scores.to_host_vec(stream)?,

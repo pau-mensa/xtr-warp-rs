@@ -59,30 +59,6 @@ impl CudaIndex {
         options: SelectionOptions,
         max_rows_per_query: usize,
     ) -> Result<Vec<ScoredPostingQuery>> {
-        let mut results = Vec::new();
-        self.visit_score_blocks(
-            queries,
-            tokens,
-            options,
-            max_rows_per_query,
-            false,
-            |result, _| results.push(result),
-        )?;
-        Ok(results)
-    }
-
-    /// Score token-major windows. The callback also receives the number of
-    /// complete tokens, including empty tokens, in the current query.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn visit_score_blocks(
-        &self,
-        queries: &[f32],
-        tokens: usize,
-        options: SelectionOptions,
-        max_rows_per_query: usize,
-        split_large_queries: bool,
-        mut visit: impl FnMut(ScoredPostingQuery, usize),
-    ) -> Result<()> {
         ensure!(
             max_rows_per_query > 0,
             "Posting row budget must be positive"
@@ -102,100 +78,50 @@ impl CudaIndex {
                 let totals = ranges.totals.to_host_vec(stream)?;
                 let budget = i64::try_from(max_rows_per_query).unwrap_or(i64::MAX);
                 for (i, &total) in totals.iter().enumerate() {
-                    ensure!(total >= 0, "Invalid posting count for query {i}");
                     ensure!(
-                        split_large_queries || total <= budget,
+                        (0..=budget).contains(&total),
                         "Query {i} requires {total} posting rows, exceeding the {max_rows_per_query}-row budget",
                     );
                 }
-                let begins = if totals.iter().any(|&count| count > budget) {
-                    Some(ranges.begins.to_host_vec(stream)?)
-                } else {
-                    None
-                };
                 let offsets = ranges.row_offsets.to_host_vec(stream)?;
                 let mse = selected.mse.to_host_vec(stream)?;
-                let lut_len = tokens.checked_mul(self.metadata.dim)
-                    .and_then(|n| n.checked_mul(self.weights.len())).context("Query LUT size overflow")?;
-                // SAFETY: the LUT kernel writes all values for each query
-                // before the same-stream scorer starts using them.
+                let width = tokens * self.metadata.dim;
+                let lut_len = width.checked_mul(self.weights.len()).context("Query LUT size overflow")?;
+                // SAFETY: the LUT kernel writes all values before each scorer uses them.
                 let lut = unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, lut_len)? };
                 let cells = shape.cells_per_query as usize;
-                let results = totals.into_iter().zip(offsets.chunks_exact(cells + 1))
-                    .zip(mse.chunks_exact(tokens)).enumerate();
-                let calls: Result<()> = results.into_iter().try_for_each(|(i, ((rows, offsets), mse))| {
-                    let rows = usize::try_from(rows)?;
-                    if rows == 0 {
-                        visit(ScoredPostingQuery {
+                totals.into_iter().zip(offsets.chunks_exact(cells + 1)).zip(mse.chunks_exact(tokens))
+                    .enumerate().map(|(i, ((rows, offsets), mse))| {
+                        let mut result = ScoredPostingQuery {
                             cell_offsets: offsets.to_vec(), missing_similarity: mse.to_vec(),
                             ..ScoredPostingQuery::default()
-                        }, tokens);
-                        return Ok(());
-                    }
-
-                    let first = i * cells;
-                    let scores = selected.scores.slice(first..first + cells)?.cu_deviceptr();
-                    let width = tokens * self.metadata.dim;
-                    self.enqueue_query_lut(queries, &lut, i * width, width)?;
-                    if rows <= max_rows_per_query {
-                        let args = [
-                            ranges.begins.slice(first..first + cells)?.cu_deviceptr(),
-                            ranges.counts.slice(first..first + cells)?.cu_deviceptr(),
-                            ranges.row_offsets.slice(i * (cells + 1)..(i + 1) * (cells + 1))?.cu_deviceptr(),
-                            ranges.tile_ends.slice(first..first + cells)?.cu_deviceptr(),
-                            scores,
-                        ];
-                        let (pids, scores) = self.score_one(&lut, args, cells, options.nprobe, rows)?;
-                        visit(ScoredPostingQuery {
-                            pids, scores, cell_offsets: offsets.to_vec(), missing_similarity: mse.to_vec(),
-                        }, tokens);
-                    } else {
-                        let begins = &begins.as_ref().unwrap()[first..first + cells];
-                        for start in (0..rows).step_by(max_rows_per_query) {
-                            let end = start.saturating_add(max_rows_per_query).min(rows);
-                            let block = PostingBlock::new(begins, offsets, start as i64, end as i64);
-                            let device = block.upload(stream)?;
-                            let (pids, scores) = self.score_one(
-                                &lut,
-                                [device[0].cu_deviceptr(), device[1].cu_deviceptr(),
-                                 device[2].cu_deviceptr(), device[3].cu_deviceptr(), scores],
-                                cells, options.nprobe, end - start,
-                            ).inspect_err(|_| {
-                                if stream.synchronize().is_err() {
-                                    std::mem::forget(device.each_ref().map(|buffer| buffer.storage().clone()));
-                                }
-                            })?;
-                            let complete = offsets.iter().skip(options.nprobe).step_by(options.nprobe)
-                                .take_while(|&&offset| offset <= end as i64).count();
-                            visit(ScoredPostingQuery {
-                                pids, scores, cell_offsets: block.offsets, missing_similarity: mse.to_vec(),
-                            }, complete);
+                        };
+                        if rows > 0 {
+                            let span = i * cells..(i + 1) * cells;
+                            let args = [
+                                ranges.begins.slice(span.clone())?.cu_deviceptr(),
+                                ranges.counts.slice(span.clone())?.cu_deviceptr(),
+                                ranges.row_offsets.slice(i * (cells + 1)..(i + 1) * (cells + 1))?.cu_deviceptr(),
+                                ranges.tile_ends.slice(span.clone())?.cu_deviceptr(),
+                                selected.scores.slice(span)?.cu_deviceptr(),
+                            ];
+                            self.enqueue_query_lut(queries, &lut, i * width, width)?;
+                            (result.pids, result.scores) =
+                                self.score_one(&lut, args, cells, options.nprobe, usize::try_from(rows)?)?;
                         }
-                    }
-                    Ok(())
-                });
-                if calls.is_err() && stream.synchronize().is_err() {
-                    std::mem::forget((
-                        lut, self.weights.storage().clone(),
-                        self.runtime.range_scoring.lut.clone(), stream.clone(),
-                    ));
-                }
-                calls
+                        Ok(result)
+                    }).collect()
             },
         )?;
-        if result.is_none() {
-            for _ in 0..shape.queries {
-                visit(
-                    ScoredPostingQuery {
-                        cell_offsets: vec![0; shape.cells_per_query as usize + 1],
-                        missing_similarity: vec![0.0; tokens],
-                        ..ScoredPostingQuery::default()
-                    },
-                    tokens,
-                );
-            }
-        }
-        Ok(())
+        Ok(result.unwrap_or_else(|| {
+            (0..shape.queries)
+                .map(|_| ScoredPostingQuery {
+                    cell_offsets: vec![0; shape.cells_per_query as usize + 1],
+                    missing_similarity: vec![0.0; tokens],
+                    ..ScoredPostingQuery::default()
+                })
+                .collect()
+        }))
     }
 
     pub(super) fn enqueue_query_lut(
@@ -205,7 +131,11 @@ impl CudaIndex {
         start: usize,
         width: usize,
     ) -> Result<()> {
-        let grid = u32::try_from(lut.len().div_ceil(TILE as usize))?;
+        let len = width
+            .checked_mul(self.weights.len())
+            .context("Query LUT size overflow")?;
+        ensure!(len <= lut.len(), "Query LUT is too small");
+        let grid = u32::try_from(len.div_ceil(TILE as usize))?;
         ensure!(
             grid <= self.runtime.context.launch_limits()?.max_grid_dim().0,
             "Query LUT exceeds CUDA grid limits"
@@ -214,7 +144,7 @@ impl CudaIndex {
         let mut query_ptr = query.cu_deviceptr();
         let mut weight_ptr = self.weights.cu_deviceptr();
         let mut lut_ptr = lut.cu_deviceptr();
-        let mut lut_len = u64::try_from(lut.len())?;
+        let mut lut_len = u64::try_from(len)?;
         let mut nbits = u32::from(self.metadata.nbits);
         let mut args = [
             arg(&mut query_ptr),
@@ -312,49 +242,6 @@ impl CudaIndex {
             ));
         }
         result
-    }
-}
-
-struct PostingBlock {
-    begins: Vec<i64>,
-    counts: Vec<i64>,
-    offsets: Vec<i64>,
-    tile_ends: Vec<i64>,
-}
-
-impl PostingBlock {
-    fn new(begins: &[i64], offsets: &[i64], start: i64, end: i64) -> Self {
-        let mut block = Self {
-            begins: Vec::with_capacity(begins.len()),
-            counts: Vec::with_capacity(begins.len()),
-            offsets: Vec::with_capacity(offsets.len()),
-            tile_ends: Vec::with_capacity(begins.len()),
-        };
-        let mut tiles = 0;
-        for (&begin, range) in begins.iter().zip(offsets.windows(2)) {
-            let first = range[0].clamp(start, end);
-            let count = range[1].clamp(start, end) - first;
-            block.begins.push(if count == 0 {
-                0
-            } else {
-                begin + (first - range[0])
-            });
-            block.counts.push(count);
-            block.offsets.push(first - start);
-            tiles += (count as u64).div_ceil(u64::from(TILE)) as i64;
-            block.tile_ends.push(tiles);
-        }
-        block.offsets.push(end - start);
-        block
-    }
-
-    fn upload(&self, stream: &Arc<cuda_core::Stream>) -> Result<[DeviceBuffer<i64>; 4]> {
-        Ok([
-            DeviceBuffer::from_host(stream, &self.begins)?,
-            DeviceBuffer::from_host(stream, &self.counts)?,
-            DeviceBuffer::from_host(stream, &self.offsets)?,
-            DeviceBuffer::from_host(stream, &self.tile_ends)?,
-        ])
     }
 }
 

@@ -224,7 +224,7 @@ impl CpuIndex {
         scores: &[f32],
         valid: &[u8],
         filter: Option<&HashSet<i64>>,
-        mut visit: impl FnMut(i64, f32),
+        mut visit: impl FnMut(i64, f32) -> Result<()>,
     ) -> Result<()> {
         let scorer = TokenScorer::new(self, token, false)?;
         let mut cell_scores = Vec::new();
@@ -238,7 +238,7 @@ impl CpuIndex {
                     &mut cell_scores,
                 )?;
                 for &(pid, score) in &cell_scores {
-                    visit(pid, score);
+                    visit(pid, score)?;
                 }
             }
         }

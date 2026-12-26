@@ -177,3 +177,38 @@ pub unsafe fn xtr_write_search_results(
         }
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CpuPosting {
+    pid: i64,
+    score: f32,
+    token: u32,
+}
+
+#[kernel]
+pub unsafe fn xtr_scatter_cpu_postings(
+    candidates: *const CpuPosting,
+    candidate_count: u32,
+    document_ids: *const i64,
+    documents: u32,
+    mse: *const f32,
+    maxima: *mut u32,
+) {
+    let i = thread::index_1d().get();
+    if i < candidate_count as usize {
+        let candidate = unsafe { *candidates.add(i) };
+        let docs = documents as usize;
+        let slot = unsafe { document_slot(document_ids, docs, candidate.pid) };
+        if slot < docs {
+            let token = candidate.token as usize;
+            unsafe {
+                keep_delta(
+                    maxima.add(token * docs + slot),
+                    candidate.score,
+                    *mse.add(token),
+                )
+            };
+        }
+    }
+}

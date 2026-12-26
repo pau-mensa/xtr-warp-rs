@@ -13,6 +13,8 @@ mod search;
 mod selector;
 #[cfg(feature = "native-python")]
 pub(crate) mod sharded;
+#[cfg(feature = "native-python")]
+mod transfer;
 
 pub use assignment::CudaCentroidAssigner;
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};

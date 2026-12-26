@@ -51,6 +51,10 @@ pub(super) struct SearchKernels {
     sum: Function,
     add_baseline: Function,
     write: Function,
+    #[cfg(feature = "native-python")]
+    combine: Function,
+    #[cfg(feature = "native-python")]
+    scatter_cpu: Function,
 }
 
 impl SearchKernels {
@@ -66,6 +70,10 @@ impl SearchKernels {
             sum: module.load_function("xtr_sum_token_maxima")?,
             add_baseline: module.load_function("xtr_add_missing_similarity")?,
             write: module.load_function("xtr_write_search_results")?,
+            #[cfg(feature = "native-python")]
+            combine: module.load_function("xtr_combine_token_maxima")?,
+            #[cfg(feature = "native-python")]
+            scatter_cpu: module.load_function("xtr_scatter_cpu_postings")?,
         })
     }
 }
@@ -111,7 +119,7 @@ impl CudaIndex {
             .min((DENSE_TILE_BYTES / dense_per_query).max(1));
         let workspace = SearchWorkspace::new(self, tokens, options, batch_size, subsets.is_some())?;
         let shared_filter = match subsets {
-            Some([filter]) => self.upload_subset(&workspace, filter)?,
+            Some([filter]) => Some(self.upload_subset(&workspace.token, filter)?),
             _ => None,
         };
         let mut output = Vec::with_capacity(batch);
@@ -133,12 +141,12 @@ impl CudaIndex {
                     for i in 0..shape.queries as usize {
                         let query_filter = match subsets {
                             Some(filters) if filters.len() > 1 => {
-                                self.upload_subset(&workspace, &filters[first + i])?
+                                Some(self.upload_subset(&workspace.token, &filters[first + i])?)
                             },
                             _ => None,
                         };
                         let filter = query_filter.as_ref().or(shared_filter.as_ref());
-                        self.enqueue_query_lut(queries, &workspace.lut, i * width, width)?;
+                        self.enqueue_query_lut(queries, &workspace.token.lut, i * width, width)?;
                         let view = QueryRanges::new(
                             selected,
                             ranges,
@@ -147,10 +155,21 @@ impl CudaIndex {
                             i * tokens,
                             tokens,
                         )?;
-                        for start in (0..tokens).step_by(workspace.token_tile) {
-                            let count = workspace.token_tile.min(tokens - start);
-                            self.scatter_maxima(&workspace, &view, filter.is_some(), start, count)?;
-                            workspace.sum_token_tile(&self.runtime, &view, start, count)?;
+                        for start in (0..tokens).step_by(workspace.token.tile) {
+                            let count = workspace.token.tile.min(tokens - start);
+                            self.scatter_maxima(
+                                &workspace.token,
+                                &view,
+                                filter.is_some(),
+                                start,
+                                count,
+                            )?;
+                            workspace.sum_token_tile(
+                                &self.runtime,
+                                view.mse_at(start),
+                                count,
+                                start == 0,
+                            )?;
                         }
                         self.finish_device_query(&workspace, i)?;
                     }
@@ -197,11 +216,11 @@ impl CudaIndex {
         self.deleted.extend(pids);
     }
 
-    fn upload_subset(
+    pub(super) fn upload_subset(
         &self,
-        workspace: &SearchWorkspace,
+        workspace: &TokenWorkspace,
         subset: &[i64],
-    ) -> Result<Option<DeviceBuffer<i64>>> {
+    ) -> Result<DeviceBuffer<i64>> {
         let mut subset = subset.to_vec();
         subset.sort_unstable();
         subset.dedup();
@@ -231,12 +250,12 @@ impl CudaIndex {
                 )?
             };
         }
-        Ok(Some(ids))
+        Ok(ids)
     }
 
-    fn scatter_maxima(
+    pub(super) fn scatter_maxima(
         &self,
-        workspace: &SearchWorkspace,
+        workspace: &TokenWorkspace,
         ranges: &QueryRanges,
         filtered: bool,
         start: usize,
@@ -292,7 +311,78 @@ impl CudaIndex {
         }
     }
 
-    fn finish_device_query(&self, workspace: &SearchWorkspace, query: usize) -> Result<()> {
+    #[cfg(feature = "native-python")]
+    pub(super) fn combine_maxima(
+        &self,
+        workspace: &TokenWorkspace,
+        incoming: &DeviceBuffer<u32>,
+        tokens: usize,
+    ) -> Result<()> {
+        let len = tokens * self.documents.count as usize;
+        let mut dst = workspace.maxima.cu_deviceptr();
+        let mut src = incoming.cu_deviceptr();
+        let mut count = u64::try_from(len)?;
+        let mut args = [arg(&mut dst), arg(&mut src), arg(&mut count)];
+        // SAFETY: both buffers cover len values and the copy preceded this
+        // launch on the primary stream.
+        unsafe {
+            launch(
+                &self.runtime,
+                &self.runtime.search.combine,
+                grid(len)?,
+                LANES,
+                &mut args,
+            )
+        }
+    }
+
+    #[cfg(feature = "native-python")]
+    pub(super) fn scatter_cpu_postings(
+        &self,
+        workspace: &TokenWorkspace,
+        view: &QueryRanges,
+        candidates: &[CpuPosting],
+    ) -> Result<()> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let device = DeviceBuffer::from_host(&self.runtime.compute_stream, candidates)?;
+        let mut src = device.cu_deviceptr();
+        let mut len = u32::try_from(candidates.len())?;
+        let mut ids = self.documents.pointer();
+        let mut docs = self.documents.count;
+        let mut mse = view.mse;
+        let mut maxima = workspace.maxima.cu_deviceptr();
+        let mut args = [
+            arg(&mut src),
+            arg(&mut len),
+            arg(&mut ids),
+            arg(&mut docs),
+            arg(&mut mse),
+            arg(&mut maxima),
+        ];
+        // SAFETY: the CPU shard supplies tile-relative token indices and
+        // both candidate sources update the same initialized maxima.
+        let result = unsafe {
+            launch(
+                &self.runtime,
+                &self.runtime.search.scatter_cpu,
+                grid(candidates.len())?,
+                LANES,
+                &mut args,
+            )
+        };
+        if result.is_err() && self.runtime.compute_stream.synchronize().is_err() {
+            std::mem::forget(device);
+        }
+        result
+    }
+
+    pub(super) fn finish_device_query(
+        &self,
+        workspace: &SearchWorkspace,
+        query: usize,
+    ) -> Result<()> {
         let runtime = &self.runtime;
         let mut ptr = workspace.totals.cu_deviceptr();
         let mut documents = self.documents.count;
@@ -327,22 +417,27 @@ impl CudaIndex {
     }
 }
 
-struct SearchWorkspace {
-    maxima: DeviceBuffer<u32>,
+#[cfg(feature = "native-python")]
+#[repr(C)]
+#[derive(Clone, Copy, DeviceCopy)]
+pub(super) struct CpuPosting {
+    pub(super) pid: i64,
+    pub(super) score: f32,
+    pub(super) token: u32,
+}
+
+pub(super) struct SearchWorkspace {
+    pub(super) token: TokenWorkspace,
     totals: DeviceBuffer<f32>,
-    allowed: DeviceBuffer<u8>,
-    lut: DeviceBuffer<f32>,
     output: DeviceBuffer<i64>,
     deleted: DeviceBuffer<i64>,
     ranker: ScoreRanker,
-    token_tile: usize,
-    score_grid: u32,
     k: usize,
     candidates: u32,
 }
 
 impl SearchWorkspace {
-    fn new(
+    pub(super) fn new(
         index: &CudaIndex,
         tokens: usize,
         options: &CudaSearchOptions,
@@ -360,56 +455,40 @@ impl SearchWorkspace {
                 .min(docs),
         )?;
         let deleted = DeviceBuffer::from_host(stream, &deleted)?;
-        let token_tile = tokens.min((MAXIMA_TILE_BYTES / (docs * size_of::<u32>())).max(1));
-        let lut_len = tokens
-            .checked_mul(index.metadata.dim)
-            .and_then(|n| n.checked_mul(index.weights.len()))
-            .context("Query LUT size overflow")?;
         let output_len = k
             .checked_mul(batch)
             .and_then(|n| n.checked_mul(2))
             .context("CUDA result size overflow")?;
-        let score_grid = options
-            .max_rows_per_query
-            .div_ceil(LANES as usize)
-            .min(2048) as u32;
         // SAFETY: each scratch allocation is initialized by its first producer
         // and used only on this allocation stream.
         unsafe {
             Ok(Self {
-                maxima: DeviceBuffer::uninitialized_async(stream, token_tile * docs)?,
+                token: TokenWorkspace::new(index, tokens, options, filtered)?,
                 totals: DeviceBuffer::uninitialized_async(stream, docs + 1)?,
-                allowed: DeviceBuffer::uninitialized_async(
-                    stream,
-                    if filtered { docs } else { 0 },
-                )?,
-                lut: DeviceBuffer::uninitialized_async(stream, lut_len)?,
                 output: DeviceBuffer::uninitialized_async(stream, output_len)?,
                 deleted,
                 ranker: ScoreRanker::new(stream, index.documents.count, candidates)?,
-                token_tile,
-                score_grid,
                 k,
                 candidates,
             })
         }
     }
 
-    fn sum_token_tile(
+    pub(super) fn sum_token_tile(
         &self,
         runtime: &CudaRuntime,
-        view: &QueryRanges,
-        start: usize,
+        mse: u64,
         count: usize,
+        first: bool,
     ) -> Result<()> {
         let mut ptrs = [
-            self.maxima.cu_deviceptr(),
-            view.mse + (start * size_of::<f32>()) as u64,
+            self.token.maxima.cu_deviceptr(),
+            mse,
             self.totals.cu_deviceptr(),
         ];
         let mut docs = u32::try_from(self.totals.len() - 1)?;
         let mut token_count = u32::try_from(count)?;
-        let mut reset = u32::from(start == 0);
+        let mut reset = u32::from(first);
         let mut args = ptrs.iter_mut().map(arg).collect::<Vec<_>>();
         args.extend([arg(&mut docs), arg(&mut token_count), arg(&mut reset)]);
         // SAFETY: maxima contains count token rows, and MSE covers those tokens.
@@ -424,7 +503,11 @@ impl SearchWorkspace {
         }
     }
 
-    fn read_results(&self, runtime: &CudaRuntime, batch: usize) -> Result<Vec<CpuSearchResult>> {
+    pub(super) fn read_results(
+        &self,
+        runtime: &CudaRuntime,
+        batch: usize,
+    ) -> Result<Vec<CpuSearchResult>> {
         let len = batch * self.k * 2;
         let view = self.output.slice(0..len)?;
         // SAFETY: the result kernels initialized the entire prefix and share
@@ -449,7 +532,50 @@ impl SearchWorkspace {
     }
 }
 
-struct QueryRanges {
+pub(super) struct TokenWorkspace {
+    pub(super) maxima: DeviceBuffer<u32>,
+    pub(super) lut: DeviceBuffer<f32>,
+    allowed: DeviceBuffer<u8>,
+    pub(super) tile: usize,
+    score_grid: u32,
+}
+
+impl TokenWorkspace {
+    pub(super) fn new(
+        index: &CudaIndex,
+        tokens: usize,
+        options: &CudaSearchOptions,
+        filtered: bool,
+    ) -> Result<Self> {
+        let docs = index.documents.count as usize;
+        let tile = tokens.min((MAXIMA_TILE_BYTES / (docs * size_of::<u32>())).max(1));
+        let lut_len = tokens
+            .checked_mul(index.metadata.dim)
+            .and_then(|n| n.checked_mul(index.weights.len()))
+            .context("Query LUT size overflow")?;
+        let score_grid = options
+            .max_rows_per_query
+            .div_ceil(LANES as usize)
+            .min(2048) as u32;
+        let stream = &index.runtime.compute_stream;
+        // SAFETY: the scatter and LUT kernels use only initialized regions
+        // and all work uses the allocation stream.
+        unsafe {
+            Ok(Self {
+                maxima: DeviceBuffer::uninitialized_async(stream, tile * docs)?,
+                lut: DeviceBuffer::uninitialized_async(stream, lut_len)?,
+                allowed: DeviceBuffer::uninitialized_async(
+                    stream,
+                    if filtered { docs } else { 0 },
+                )?,
+                tile,
+                score_grid,
+            })
+        }
+    }
+}
+
+pub(super) struct QueryRanges {
     begins: u64,
     counts: u64,
     tile_ends: u64,
@@ -459,7 +585,11 @@ struct QueryRanges {
 }
 
 impl QueryRanges {
-    fn new(
+    pub(super) fn mse_at(&self, token: usize) -> u64 {
+        self.mse + (token * size_of::<f32>()) as u64
+    }
+
+    pub(super) fn new(
         selected: &DeviceSelection,
         postings: &DevicePostingRanges,
         first_cell: usize,
