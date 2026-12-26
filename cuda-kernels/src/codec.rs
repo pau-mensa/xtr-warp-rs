@@ -212,18 +212,74 @@ pub unsafe fn xtr_norm_threshold(
     }
     let a = f32::from_bits(unsafe { *prefixes });
     let b = f32::from_bits(unsafe { *prefixes.add(1) });
-    let new = if fraction == 0.0 {
-        f64::from(a)
+    if fraction < 0.0 {
+        unsafe { *output = a };
+        return;
+    }
+    let delta = f64::from(b - a);
+    let new = if fraction < 0.5 {
+        f64::from(a) + delta * fraction
     } else {
-        let delta = f64::from(b - a);
-        if fraction < 0.5 {
-            f64::from(a) + delta * fraction
-        } else {
-            f64::from(b) - delta * (1.0 - fraction)
-        }
+        f64::from(b) - delta * (1.0 - fraction)
     };
     unsafe {
         *output = ((old * old_count as f64 + new * count as f64)
             / (old_count as f64 + count as f64)) as f32;
+    }
+}
+
+#[kernel]
+pub unsafe fn xtr_compacted_residual_statistics(
+    packed: *const u8,
+    weights: *const f32,
+    sums: *mut f64,
+    norms: *mut f32,
+    dim: u32,
+    nbits: u32,
+) {
+    static mut SQUARES: SharedArray<f32, LANES> = SharedArray::UNINIT;
+    let squares = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SQUARES) };
+    let row = thread::blockIdx_x() as usize;
+    let lane = thread::threadIdx_x() as usize;
+    let dim = dim as usize;
+    let per_byte = 8 / nbits as usize;
+    let bytes = unsafe { packed.add(row * (dim / per_byte)) };
+    let mask = ((1 << nbits) - 1) as u8;
+    let mut norm = 0.0;
+    for start in (0..dim).step_by(LANES) {
+        let i = start + lane;
+        if i < dim {
+            let byte = unsafe { *bytes.add(i / per_byte) };
+            let code = (byte >> ((per_byte - 1 - i % per_byte) * nbits as usize)) & mask;
+            let bucket = if nbits == 2 {
+                crate::reverse_2bit(code)
+            } else {
+                crate::reverse_4bit(code)
+            };
+            let residual = unsafe { *weights.add(bucket as usize) };
+            unsafe {
+                *squares.add(lane) = residual * residual;
+                DeviceAtomicF64::from_ptr(sums.add(i))
+                    .fetch_add(residual.abs() as f64, AtomicOrdering::Relaxed);
+            }
+        }
+        thread::sync_threads();
+        if lane == 0 {
+            for i in 0..LANES.min(dim - start) {
+                norm += unsafe { *squares.add(i) };
+            }
+        }
+        thread::sync_threads();
+    }
+    if lane == 0 {
+        unsafe { *norms.add(row) = sqrt_rn_f32(norm) };
+    }
+}
+
+#[kernel]
+pub unsafe fn xtr_select_outliers(norms: *const f32, output: *mut u8, count: u64, threshold: f32) {
+    let i = thread::index_1d().get();
+    if (i as u64) < count {
+        unsafe { *output.add(i) = u8::from(!(*norms.add(i) <= threshold)) };
     }
 }

@@ -112,11 +112,16 @@ pub(super) fn stage_centroid_table(
 
 /// Reclaim tombstoned and superseded passages and republish the index.
 pub fn compact(index_path: &Path) -> Result<()> {
-    compact_with_progress(index_path, |_| ())
+    compact_on_device(index_path, super::BuildDevice::Cpu { num_threads: 1 })
 }
 
-pub(crate) fn compact_with_progress(
+pub(crate) fn compact_on_device(index_path: &Path, device: super::BuildDevice) -> Result<()> {
+    compact_with_progress(index_path, device, |_| ())
+}
+
+fn compact_with_progress(
     index_path: &Path,
+    device: super::BuildDevice,
     mut on_chunk: impl FnMut(usize),
 ) -> Result<()> {
     let writer = IndexWriter::lock(index_path)?;
@@ -146,7 +151,7 @@ pub(crate) fn compact_with_progress(
     if let Some(count) = pruned {
         metadata.num_centroids = count;
     }
-    let codec_stats = recalibrate(index_path, stage.path(), &metadata, packed_dim)?;
+    let codec_stats = recalibrate(index_path, stage.path(), &metadata, packed_dim, device)?;
     let prepared = prepare_postings(
         &staged_path,
         stage,
@@ -415,16 +420,46 @@ fn recalibrate(
     stage: &Path,
     metadata: &IndexMetadata,
     packed_dim: i64,
+    device: super::BuildDevice,
 ) -> Result<bool> {
     let weights_path = root.join("bucket_weights.npy");
     if !weights_path.try_exists()? {
         return Ok(false);
     }
     let weights = read_floats(&weights_path, &[1 << metadata.nbits])?;
-    let mut norms = Vec::new();
-    let mut absolute_sums = vec![0.0f64; metadata.dim];
+    let stats = match device {
+        super::BuildDevice::Cpu { .. } => cpu_recalibrate(stage, metadata, packed_dim, &weights)?,
+        #[cfg(feature = "cuda")]
+        super::BuildDevice::Cuda { ordinal } => {
+            let mut stats = crate::backend::cuda::codec::PackedStatistics::new(
+                ordinal,
+                metadata.dim,
+                metadata.nbits,
+                &weights,
+                THRESHOLD_SAMPLE_ROWS as usize,
+            )?;
+            visit_residual_sample(stage, metadata.num_chunks, packed_dim, |packed| {
+                stats.observe(packed)
+            })?;
+            stats.finish()?
+        },
+    };
+    let Some((average, threshold)) = stats else {
+        return Ok(false);
+    };
+    write_f32(stage, "avg_residual.npy", &[metadata.dim], &average)?;
+    write_f32(stage, "cluster_threshold.npy", &[], &[threshold])?;
+    Ok(true)
+}
+
+fn visit_residual_sample(
+    stage: &Path,
+    chunks: usize,
+    packed_dim: i64,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     let mut remaining = THRESHOLD_SAMPLE_ROWS;
-    for chunk in 0..metadata.num_chunks {
+    for chunk in 0..chunks {
         if remaining == 0 {
             break;
         }
@@ -441,33 +476,41 @@ fn recalibrate(
         for start in (0..sampled).step_by(ARRAY_BLOCK_ROWS as usize) {
             let packed =
                 header.read_rows(&mut file, start, ARRAY_BLOCK_ROWS.min(sampled - start))?;
-            let buckets = decode_packed_bytes(&packed, metadata.nbits)?;
-            for row in buckets.chunks_exact(metadata.dim) {
-                let mut squared = 0.0f32;
-                for (&bucket, mean) in row.iter().zip(&mut absolute_sums) {
-                    let residual = weights[usize::from(bucket)];
-                    squared += residual * residual;
-                    *mean += f64::from(residual.abs());
-                }
-                norms.push(squared.sqrt());
-            }
+            visit(&packed)?;
         }
         remaining -= sampled;
     }
+    Ok(())
+}
+
+fn cpu_recalibrate(
+    stage: &Path,
+    metadata: &IndexMetadata,
+    packed_dim: i64,
+    weights: &[f32],
+) -> Result<Option<(Vec<f32>, f32)>> {
+    let mut norms = Vec::new();
+    let mut absolute_sums = vec![0.0f64; metadata.dim];
+    visit_residual_sample(stage, metadata.num_chunks, packed_dim, |packed| {
+        let buckets = decode_packed_bytes(packed, metadata.nbits)?;
+        for row in buckets.chunks_exact(metadata.dim) {
+            let mut squared = 0.0f32;
+            for (&bucket, mean) in row.iter().zip(&mut absolute_sums) {
+                let residual = weights[usize::from(bucket)];
+                squared += residual * residual;
+                *mean += f64::from(residual.abs());
+            }
+            norms.push(squared.sqrt());
+        }
+        Ok(())
+    })?;
     if norms.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let n = norms.len() as f64;
-    let avg: Vec<_> = absolute_sums
+    let average = absolute_sums
         .into_iter()
         .map(|sum| (sum / n) as f32)
         .collect();
-    write_f32(stage, "avg_residual.npy", &[metadata.dim], &avg)?;
-    write_f32(
-        stage,
-        "cluster_threshold.npy",
-        &[],
-        &[nearest_rank_75(&mut norms)?],
-    )?;
-    Ok(true)
+    Ok(Some((average, nearest_rank_75(&mut norms)?)))
 }

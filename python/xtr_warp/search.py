@@ -375,7 +375,8 @@ class XTRWarp:
             if os.path.exists(metadata_db) and os.path.exists(deleted_path):
                 tombstones = np.load(deleted_path).tolist()
 
-            xtr_warp_rs.compact_index(self.index)
+            device = "cpu" if self.device is None else _device_name(self.device)
+            xtr_warp_rs.compact_index(self.index, device=device)
 
             # Delete metadata after successful compact.
             if tombstones:

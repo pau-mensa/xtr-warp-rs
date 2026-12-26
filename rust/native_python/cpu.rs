@@ -313,8 +313,10 @@ pub(super) fn update_from_npy(
 
 /// Physically reclaim tombstoned and superseded postings.
 #[pyfunction]
-pub(super) fn compact_index(py: Python<'_>, index_path: PathBuf) -> PyResult<()> {
-    py.detach(move || indexing::compact(&index_path))
+#[pyo3(signature = (index_path, device="cpu"))]
+pub(super) fn compact_index(py: Python<'_>, index_path: PathBuf, device: &str) -> PyResult<()> {
+    let device = build_device(device, 1)?;
+    py.detach(move || indexing::maintenance::compact_on_device(&index_path, device))
         .map_err(runtime_error)
 }
 

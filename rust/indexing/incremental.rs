@@ -429,6 +429,13 @@ fn train_outliers(
     let mut rng = StdRng::seed_from_u64(42);
     let mut outliers = 0usize;
     let mut sample = Vec::new();
+    #[cfg(feature = "cuda")]
+    let cuda_mask = match options.device {
+        BuildDevice::Cpu { .. } => None,
+        BuildDevice::Cuda { ordinal } => {
+            Some(crate::backend::cuda::codec::OutlierMask::new(ordinal)?)
+        },
+    };
     let mut norm_bytes = Vec::new();
     norms.rewind()?;
     for chunk in source.chunk_ranges(options.indexing_chunk_size, 0)? {
@@ -439,8 +446,21 @@ fn train_outliers(
                 norm_bytes.resize(count * size_of::<f32>(), 0);
                 norms.read_exact(&mut norm_bytes)?;
                 let values = decode_f32(block.dtype(), &rows);
-                for (bytes, row) in norm_bytes.chunks_exact(4).zip(values.chunks_exact(dim)) {
-                    if f32::from_le_bytes(bytes.try_into().unwrap()) <= threshold {
+                let outlier_mask = match options.device {
+                    BuildDevice::Cpu { .. } => norm_bytes
+                        .chunks_exact(4)
+                        .map(|bytes| {
+                            u8::from(!(f32::from_le_bytes(bytes.try_into().unwrap()) <= threshold))
+                        })
+                        .collect(),
+                    #[cfg(feature = "cuda")]
+                    BuildDevice::Cuda { .. } => cuda_mask
+                        .as_ref()
+                        .context("Missing CUDA outlier selector")?
+                        .select(&norm_bytes, threshold)?,
+                };
+                for (outlier, row) in outlier_mask.into_iter().zip(values.chunks_exact(dim)) {
+                    if outlier == 0 {
                         continue;
                     }
                     outliers += 1;
