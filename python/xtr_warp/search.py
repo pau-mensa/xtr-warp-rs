@@ -103,8 +103,8 @@ class XTRWarp:
 
         A durable NPY source can resume after interruption. Disk embeddings use
         token rows in a two-dimensional array with a matching doclens sidecar.
-        ``use_triton_kmeans`` is retained as a compatibility alias for opting
-        into CUDA clustering.
+        ``device`` selects the clustering backend. The legacy
+        ``use_triton_kmeans`` argument is accepted for compatibility.
         """
         device = _device_name(device)
         if resume and not isinstance(embeddings_source, (str, os.PathLike)):

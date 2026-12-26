@@ -7,6 +7,7 @@ mod adaptive_selector;
 mod assignment;
 mod dense;
 mod encoding;
+mod kmeans;
 mod merger;
 mod native_selector;
 mod posting_ranges;

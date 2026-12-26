@@ -4,10 +4,7 @@ use super::{
     codec::write_f32, maintenance::stage_centroid_table, write_chunk, BuildDevice, ChunkOutput,
     Encoder, FrozenBuildOptions,
 };
-use crate::backend::cpu::{
-    encoding::packed_width,
-    kmeans::{cluster, LloydOptions},
-};
+use crate::backend::cpu::{encoding::packed_width, kmeans::LloydOptions};
 use crate::storage::{
     chunk::{chunk_files, ChunkMetadata},
     compaction::{prepare_postings, CompactionOptions},
@@ -471,7 +468,8 @@ fn train_outliers(
         #[cfg(feature = "cuda")]
         BuildDevice::Cuda { .. } => 1,
     };
-    cluster(
+    super::kmeans::cluster_on_device(
+        options.device,
         &mut sample,
         dim,
         &LloydOptions {
@@ -480,8 +478,6 @@ fn train_outliers(
             data_tile: 32_768,
             centroid_tile: 8_192,
             threads,
-            #[cfg(feature = "cuda")]
-            cuda_ordinal: None,
         },
         &mut rng,
     )

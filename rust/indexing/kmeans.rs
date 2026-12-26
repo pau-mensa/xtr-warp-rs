@@ -1,10 +1,10 @@
-//! Bounded sampling and CPU centroid training for native index creation.
+//! Bounded sampling and device-specific centroid training for index creation.
 
 use super::BuildDevice;
 use crate::backend::cpu::kmeans::{cluster, LloydOptions};
 use crate::storage::{embedding_source::NpyEmbeddingSource, npy::decode_f32};
 use anyhow::{ensure, Context, Result};
-use rand::{rngs::StdRng, seq::index, SeedableRng};
+use rand::{rngs::StdRng, seq::index, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -178,7 +178,8 @@ pub(super) fn train(
         #[cfg(feature = "cuda")]
         BuildDevice::Cuda { .. } => 1,
     };
-    cluster(
+    cluster_on_device(
+        device,
         &mut data,
         dim,
         &LloydOptions {
@@ -187,12 +188,23 @@ pub(super) fn train(
             data_tile: options.kmeans_data_chunk_size,
             centroid_tile: options.kmeans_centroid_chunk_size,
             threads,
-            #[cfg(feature = "cuda")]
-            cuda_ordinal: match device {
-                BuildDevice::Cuda { ordinal } if options.cuda_kmeans => Some(ordinal),
-                _ => None,
-            },
         },
         &mut rng,
     )
+}
+
+pub(super) fn cluster_on_device(
+    device: BuildDevice,
+    data: &mut [f32],
+    dim: usize,
+    options: &LloydOptions,
+    rng: &mut impl Rng,
+) -> Result<Vec<f32>> {
+    match device {
+        BuildDevice::Cpu { .. } => cluster(data, dim, options, rng),
+        #[cfg(feature = "cuda")]
+        BuildDevice::Cuda { ordinal } => {
+            crate::backend::cuda::kmeans::cluster(ordinal, data, dim, options, rng)
+        },
+    }
 }
