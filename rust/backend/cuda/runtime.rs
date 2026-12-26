@@ -1,4 +1,5 @@
 use super::dense::DenseKernels;
+use super::query::QueryKernels;
 use super::residual::ScoringKernels;
 use super::scoring::RangeScoringKernels;
 use super::search::SearchKernels;
@@ -62,6 +63,7 @@ pub struct CudaRuntime {
     pub(super) prepare_ranges: Function,
     pub(super) range_scoring: RangeScoringKernels,
     pub(super) search: SearchKernels,
+    pub(super) query: QueryKernels,
 }
 
 impl CudaRuntime {
@@ -80,6 +82,7 @@ impl CudaRuntime {
         let prepare_ranges = module.load_function("xtr_prepare_posting_ranges")?;
         let range_scoring = RangeScoringKernels::load(&module)?;
         let search = SearchKernels::load(&module)?;
+        let query = QueryKernels::load(&module)?;
         let compute_stream = context.new_stream()?;
         let copy_stream = context.new_stream()?;
         Ok(Self {
@@ -94,6 +97,7 @@ impl CudaRuntime {
             prepare_ranges,
             range_scoring,
             search,
+            query,
         })
     }
 
@@ -105,6 +109,20 @@ impl CudaRuntime {
     /// The borrowed handle remains valid while the runtime lives.
     pub fn compute_stream_handle(&self) -> usize {
         self.compute_stream.cu_stream() as usize
+    }
+
+    #[cfg(feature = "native-python")]
+    pub(crate) fn query_input_stream(&self, ordinal: usize) -> Result<Arc<CudaStream>> {
+        if ordinal == self.ordinal() {
+            Ok(self.compute_stream.clone())
+        } else {
+            Ok(CudaContext::new(ordinal)?.new_stream()?)
+        }
+    }
+
+    #[cfg(feature = "native-python")]
+    pub(crate) fn synchronize_queries(&self) -> Result<()> {
+        Ok(self.compute_stream.synchronize()?)
     }
 
     /// Expand the packed bytes to bucket IDs. The input and result are owned

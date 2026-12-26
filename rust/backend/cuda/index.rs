@@ -202,6 +202,11 @@ impl CudaIndex {
         self.runtime.ordinal()
     }
 
+    #[cfg(feature = "native-python")]
+    pub(crate) fn runtime(&self) -> &CudaRuntime {
+        &self.runtime
+    }
+
     pub fn pid_width(&self) -> u32 {
         self.pid_width
     }

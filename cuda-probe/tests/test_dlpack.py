@@ -5,8 +5,11 @@
 import ctypes as ct
 import os
 import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
+from xtr_warp import XTRWarp, xtr_warp_rs
 from xtr_warp_cuda_probe import DenseScorer, copy_cuda_array
 
 
@@ -261,6 +264,45 @@ class DLPackTests(unittest.TestCase):
         self.assertEqual(actual.dtype, np.float32)
         np.testing.assert_array_equal(actual, batch)
         self.assertEqual(source.deletions, 1)
+
+    def test_public_search_keeps_cuda_batches_and_ragged_queries_on_device(self):
+        documents = self.rng.standard_normal((16, 11, 128), dtype=np.float32)
+        with TemporaryDirectory() as path:
+            index = XTRWarp(path).create(documents, "cpu", num_partitions=4)
+            index.load("cuda:0", dtype=np.float16)
+            options = {"top_k": 8, "centroid_score_threshold": -1.0}
+            values = self.queries.reshape(2, 3, 128)
+            cases = (
+                (values, values, 2, 32),
+                (values.astype(np.float16), values.astype(np.float16), 2, 16),
+                (values.astype(np.float64), values, 2, 64),
+                (
+                    (values.view(np.uint32) >> 16).astype(np.uint16),
+                    ((values.view(np.uint32) >> 16) << 16).view(np.float32),
+                    4,
+                    16,
+                ),
+            )
+            for data, host, code, bits in cases:
+                storage = DeviceArray(self.driver, data)
+                self.addCleanup(storage.close)
+                producer = ForeignProducer(storage, data.shape, dtype_code=code, dtype_bits=bits)
+                expected = index.search(host, **options)
+                with patch.object(xtr_warp_rs, "copy_cuda_array", side_effect=AssertionError):
+                    self.assertEqual(index.search(producer, **options), expected)
+                self.assertEqual(producer.deletions, 1)
+            storage = DeviceArray(self.driver, values[0, :2])
+            self.addCleanup(storage.close)
+            producer = ForeignProducer(storage, (2, 128))
+            expected = index.search([values[0, :2], values[1]], **options)
+            with patch.object(xtr_warp_rs, "copy_cuda_array", side_effect=AssertionError):
+                self.assertEqual(index.search([producer, values[1]], **options), expected)
+            self.assertEqual(producer.deletions, 1)
+
+            undersized = ForeignProducer(storage, (6, 128))
+            with self.assertRaises(RuntimeError):
+                index.search(undersized, **options)
+            self.assertEqual(undersized.deletions, 1)
 
     def test_invalid_layouts_and_errors_release_ownership(self):
         scorer = DenseScorer(self.centroids)

@@ -13,6 +13,14 @@ import numpy as np
 from . import xtr_warp_rs
 
 
+def is_cuda_dlpack(values) -> bool:
+    return (
+        not isinstance(values, np.ndarray)
+        and hasattr(values, "__dlpack_device__")
+        and values.__dlpack_device__()[0] == 2
+    )
+
+
 def as_float_array(values) -> np.ndarray:
     """Read an array or a DLPack producer as contiguous FP32."""
     if not isinstance(values, np.ndarray) and hasattr(values, "__dlpack_device__"):

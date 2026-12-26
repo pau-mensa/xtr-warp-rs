@@ -17,7 +17,7 @@ import numpy as np
 
 from . import xtr_warp_rs
 from .device_planner import compute_device_ratios, warn_on_vram_overflow
-from .embedding_input import embedding_path, query_batch
+from .embedding_input import as_float_array, embedding_path, is_cuda_dlpack, query_batch
 from .filtering import MetadataStore
 from .hyperparams import optimize as _optimize_hyperparams
 
@@ -417,12 +417,10 @@ class XTRWarp:
 
     def _prepare_subsets(
         self,
-        queries_embeddings: np.ndarray,
+        n_queries: int,
         subset: list[list[int]] | list[int],
     ) -> list[list[int]]:
         """Validate and normalize subsets for search."""
-        n_queries = queries_embeddings.shape[0]
-
         if len(subset) == 0:
             return [[]]
 
@@ -575,10 +573,30 @@ class XTRWarp:
         """Search with a padded array or a list of variable-length queries."""
         if self._searcher is None:
             raise RuntimeError("Index not loaded, call load() first")
-        queries = query_batch(queries_embeddings, self._searcher.dim)
-        if self._precision == "float16":
-            queries = queries.astype(np.float16).astype(np.float32)
-        subsets = None if subset is None else self._prepare_subsets(queries, subset)
+        round_half = self._precision == "float16"
+        ragged = isinstance(queries_embeddings, (list, tuple))
+        use_cuda_input = self.device != "cpu" and (
+            any(is_cuda_dlpack(query) for query in queries_embeddings)
+            if ragged
+            else is_cuda_dlpack(queries_embeddings)
+        )
+        if use_cuda_input:
+            values = (
+                [
+                    query if is_cuda_dlpack(query) else as_float_array(query)
+                    for query in queries_embeddings
+                ]
+                if ragged
+                else queries_embeddings
+            )
+            queries = self._searcher.prepare_queries(values, round_half)
+        else:
+            queries = query_batch(queries_embeddings, self._searcher.dim)
+            if round_half:
+                queries = queries.astype(np.float16).astype(np.float32)
+        subsets = (
+            None if subset is None else self._prepare_subsets(queries.shape[0], subset)
+        )
         optimized = self.optimize_hyperparams(top_k, queries)
         if optimized is None:
             raise RuntimeError("Index metadata could not be accessed")

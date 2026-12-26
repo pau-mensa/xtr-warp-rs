@@ -232,6 +232,19 @@ impl CudaRuntime {
         options: SelectionOptions,
         consume: impl FnOnce(&Self, &DeviceBuffer<f32>, &DeviceSelection) -> Result<T>,
     ) -> Result<Option<T>> {
+        let uploaded = DeviceBuffer::from_host(&self.compute_stream, queries)?;
+        self.with_device_selection(index, sizes, &uploaded, variant, options, consume)
+    }
+
+    pub(super) fn with_device_selection<T>(
+        &self,
+        index: &CudaCentroidIndex,
+        sizes: &CudaPostingSizes,
+        queries: &DeviceBuffer<f32>,
+        variant: DenseKernel,
+        options: SelectionOptions,
+        consume: impl FnOnce(&Self, &DeviceBuffer<f32>, &DeviceSelection) -> Result<T>,
+    ) -> Result<Option<T>> {
         ensure!(
             sizes.sizes.len() == index.count && queries.len() % index.dim == 0,
             "Centroid or query shape mismatch"
@@ -242,7 +255,8 @@ impl CudaRuntime {
         );
         ensure!(
             sizes.sizes.storage().context().as_ref() == self.context.as_ref()
-                && index.centroids.storage().context().as_ref() == self.context.as_ref(),
+                && index.centroids.storage().context().as_ref() == self.context.as_ref()
+                && queries.storage().context().as_ref() == self.context.as_ref(),
             "Centroid selection inputs belong to a different CUDA context"
         );
         let rows = queries.len() / index.dim;
@@ -269,13 +283,8 @@ impl CudaRuntime {
             "Centroid selection exceeds CUDA grid limits"
         );
 
-        let mask: Vec<u8> = queries
-            .chunks_exact(index.dim)
-            .map(|row| u8::from(row.iter().any(|&value| value != 0.0)))
-            .collect();
         let stream = &self.compute_stream;
-        let mask = DeviceBuffer::from_host(stream, &mask)?;
-        let queries = DeviceBuffer::from_host(stream, queries)?;
+        let mask = self.query.mask(stream, queries, tokens, dim)?;
         let dense_len = rows
             .checked_mul(index.count)
             .context("Dense score size overflow")?;
@@ -335,12 +344,12 @@ impl CudaRuntime {
             self.selection.finish(
                 stream, &dense, active, sizes, &mask, &output, centroids, prefix, options,
             )?;
-            consume(self, &queries, &output)
+            consume(self, queries, &output)
         })();
         if result.is_err() && stream.synchronize().is_err() {
             std::mem::forget((
                 mask,
-                queries,
+                queries.storage().clone(),
                 dense,
                 first,
                 second,

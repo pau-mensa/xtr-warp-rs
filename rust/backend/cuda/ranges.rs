@@ -1,8 +1,8 @@
 //! Prepare compact posting descriptors directly from CUDA selection output.
 
 use super::{
-    selector::DeviceSelection, CudaCentroidIndex, CudaPostingSizes, CudaRuntime, DenseKernel,
-    SelectionOptions,
+    query::QueryInput, selector::DeviceSelection, CudaCentroidIndex, CudaPostingSizes, CudaRuntime,
+    DenseKernel, SelectionOptions,
 };
 use anyhow::{ensure, Context, Result};
 use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Stream};
@@ -31,7 +31,7 @@ pub(super) struct RangeShape {
 
 impl RangeShape {
     pub(super) fn for_queries(
-        queries: &[f32],
+        query_values: usize,
         dim: usize,
         tokens_per_query: usize,
         nprobe: usize,
@@ -40,10 +40,10 @@ impl RangeShape {
             .checked_mul(dim)
             .context("Query shape overflow")?;
         ensure!(
-            width > 0 && queries.len() % width == 0,
+            width > 0 && query_values % width == 0,
             "Invalid padded query batch shape"
         );
-        Self::new(queries.len() / width, tokens_per_query, nprobe)
+        Self::new(query_values / width, tokens_per_query, nprobe)
     }
 
     fn new(queries: usize, tokens_per_query: usize, nprobe: usize) -> Result<Self> {
@@ -120,13 +120,18 @@ impl CudaRuntime {
         variant: DenseKernel,
         options: SelectionOptions,
     ) -> Result<PreparedPostingRanges> {
-        let shape =
-            RangeShape::for_queries(queries, centroids.dim, tokens_per_query, options.nprobe)?;
+        let shape = RangeShape::for_queries(
+            queries.len(),
+            centroids.dim,
+            tokens_per_query,
+            options.nprobe,
+        )?;
         self.with_posting_ranges(
             centroids,
             sizes,
             sizes,
-            queries,
+            QueryInput::Host(queries),
+            0..queries.len(),
             tokens_per_query,
             variant,
             options,
@@ -142,7 +147,8 @@ impl CudaRuntime {
         centroids: &CudaCentroidIndex,
         sizes: &CudaPostingSizes,
         local_sizes: &CudaPostingSizes,
-        queries: &[f32],
+        queries: QueryInput<'_>,
+        query_range: std::ops::Range<usize>,
         tokens_per_query: usize,
         variant: DenseKernel,
         options: SelectionOptions,
@@ -164,10 +170,11 @@ impl CudaRuntime {
             .total
             .checked_mul(i64::try_from(tokens_per_query)?)
             .context("Posting range count exceeds i64")?;
-        self.with_selection(
+        let queries = queries.on_device(self, query_range)?;
+        self.with_device_selection(
             centroids,
             sizes,
-            queries,
+            &queries,
             variant,
             options,
             |runtime, queries, selected| {

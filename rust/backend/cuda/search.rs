@@ -1,6 +1,7 @@
 //! CUDA retrieval with device-resident candidate scoring and ranking.
 
 use super::{
+    query::QueryInput,
     ranges::{DevicePostingRanges, RangeShape},
     selector::{DeviceSelection, ScoreRanker},
     CudaIndex, CudaRuntime, DenseKernel, SelectionOptions,
@@ -89,6 +90,35 @@ impl CudaIndex {
         options: &CudaSearchOptions,
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<Vec<CpuSearchResult>> {
+        self.search_input(QueryInput::Host(queries), batch, tokens, options, subsets)
+    }
+
+    #[cfg(feature = "native-python")]
+    pub(crate) fn search_prepared(
+        &self,
+        queries: &DeviceBuffer<f32>,
+        batch: usize,
+        tokens: usize,
+        options: &CudaSearchOptions,
+        subsets: Option<&[Vec<i64>]>,
+    ) -> Result<Vec<CpuSearchResult>> {
+        self.search_input(
+            QueryInput::Device(queries, &self.runtime.compute_stream),
+            batch,
+            tokens,
+            options,
+            subsets,
+        )
+    }
+
+    pub(super) fn search_input(
+        &self,
+        queries: QueryInput<'_>,
+        batch: usize,
+        tokens: usize,
+        options: &CudaSearchOptions,
+        subsets: Option<&[Vec<i64>]>,
+    ) -> Result<Vec<CpuSearchResult>> {
         let width = tokens
             .checked_mul(self.metadata.dim)
             .context("Query shape overflow")?;
@@ -96,10 +126,7 @@ impl CudaIndex {
             width.checked_mul(batch) == Some(queries.len()),
             "Query shape does not match buffer"
         );
-        ensure!(
-            queries.iter().all(|v| v.is_finite()),
-            "Query values must be finite"
-        );
+        queries.check()?;
         let selection = self.search_selection(batch, options, subsets)?;
         if batch == 0
             || tokens == 0
@@ -123,14 +150,15 @@ impl CudaIndex {
             _ => None,
         };
         let mut output = Vec::with_capacity(batch);
-        for input in queries.chunks(width * batch_size) {
-            let first = output.len();
+        for first in (0..batch).step_by(batch_size) {
+            let input = first * width..(first + batch_size).min(batch) * width;
             let shape =
-                RangeShape::for_queries(input, self.metadata.dim, tokens, selection.nprobe)?;
+                RangeShape::for_queries(input.len(), self.metadata.dim, tokens, selection.nprobe)?;
             let results = self.runtime.with_posting_ranges(
                 &self.centroids,
                 &self.sizes,
                 self.local_sizes.as_ref().unwrap_or(&self.sizes),
+                queries,
                 input,
                 tokens,
                 DenseKernel::Tile32x64,

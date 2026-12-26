@@ -5,6 +5,7 @@ mod dense;
 mod encoding;
 mod index;
 pub(crate) mod kmeans;
+pub(crate) mod query;
 mod ranges;
 mod residual;
 mod runtime;

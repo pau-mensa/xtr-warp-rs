@@ -1,6 +1,6 @@
 //! Fused range scoring over a CUDA-owned index and query batch.
 
-use super::{ranges::RangeShape, CudaIndex, DenseKernel, SelectionOptions};
+use super::{query::QueryInput, ranges::RangeShape, CudaIndex, DenseKernel, SelectionOptions};
 use anyhow::{ensure, Context, Result};
 use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Function, Module};
 use std::ffi::c_void;
@@ -63,12 +63,14 @@ impl CudaIndex {
             max_rows_per_query > 0,
             "Posting row budget must be positive"
         );
-        let shape = RangeShape::for_queries(queries, self.metadata.dim, tokens, options.nprobe)?;
+        let shape =
+            RangeShape::for_queries(queries.len(), self.metadata.dim, tokens, options.nprobe)?;
         let result = self.runtime.with_posting_ranges(
             &self.centroids,
             &self.sizes,
             self.local_sizes.as_ref().unwrap_or(&self.sizes),
-            queries,
+            QueryInput::Host(queries),
+            0..queries.len(),
             tokens,
             DenseKernel::Tile32x64,
             options,

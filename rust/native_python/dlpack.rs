@@ -1,10 +1,14 @@
 //! Consume CUDA DLPack capsules with the producer's stream dependency.
 
+use crate::backend::cuda::{query::QueryFormat, CudaRuntime};
 use anyhow::{ensure, Context, Result};
-use cuda_core::{memory::memcpy_dtoh_async, CudaContext, PinnedHostBuffer};
+use cuda_core::{
+    memory::memcpy_dtoh_async, sys, CudaContext, IntoResult, PinnedHostBuffer, Stream,
+};
 use numpy::{ndarray::IxDyn, PyArray1, PyArrayDyn, PyArrayMethods};
 use pyo3::{exceptions::PyValueError, ffi, prelude::*, types::PyDict};
 use std::ffi::c_void;
+use std::sync::Arc;
 
 const CUDA_DEVICE: i32 = 2;
 const FLOAT_DTYPE: u8 = 2;
@@ -148,64 +152,8 @@ pub(super) fn copy_cuda_to_numpy<'py>(
         .new_stream()
         .map_err(|error| super::runtime_error(error.into()))?;
     let owner = consume_from_producer(producer, stream.cu_stream() as usize)?;
-    let (shape, ptr, bytes, code, bits) = (|| {
-        let tensor = owner.tensor()?;
-        ensure!(
-            tensor.device.kind == device && tensor.device.ordinal == ordinal,
-            "DLPack capsule device mismatch"
-        );
-        ensure!(
-            matches!(tensor.ndim, 2 | 3) && !tensor.shape.is_null(),
-            "Expected a 2D or 3D DLPack array"
-        );
-        let (code, bits) = (tensor.dtype.code, tensor.dtype.bits);
-        ensure!(
-            tensor.dtype.lanes == 1
-                && matches!((code, bits), (FLOAT_DTYPE, 16 | 32 | 64) | (4, 16)),
-            "Expected a floating-point DLPack array"
-        );
-        let ndim = tensor.ndim as usize;
-        // SAFETY: the capsule owns ndim valid entries in its shape and
-        // in its optional stride array until the consumer calls the deleter.
-        let dims = unsafe { std::slice::from_raw_parts(tensor.shape, ndim) };
-        let shape = dims
-            .iter()
-            .copied()
-            .map(usize::try_from)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let items = shape.iter().try_fold(1usize, |count, &dim| {
-            count.checked_mul(dim).context("DLPack shape overflow")
-        })?;
-        if items == 0 {
-            return Ok((shape, 0, 0, code, bits));
-        }
-        if !tensor.strides.is_null() {
-            let strides = unsafe { std::slice::from_raw_parts(tensor.strides, ndim) };
-            let mut stride = 1usize;
-            for (&dim, &step) in shape.iter().zip(strides).rev() {
-                ensure!(
-                    step >= 0 && (dim == 1 || usize::try_from(step)? == stride),
-                    "DLPack input must be C-contiguous"
-                );
-                stride *= dim;
-            }
-        }
-        let item_width = usize::from(bits / 8);
-        let bytes = items
-            .checked_mul(item_width)
-            .context("DLPack array size overflow")?;
-        let ptr = (tensor.data as usize)
-            .checked_add(usize::try_from(tensor.byte_offset)?)
-            .context("DLPack byte offset overflow")?;
-        ensure!(
-            !tensor.data.is_null() && ptr % item_width == 0,
-            "Invalid DLPack device pointer"
-        );
-        ptr.checked_add(bytes)
-            .context("DLPack address range overflow")?;
-        Ok::<_, anyhow::Error>((shape, u64::try_from(ptr)?, bytes, code, bits))
-    })()
-    .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
+    let (shape, ptr, bytes, code, bits) = array_layout(&owner, device, ordinal)
+        .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
     let mut values = Vec::new();
     if bytes != 0 {
         let mut staging = PinnedHostBuffer::<u8>::zeroed(&context, bytes)
@@ -245,6 +193,148 @@ pub(super) fn copy_cuda_to_numpy<'py>(
         }
     }
     PyArray1::from_vec(producer.py(), values).reshape(IxDyn(&shape))
+}
+
+fn array_layout(
+    owner: &CapsuleOwner,
+    device: i32,
+    ordinal: i32,
+) -> Result<(Vec<usize>, u64, usize, u8, u8)> {
+    let tensor = owner.tensor()?;
+    ensure!(
+        tensor.device.kind == device && tensor.device.ordinal == ordinal,
+        "DLPack capsule device mismatch"
+    );
+    ensure!(
+        matches!(tensor.ndim, 2 | 3) && !tensor.shape.is_null(),
+        "Expected a 2D or 3D DLPack array"
+    );
+    let (code, bits) = (tensor.dtype.code, tensor.dtype.bits);
+    ensure!(
+        tensor.dtype.lanes == 1 && matches!((code, bits), (FLOAT_DTYPE, 16 | 32 | 64) | (4, 16)),
+        "Expected a floating-point DLPack array"
+    );
+    let ndim = tensor.ndim as usize;
+    // SAFETY: the capsule owns ndim valid entries in its shape and
+    // in its optional stride array until the consumer calls the deleter.
+    let dims = unsafe { std::slice::from_raw_parts(tensor.shape, ndim) };
+    let shape = dims
+        .iter()
+        .copied()
+        .map(usize::try_from)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let items = shape.iter().try_fold(1usize, |count, &dim| {
+        count.checked_mul(dim).context("DLPack shape overflow")
+    })?;
+    if items == 0 {
+        return Ok((shape, 0, 0, code, bits));
+    }
+    if !tensor.strides.is_null() {
+        let strides = unsafe { std::slice::from_raw_parts(tensor.strides, ndim) };
+        let mut stride = 1usize;
+        for (&dim, &step) in shape.iter().zip(strides).rev() {
+            ensure!(
+                step >= 0 && (dim == 1 || usize::try_from(step)? == stride),
+                "DLPack input must be C-contiguous"
+            );
+            stride *= dim;
+        }
+    }
+    let item_width = usize::from(bits / 8);
+    let bytes = items
+        .checked_mul(item_width)
+        .context("DLPack array size overflow")?;
+    let ptr = (tensor.data as usize)
+        .checked_add(usize::try_from(tensor.byte_offset)?)
+        .context("DLPack byte offset overflow")?;
+    ensure!(
+        !tensor.data.is_null() && ptr % item_width == 0,
+        "Invalid DLPack device pointer"
+    );
+    ptr.checked_add(bytes)
+        .context("DLPack address range overflow")?;
+    Ok::<_, anyhow::Error>((shape, u64::try_from(ptr)?, bytes, code, bits))
+}
+
+pub(super) struct CudaArray {
+    pub(super) shape: Vec<usize>,
+    pub(super) ptr: u64,
+    pub(super) format: QueryFormat,
+    pub(super) stream: Arc<Stream>,
+    _owner: CapsuleOwner,
+}
+
+impl CudaArray {
+    pub(super) fn from_producer(
+        producer: &Bound<'_, PyAny>,
+        runtime: &CudaRuntime,
+    ) -> PyResult<Self> {
+        let (device, ordinal) = producer
+            .call_method0("__dlpack_device__")?
+            .extract::<(i32, i32)>()?;
+        if device != CUDA_DEVICE || ordinal < 0 {
+            return Err(PyValueError::new_err("Expected a CUDA DLPack input"));
+        }
+        let stream = runtime
+            .query_input_stream(ordinal as usize)
+            .map_err(super::runtime_error)?;
+        let owner = consume_from_producer(producer, stream.cu_stream() as usize)?;
+        let (shape, ptr, bytes, code, bits) = array_layout(&owner, device, ordinal)
+            .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
+        if bytes != 0 {
+            check_device_range(&stream, ptr, bytes, ordinal).map_err(super::runtime_error)?;
+        }
+        let format = match (code, bits) {
+            (2, 32) => QueryFormat::F32,
+            (2, 16) => QueryFormat::F16,
+            (2, 64) => QueryFormat::F64,
+            (4, 16) => QueryFormat::Bf16,
+            _ => unreachable!("Validated floating-point dtype"),
+        };
+        Ok(Self {
+            shape,
+            ptr,
+            format,
+            stream,
+            _owner: owner,
+        })
+    }
+}
+
+fn check_device_range(stream: &Stream, ptr: u64, bytes: usize, ordinal: i32) -> Result<()> {
+    stream.context().bind_to_thread()?;
+    let mut device = -1i32;
+    let mut memory_type = 0u32;
+    let mut base = 0u64;
+    let mut size = 0usize;
+    let mut attributes = [
+        sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,
+        sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+        sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+        sys::CUpointer_attribute_enum_CU_POINTER_ATTRIBUTE_RANGE_SIZE,
+    ];
+    let mut values = [
+        std::ptr::from_mut(&mut device).cast(),
+        std::ptr::from_mut(&mut memory_type).cast(),
+        std::ptr::from_mut(&mut base).cast(),
+        std::ptr::from_mut(&mut size).cast(),
+    ];
+    // SAFETY: the CUDA driver writes the result of each attribute to its
+    // matching scalar. It validates the pointer before any kernel uses it.
+    unsafe { sys::cuPointerGetAttributes(4, attributes.as_mut_ptr(), values.as_mut_ptr(), ptr) }
+        .result()?;
+    ensure!(
+        device == ordinal && memory_type == sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE,
+        "DLPack pointer is not device memory on cuda:{ordinal}"
+    );
+    ensure!(
+        (ptr >= base)
+            && (ptr - base)
+                .checked_add(bytes as u64)
+                .is_some_and(|end| end <= size as u64),
+        "DLPack query exceeds its CUDA allocation"
+    );
+    Ok(())
 }
 
 pub(super) struct CudaQueries {

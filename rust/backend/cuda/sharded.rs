@@ -2,6 +2,7 @@
 
 use super::{
     index::DocumentIds,
+    query::QueryInput,
     ranges::RangeShape,
     search::{CpuPosting, QueryRanges, SearchWorkspace, TokenWorkspace},
     selector::DeviceSelection,
@@ -17,7 +18,9 @@ use crate::storage::{
 };
 use anyhow::{ensure, Context, Result};
 use cuda_core::DeviceBuffer;
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::Path;
 
 pub(crate) struct ShardedIndex {
@@ -82,6 +85,10 @@ impl ShardedIndex {
         self.cuda[0].ordinal()
     }
 
+    pub(crate) fn runtime(&self) -> &super::CudaRuntime {
+        &self.cuda[0].runtime
+    }
+
     pub(crate) fn update_tombstones(&mut self, pids: &[i64]) {
         self.cuda[0].update_tombstones(pids);
     }
@@ -94,12 +101,40 @@ impl ShardedIndex {
         options: &CudaSearchOptions,
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<Vec<CpuSearchResult>> {
+        self.search_input(QueryInput::Host(queries), batch, tokens, options, subsets)
+    }
+
+    pub(crate) fn search_prepared(
+        &self,
+        queries: &DeviceBuffer<f32>,
+        batch: usize,
+        tokens: usize,
+        options: &CudaSearchOptions,
+        subsets: Option<&[Vec<i64>]>,
+    ) -> Result<Vec<CpuSearchResult>> {
+        self.search_input(
+            QueryInput::Device(queries, &self.cuda[0].runtime.compute_stream),
+            batch,
+            tokens,
+            options,
+            subsets,
+        )
+    }
+
+    fn search_input(
+        &self,
+        queries: QueryInput<'_>,
+        batch: usize,
+        tokens: usize,
+        options: &CudaSearchOptions,
+        subsets: Option<&[Vec<i64>]>,
+    ) -> Result<Vec<CpuSearchResult>> {
         let (primary, others) = self
             .cuda
             .split_first()
             .context("Missing primary CUDA shard")?;
         if others.is_empty() && self.cpu.is_none() {
-            return primary.search(queries, batch, tokens, options, subsets);
+            return primary.search_input(queries, batch, tokens, options, subsets);
         }
         let dim = self.dim();
         let width = tokens.checked_mul(dim).context("Query shape overflow")?;
@@ -107,10 +142,7 @@ impl ShardedIndex {
             width.checked_mul(batch) == Some(queries.len()),
             "Query shape does not match buffer"
         );
-        ensure!(
-            queries.iter().all(|value| value.is_finite()),
-            "Query values must be finite"
-        );
+        queries.check()?;
         let selection = primary.search_selection(batch, options, subsets)?;
         if batch == 0
             || tokens == 0
@@ -143,7 +175,7 @@ impl ShardedIndex {
 
         let mut output = Vec::with_capacity(batch);
         let mut cpu_candidates = Vec::new();
-        for (i, query) in queries.chunks_exact(width).enumerate() {
+        for i in 0..batch {
             let filter = subsets.map(|sets| &sets[if sets.len() == 1 { 0 } else { i }]);
             let cpu_filter = self
                 .cpu
@@ -158,12 +190,15 @@ impl ShardedIndex {
                 })
                 .transpose()?;
 
-            for (window, tile_query) in query.chunks(tile * dim).enumerate() {
-                let count = tile_query.len() / dim;
+            for start in (0..tokens).step_by(tile) {
+                let count = tile.min(tokens - start);
+                let offset = i * width + start * dim;
+                let span = offset..offset + count * dim;
                 with_scored_tile(
                     primary,
                     &workspace.token,
-                    tile_query,
+                    queries,
+                    span.clone(),
                     selection,
                     filter.is_some(),
                     |selected, ranges| {
@@ -172,7 +207,8 @@ impl ShardedIndex {
                                 with_scored_tile(
                                     index,
                                     scratch,
-                                    tile_query,
+                                    queries,
+                                    span.clone(),
                                     selection,
                                     filter.is_some(),
                                     |_, _| {
@@ -190,6 +226,14 @@ impl ShardedIndex {
                         }
                         if let Some(cpu) = &self.cpu {
                             let selected = selected.read(&primary.runtime.compute_stream)?;
+                            let tile_query: Cow<'_, [f32]> = match queries {
+                                QueryInput::Host(values) => Cow::Borrowed(&values[span.clone()]),
+                                QueryInput::Device(_, _) => Cow::Owned(
+                                    queries
+                                        .on_device(&primary.runtime, span.clone())?
+                                        .to_host_vec(&primary.runtime.compute_stream)?,
+                                ),
+                            };
                             for (token, embedding) in tile_query.chunks_exact(dim).enumerate() {
                                 let cells =
                                     token * selection.nprobe..(token + 1) * selection.nprobe;
@@ -228,7 +272,7 @@ impl ShardedIndex {
                             &primary.runtime,
                             ranges.mse_at(0),
                             count,
-                            window == 0,
+                            start == 0,
                         )
                     },
                 )?;
@@ -246,14 +290,16 @@ impl ShardedIndex {
 fn with_scored_tile<T>(
     index: &CudaIndex,
     workspace: &TokenWorkspace,
-    query: &[f32],
+    query: QueryInput<'_>,
+    span: Range<usize>,
     options: SelectionOptions,
     filtered: bool,
     consume: impl FnOnce(&DeviceSelection, &QueryRanges) -> Result<T>,
 ) -> Result<T> {
     let dim = index.metadata().dim;
-    let tokens = query.len() / dim;
-    let shape = RangeShape::for_queries(query, dim, tokens, options.nprobe)?;
+    let len = span.len();
+    let tokens = len / dim;
+    let shape = RangeShape::for_queries(len, dim, tokens, options.nprobe)?;
     index
         .runtime
         .with_posting_ranges(
@@ -261,6 +307,7 @@ fn with_scored_tile<T>(
             &index.sizes,
             index.local_sizes.as_ref().unwrap_or(&index.sizes),
             query,
+            span,
             tokens,
             DenseKernel::Tile32x64,
             options,
@@ -274,7 +321,7 @@ fn with_scored_tile<T>(
                     0,
                     tokens,
                 )?;
-                index.enqueue_query_lut(queries, &workspace.lut, 0, query.len())?;
+                index.enqueue_query_lut(queries, &workspace.lut, 0, len)?;
                 index.scatter_maxima(workspace, &ranges, filtered, 0, tokens)?;
                 consume(selected, &ranges)
             },
