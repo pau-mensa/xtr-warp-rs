@@ -1,6 +1,9 @@
 //! Runtime for the CUDA post-assignment residual encoder.
 
-use super::runtime::load_packed_module;
+use super::{
+    assignment::{AssignmentBuffers, AssignmentKernels, AssignmentLayout, DEFAULT_SCRATCH_BYTES},
+    runtime::load_packed_module,
+};
 use crate::backend::cpu::encoding::{packed_width, validate_cutoffs, EncodedResiduals};
 use anyhow::{ensure, Context, Result};
 use cuda_core::{launch_kernel_on_stream, CudaStream, DeviceBuffer, Function};
@@ -73,7 +76,8 @@ impl EncodeLaunch {
 /// A resident FP16 codebook for encoding successive assigned batches.
 pub struct CudaResidualEncoder {
     compute: Arc<CudaStream>,
-    copy: Arc<CudaStream>,
+    assignment: AssignmentKernels,
+    layout: AssignmentLayout,
     function: Function,
     centroids: Arc<DeviceBuffer<u16>>,
     cutoffs: Arc<DeviceBuffer<f32>>,
@@ -102,8 +106,15 @@ impl CudaResidualEncoder {
         let (context, module) = load_packed_module(ordinal)?;
         let function = module.load_function(function_name(nbits)?)?;
         let compute = context.new_stream()?;
-        let copy = context.new_stream()?;
-        let max_grid = context.launch_limits()?.max_grid_dim().0;
+        let limits = context.launch_limits()?.max_grid_dim();
+        let assignment = AssignmentKernels::load(&module)?;
+        let layout = AssignmentLayout::new(
+            dim as usize,
+            centroid_count as usize,
+            limits,
+            DEFAULT_SCRATCH_BYTES,
+        )?;
+        let max_grid = limits.0;
         let centroids = Arc::new(DeviceBuffer::from_host(
             &compute,
             centroids.reinterpret_cast(),
@@ -111,7 +122,8 @@ impl CudaResidualEncoder {
         let cutoffs = Arc::new(DeviceBuffer::from_host(&compute, cutoffs)?);
         Ok(Self {
             compute,
-            copy,
+            assignment,
+            layout,
             function,
             centroids,
             cutoffs,
@@ -138,27 +150,82 @@ impl CudaResidualEncoder {
                 .all(|&code| (0..i64::from(self.centroid_count)).contains(&code)),
             "Centroid assignment out of range"
         );
+        let input = DeviceBuffer::<u16>::from_host(&self.compute, embeddings.reinterpret_cast())?;
+        let assignments = DeviceBuffer::<i64>::from_host(&self.compute, codes)?;
+        Ok(self
+            .encode_assigned(&input, &assignments, collect_norms, false)?
+            .1)
+    }
+
+    /// Keep the embeddings and their assignments on the encoding device
+    /// through quantization. Return only the arrays written by the index builder.
+    pub(crate) fn assign_and_encode(
+        &self,
+        embeddings: &[f16],
+        collect_norms: bool,
+    ) -> Result<(Vec<i64>, EncodedResiduals)> {
+        let dim = self.dim as usize;
+        ensure!(
+            embeddings.len() % dim == 0,
+            "Invalid CUDA assignment embedding layout"
+        );
+        let rows = embeddings.len() / dim;
+        let input = DeviceBuffer::<u16>::from_host(&self.compute, embeddings.reinterpret_cast())?;
+        // SAFETY: assignment completes the codes and scratch on the
+        // allocation stream before the residual encoder consumes them.
+        let assignments = unsafe { DeviceBuffer::<i64>::uninitialized_async(&self.compute, rows)? };
+        let scratch = unsafe {
+            DeviceBuffer::<u64>::uninitialized_async(
+                &self.compute,
+                self.layout.scratch_entries(rows),
+            )?
+        };
+        let buffers = AssignmentBuffers {
+            embeddings: input.cu_deviceptr(),
+            centroids: self.centroids.cu_deviceptr(),
+            candidates: scratch.cu_deviceptr(),
+            output: assignments.cu_deviceptr(),
+            ..Default::default()
+        };
+        unsafe {
+            self.layout
+                .run(&self.assignment, &self.compute, buffers, rows)?
+        };
+        self.encode_assigned(&input, &assignments, collect_norms, true)
+    }
+
+    fn encode_assigned(
+        &self,
+        input: &DeviceBuffer<u16>,
+        codes: &DeviceBuffer<i64>,
+        collect_norms: bool,
+        read_codes: bool,
+    ) -> Result<(Vec<i64>, EncodedResiduals)> {
         if codes.is_empty() {
-            return Ok(EncodedResiduals {
-                packed: Vec::new(),
-                norms: collect_norms.then(Vec::new),
-            });
+            return Ok((
+                Vec::new(),
+                EncodedResiduals {
+                    packed: Vec::new(),
+                    norms: collect_norms.then(Vec::new),
+                },
+            ));
         }
         let rows = u32::try_from(codes.len())?;
         let packed_len = codes
             .len()
             .checked_mul(self.packed_dim)
             .context("Packed row count overflow")?;
-        let input = DeviceBuffer::<u16>::from_host(&self.compute, embeddings.reinterpret_cast())?;
-        let assignments = DeviceBuffer::<i64>::from_host(&self.compute, codes)?;
-        let output = DeviceBuffer::<u8>::zeroed(&self.compute, packed_len)?;
+        // SAFETY: the encoder writes each row and optional norm before readback.
+        let output = unsafe { DeviceBuffer::<u8>::uninitialized_async(&self.compute, packed_len)? };
         let norms = collect_norms
-            .then(|| DeviceBuffer::<f32>::zeroed(&self.compute, codes.len()))
+            .then(|| unsafe {
+                DeviceBuffer::<f32>::uninitialized_async(&self.compute, codes.len())
+            })
             .transpose()?;
         let launch = EncodeLaunch {
             embeddings: input.cu_deviceptr(),
             centroids: self.centroids.cu_deviceptr(),
-            assignments: assignments.cu_deviceptr(),
+            assignments: codes.cu_deviceptr(),
             cutoffs: self.cutoffs.cu_deviceptr(),
             packed: output.cu_deviceptr(),
             norms: norms.as_ref().map_or(0, DeviceBuffer::cu_deviceptr),
@@ -166,36 +233,32 @@ impl CudaResidualEncoder {
             dim: self.dim,
             centroid_count: self.centroid_count,
         };
-        let result = (|| -> Result<EncodedResiduals> {
-            // SAFETY: checked row shapes, assignments, and cutoff dimensions
-            // match the private buffers. A warp writes just its assigned row.
+        let result = (|| {
+            // SAFETY: both entry points validate row spans and produce
+            // in-range assignments for this codebook.
             unsafe { launch.run(&self.function, &self.compute, self.max_grid) }?;
-            self.copy.wait(&self.compute.record_event(None)?)?;
-            let packed = output.to_host_vec(&self.copy)?;
+            let packed = output.to_host_vec(&self.compute)?;
             let norms = norms
                 .as_ref()
-                .map(|norms| norms.to_host_vec(&self.copy))
+                .map(|norms| norms.to_host_vec(&self.compute))
                 .transpose()?;
-            Ok(EncodedResiduals { packed, norms })
+            let assignments = if read_codes {
+                codes.to_host_vec(&self.compute)?
+            } else {
+                Vec::new()
+            };
+            Ok((assignments, EncodedResiduals { packed, norms }))
         })();
-        if result.is_err()
-            && self
-                .compute
-                .synchronize()
-                .and_then(|_| self.copy.synchronize())
-                .is_err()
-        {
-            // Keep resources alive if stream failure prevents establishing completion.
+        if result.is_err() && self.compute.synchronize().is_err() {
             std::mem::forget((
-                input,
-                assignments,
+                input.storage().clone(),
+                codes.storage().clone(),
                 output,
                 norms,
                 self.centroids.clone(),
                 self.cutoffs.clone(),
                 self.function.clone(),
                 self.compute.clone(),
-                self.copy.clone(),
             ));
         }
         result
@@ -233,6 +296,13 @@ mod tests {
                 let actual = cuda.encode(&embeddings, &codes, false)?;
                 assert_eq!(actual.packed, expected.packed);
                 assert!(actual.norms.is_none());
+                let expected_ids = super::super::CudaCentroidAssigner::new(0, dim, &centroids)?
+                    .assign(&embeddings)?;
+                let expected_encoded = cuda.encode(&embeddings, &expected_ids, true)?;
+                let (assigned, encoded) = cuda.assign_and_encode(&embeddings, true)?;
+                assert_eq!(assigned, expected_ids);
+                assert_eq!(encoded.packed, expected_encoded.packed);
+                assert_eq!(encoded.norms, expected_encoded.norms);
                 assert!(cuda.encode(&[], &[], false)?.packed.is_empty());
                 assert!(cuda.encode(&embeddings[..dim], &[3], false).is_err());
             }

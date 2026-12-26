@@ -67,10 +67,7 @@ impl Default for FrozenBuildOptions {
 enum Encoder {
     Cpu(CpuCentroidAssigner, ResidualEncoder),
     #[cfg(feature = "cuda")]
-    Cuda(
-        crate::backend::cuda::CudaCentroidAssigner,
-        crate::backend::cuda::CudaResidualEncoder,
-    ),
+    Cuda(crate::backend::cuda::CudaResidualEncoder),
 }
 
 impl Encoder {
@@ -88,16 +85,15 @@ impl Encoder {
                 ResidualEncoder::new(codec.dim, codec.nbits, centroids, cutoffs)?,
             )),
             #[cfg(feature = "cuda")]
-            BuildDevice::Cuda { ordinal } => Ok(Self::Cuda(
-                crate::backend::cuda::CudaCentroidAssigner::new(ordinal, codec.dim, &centroids)?,
-                crate::backend::cuda::CudaResidualEncoder::new(
+            BuildDevice::Cuda { ordinal } => {
+                Ok(Self::Cuda(crate::backend::cuda::CudaResidualEncoder::new(
                     ordinal,
                     codec.dim,
                     codec.nbits,
                     &centroids,
                     &cutoffs,
-                )?,
-            )),
+                )?))
+            },
         }
     }
 
@@ -113,11 +109,7 @@ impl Encoder {
                 (codes, encoded)
             },
             #[cfg(feature = "cuda")]
-            Self::Cuda(assignment, encoder) => {
-                let codes = assignment.assign(values)?;
-                let encoded = encoder.encode(values, &codes, collect_norms)?;
-                (codes, encoded)
-            },
+            Self::Cuda(encoder) => encoder.assign_and_encode(values, collect_norms)?,
         };
         Ok((codes, residuals))
     }
