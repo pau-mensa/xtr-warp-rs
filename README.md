@@ -119,6 +119,20 @@ results = idx.search(queries_embeddings=embeddings(2, 50, embedding_dim), top_k=
 idx.compact()
 ```
 
+### CUDA search workspace
+
+CUDA search checks free memory on every participating GPU before allocating
+retrieval scratch. It can shrink query batches, score fewer tokens at a time,
+and rescan postings in disjoint passage ID ranges. Each range sees every query
+token and shard before CUDA merges the results. This preserves the requested
+probes, ranking, and top-k. Rescans can increase latency.
+
+Automatic sizing is the default. Pass `cuda_workspace_bytes=64 * 1024**2` to
+`idx.search()` to cap retrieval scratch at 64 MiB per device. The index and
+any prepared CUDA query tensors occupy separate memory. When even the smallest
+partition cannot fit, search reports the required bytes and available budget
+for the limiting device.
+
 &nbsp;
 
 ## Benchmarks

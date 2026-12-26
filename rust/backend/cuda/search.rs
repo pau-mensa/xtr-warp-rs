@@ -1,9 +1,10 @@
 //! CUDA retrieval with device-resident candidate scoring and ranking.
 
 use super::{
-    query::QueryInput,
-    ranges::{DevicePostingRanges, RangeShape},
+    query::{upload_prefix, QueryInput},
+    ranges::{DevicePostingRanges, RangeShape, SearchRangeScratch},
     selector::{DeviceSelection, ScoreRanker},
+    workspace::{rank_limits, SearchPlan, WorkspaceBudget, UPLOAD_CHUNK},
     CudaIndex, CudaRuntime, DenseKernel, SelectionOptions,
 };
 use crate::backend::cpu::search::CpuSearchResult;
@@ -12,10 +13,9 @@ use cuda_core::{
     launch_kernel_on_stream, memory::memset_d8_async, DeviceBuffer, DeviceCopy, Function, Module,
 };
 use std::ffi::c_void;
+use std::ops::Range;
 use std::sync::Arc;
 
-const DENSE_TILE_BYTES: usize = 128 * 1024 * 1024;
-const MAXIMA_TILE_BYTES: usize = 64 * 1024 * 1024;
 const LANES: u32 = 256;
 
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +27,8 @@ pub struct CudaSearchOptions {
     /// Controls the number of posting tiles scheduled concurrently.
     /// CUDA tiles stride over long posting lists with fixed scratch.
     pub max_rows_per_query: usize,
+    /// Optional per-device scratch limit for retrieval, in bytes.
+    pub cuda_workspace_bytes: Option<usize>,
 }
 
 impl Default for CudaSearchOptions {
@@ -42,6 +44,7 @@ impl Default for CudaSearchOptions {
             max_candidates: 256,
             batch_size: 32,
             max_rows_per_query: 4_000_000,
+            cuda_workspace_bytes: None,
         }
     }
 }
@@ -51,6 +54,7 @@ pub(super) struct SearchKernels {
     mark_allowed: Function,
     sum: Function,
     add_baseline: Function,
+    merge_prefixes: Function,
     write: Function,
     #[cfg(feature = "native-python")]
     combine: Function,
@@ -70,6 +74,7 @@ impl SearchKernels {
             mark_allowed: module.load_function("xtr_mark_allowed_documents")?,
             sum: module.load_function("xtr_sum_token_maxima")?,
             add_baseline: module.load_function("xtr_add_missing_similarity")?,
+            merge_prefixes: module.load_function("xtr_merge_document_prefixes")?,
             write: module.load_function("xtr_write_search_results")?,
             #[cfg(feature = "native-python")]
             combine: module.load_function("xtr_combine_token_maxima")?,
@@ -136,19 +141,35 @@ impl CudaIndex {
         {
             return Ok(vec![CpuSearchResult::default(); batch]);
         }
-        let dense_per_query = tokens
-            .saturating_mul(self.metadata.num_centroids)
-            .saturating_mul(4)
-            .max(1);
-        let batch_size = options
-            .batch_size
-            .min(batch)
-            .min((DENSE_TILE_BYTES / dense_per_query).max(1));
-        let workspace = SearchWorkspace::new(self, tokens, options, batch_size, subsets.is_some())?;
-        let shared_filter = match subsets {
-            Some([filter]) => Some(self.upload_subset(&workspace.token, filter)?),
-            _ => None,
+        let budget = WorkspaceBudget::new(self, &[], options, selection, subsets, false)?;
+        budget.run(batch.min(options.batch_size), tokens, |plan| {
+            let workspace = SearchWorkspace::new(self, tokens, options, selection, plan, subsets)?;
+            if plan.batch_selection {
+                self.search_batches(queries, batch, tokens, selection, &workspace, subsets)
+            } else {
+                self.search_tiled(queries, batch, tokens, selection, &workspace, subsets)
+            }
+        })
+    }
+
+    fn search_batches(
+        &self,
+        queries: QueryInput<'_>,
+        batch: usize,
+        tokens: usize,
+        selection: SelectionOptions,
+        workspace: &SearchWorkspace,
+        subsets: Option<&[Vec<i64>]>,
+    ) -> Result<Vec<CpuSearchResult>> {
+        let width = tokens * self.metadata.dim;
+        let batch_size = workspace.batch;
+        let documents = DocumentRange {
+            first: 0,
+            count: self.documents.count,
         };
+        if let Some([filter]) = subsets {
+            self.upload_subset(&workspace.token, documents, filter)?;
+        }
         let mut output = Vec::with_capacity(batch);
         for first in (0..batch).step_by(batch_size) {
             let input = first * width..(first + batch_size).min(batch) * width;
@@ -164,16 +185,13 @@ impl CudaIndex {
                 DenseKernel::Tile32x64,
                 selection,
                 &shape,
+                Some(&workspace.token.ranges),
                 |_, queries, selected, ranges| {
                     let cells = shape.cells_per_query as usize;
                     for i in 0..shape.queries as usize {
-                        let query_filter = match subsets {
-                            Some(filters) if filters.len() > 1 => {
-                                Some(self.upload_subset(&workspace.token, &filters[first + i])?)
-                            },
-                            _ => None,
-                        };
-                        let filter = query_filter.as_ref().or(shared_filter.as_ref());
+                        if let Some(filters) = subsets.filter(|filters| filters.len() > 1) {
+                            self.upload_subset(&workspace.token, documents, &filters[first + i])?;
+                        }
                         self.enqueue_query_lut(queries, &workspace.token.lut, i * width, width)?;
                         let view = QueryRanges::new(
                             selected,
@@ -188,18 +206,20 @@ impl CudaIndex {
                             self.scatter_maxima(
                                 &workspace.token,
                                 &view,
-                                filter.is_some(),
+                                documents,
+                                subsets.is_some(),
                                 start,
                                 count,
                             )?;
                             workspace.sum_token_tile(
                                 &self.runtime,
                                 view.mse_at(start),
+                                documents,
                                 count,
                                 start == 0,
                             )?;
                         }
-                        self.finish_device_query(&workspace, i)?;
+                        self.finish_document_range(workspace, documents, i)?;
                     }
                     workspace.read_results(&self.runtime, shape.queries as usize)
                 },
@@ -209,6 +229,98 @@ impl CudaIndex {
         Ok(output)
     }
 
+    fn search_tiled(
+        &self,
+        queries: QueryInput<'_>,
+        batch: usize,
+        tokens: usize,
+        selection: SelectionOptions,
+        workspace: &SearchWorkspace,
+        subsets: Option<&[Vec<i64>]>,
+    ) -> Result<Vec<CpuSearchResult>> {
+        let dim = self.metadata.dim;
+        let mut output = Vec::with_capacity(batch);
+        for i in 0..batch {
+            let filter = query_subset(subsets, i);
+            let slot = i % workspace.batch;
+            for documents in workspace.document_ranges(self.documents.count) {
+                if let Some(filter) = filter {
+                    self.upload_subset(&workspace.token, documents, filter)?;
+                }
+                for start in (0..tokens).step_by(workspace.token.tile) {
+                    let count = workspace.token.tile.min(tokens - start);
+                    let offset = (i * tokens + start) * dim;
+                    self.with_scored_tile(
+                        &workspace.token,
+                        queries,
+                        offset..offset + count * dim,
+                        selection,
+                        documents,
+                        filter.is_some(),
+                        |_, _, ranges| {
+                            workspace.sum_token_tile(
+                                &self.runtime,
+                                ranges.mse_at(0),
+                                documents,
+                                count,
+                                start == 0,
+                            )
+                        },
+                    )?;
+                }
+                self.finish_document_range(workspace, documents, slot)?;
+            }
+            if slot + 1 == workspace.batch || i + 1 == batch {
+                output.extend(workspace.read_results(&self.runtime, slot + 1)?);
+            }
+        }
+        Ok(output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_scored_tile<T>(
+        &self,
+        workspace: &TokenWorkspace,
+        query: QueryInput<'_>,
+        span: Range<usize>,
+        options: SelectionOptions,
+        documents: DocumentRange,
+        filtered: bool,
+        consume: impl FnOnce(&DeviceBuffer<f32>, &DeviceSelection, &QueryRanges) -> Result<T>,
+    ) -> Result<T> {
+        let dim = self.metadata.dim;
+        let len = span.len();
+        let tokens = len / dim;
+        let shape = RangeShape::for_queries(len, dim, tokens, options.nprobe)?;
+        self.runtime
+            .with_posting_ranges(
+                &self.centroids,
+                &self.sizes,
+                self.local_sizes.as_ref().unwrap_or(&self.sizes),
+                query,
+                span,
+                tokens,
+                DenseKernel::Tile32x64,
+                options,
+                &shape,
+                Some(&workspace.ranges),
+                |_, queries, selected, postings| {
+                    let ranges = QueryRanges::new(
+                        selected,
+                        postings,
+                        0,
+                        shape.cells_per_query as usize,
+                        0,
+                        tokens,
+                    )?;
+                    self.enqueue_query_lut(queries, &workspace.lut, 0, len)?;
+                    self.scatter_maxima(workspace, &ranges, documents, filtered, 0, tokens)?;
+                    consume(queries, selected, &ranges)
+                },
+            )?
+            .context("CUDA tile selection did not run")
+    }
+
     pub(super) fn search_selection(
         &self,
         batch: usize,
@@ -216,6 +328,10 @@ impl CudaIndex {
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<SelectionOptions> {
         ensure!(options.batch_size > 0, "Batch size must be positive");
+        ensure!(
+            options.cuda_workspace_bytes != Some(0),
+            "CUDA workspace budget must be positive"
+        );
         ensure!(
             options.max_rows_per_query > 0,
             "Posting row budget must be positive"
@@ -247,22 +363,24 @@ impl CudaIndex {
     pub(super) fn upload_subset(
         &self,
         workspace: &TokenWorkspace,
+        documents: DocumentRange,
         subset: &[i64],
-    ) -> Result<DeviceBuffer<i64>> {
+    ) -> Result<()> {
         let mut subset = subset.to_vec();
         subset.sort_unstable();
         subset.dedup();
-        let stream = &self.runtime.compute_stream;
-        let ids = DeviceBuffer::from_host(stream, &subset)?;
-        clear(&self.runtime, &workspace.allowed, workspace.allowed.len())?;
-        if !ids.is_empty() {
-            let mut pointers = [workspace.allowed.cu_deviceptr(), self.documents.pointer()];
-            let mut docs = self.documents.count;
+        clear(&self.runtime, &workspace.allowed, documents.count as usize)?;
+        for ids in subset.chunks(workspace.filter_upload.len().max(1)) {
+            let ids = upload_prefix(&self.runtime, &workspace.filter_upload, ids)?;
             let mut ids_ptr = ids.cu_deviceptr();
+            let mut pointers = [workspace.allowed.cu_deviceptr(), documents.ids(self)];
+            let mut first = documents.first;
+            let mut docs = documents.count;
             let mut len = u64::try_from(ids.len())?;
             let mut args = [
                 arg(&mut pointers[0]),
                 arg(&mut pointers[1]),
+                arg(&mut first),
                 arg(&mut docs),
                 arg(&mut ids_ptr),
                 arg(&mut len),
@@ -278,13 +396,14 @@ impl CudaIndex {
                 )?
             };
         }
-        Ok(ids)
+        Ok(())
     }
 
     pub(super) fn scatter_maxima(
         &self,
         workspace: &TokenWorkspace,
         ranges: &QueryRanges,
+        documents: DocumentRange,
         filtered: bool,
         start: usize,
         count: usize,
@@ -292,7 +411,7 @@ impl CudaIndex {
         clear(
             &self.runtime,
             &workspace.maxima,
-            count * self.documents.count as usize,
+            count * documents.count as usize,
         )?;
         let mut ptrs = [
             self.residuals.cu_deviceptr(),
@@ -303,7 +422,7 @@ impl CudaIndex {
             ranges.tile_ends,
             ranges.scores,
             ranges.mse,
-            self.documents.pointer(),
+            documents.ids(self),
             if filtered {
                 workspace.allowed.cu_deviceptr()
             } else {
@@ -317,7 +436,8 @@ impl CudaIndex {
             ranges.nprobe,
             u32::try_from(self.metadata.dim / (8 / usize::from(self.metadata.nbits)))?,
             self.pid_width,
-            self.documents.count,
+            documents.first,
+            documents.count,
         ];
         let mut args = ptrs
             .iter_mut()
@@ -344,9 +464,10 @@ impl CudaIndex {
         &self,
         workspace: &TokenWorkspace,
         incoming: &DeviceBuffer<u32>,
+        documents: DocumentRange,
         tokens: usize,
     ) -> Result<()> {
-        let len = tokens * self.documents.count as usize;
+        let len = tokens * documents.count as usize;
         let mut dst = workspace.maxima.cu_deviceptr();
         let mut src = incoming.cu_deviceptr();
         let mut count = u64::try_from(len)?;
@@ -369,29 +490,33 @@ impl CudaIndex {
         &self,
         workspace: &TokenWorkspace,
         view: &QueryRanges,
+        documents: DocumentRange,
+        upload: &DeviceBuffer<CpuPosting>,
         candidates: &[CpuPosting],
     ) -> Result<()> {
         if candidates.is_empty() {
             return Ok(());
         }
-        let device = DeviceBuffer::from_host(&self.runtime.compute_stream, candidates)?;
-        let mut src = device.cu_deviceptr();
+        let prefix = upload_prefix(&self.runtime, upload, candidates)?;
+        let mut src = prefix.cu_deviceptr();
         let mut len = u32::try_from(candidates.len())?;
-        let mut ids = self.documents.pointer();
-        let mut docs = self.documents.count;
+        let mut ids = documents.ids(self);
+        let mut first = documents.first;
+        let mut docs = documents.count;
         let mut mse = view.mse;
         let mut maxima = workspace.maxima.cu_deviceptr();
         let mut args = [
             arg(&mut src),
             arg(&mut len),
             arg(&mut ids),
+            arg(&mut first),
             arg(&mut docs),
             arg(&mut mse),
             arg(&mut maxima),
         ];
         // SAFETY: the CPU shard supplies tile-relative token indices and
         // both candidate sources update the same initialized maxima.
-        let result = unsafe {
+        unsafe {
             launch(
                 &self.runtime,
                 &self.runtime.search.scatter_cpu,
@@ -399,21 +524,18 @@ impl CudaIndex {
                 LANES,
                 &mut args,
             )
-        };
-        if result.is_err() && self.runtime.compute_stream.synchronize().is_err() {
-            std::mem::forget(device);
         }
-        result
     }
 
-    pub(super) fn finish_device_query(
+    pub(super) fn finish_document_range(
         &self,
         workspace: &SearchWorkspace,
+        range: DocumentRange,
         query: usize,
     ) -> Result<()> {
         let runtime = &self.runtime;
         let mut ptr = workspace.totals.cu_deviceptr();
-        let mut documents = self.documents.count;
+        let mut documents = range.count;
         let mut args = [arg(&mut ptr), arg(&mut documents)];
         // SAFETY: sum_token_tile initialized scores and the baseline in totals.
         unsafe {
@@ -425,7 +547,44 @@ impl CudaIndex {
                 &mut args,
             )?
         };
-        let ranked = workspace.ranker.rank(runtime, &workspace.totals)?;
+        let mut ranked = workspace
+            .ranker
+            .rank_prefix(runtime, &workspace.totals, documents)?;
+        if let Some(prefixes) = &workspace.prefixes {
+            let partition = range.first / workspace.documents;
+            let slot = (partition % 2) as usize;
+            let mut previous = prefixes[slot ^ 1].cu_deviceptr();
+            let mut local = ranked.cu_deviceptr();
+            let mut merged = prefixes[slot].cu_deviceptr();
+            let mut previous_len = workspace.candidates.min(range.first);
+            let mut local_len = workspace.candidates.min(documents);
+            let mut keep = workspace.candidates;
+            let mut first = range.first;
+            let mut args = [
+                arg(&mut previous),
+                arg(&mut local),
+                arg(&mut merged),
+                arg(&mut previous_len),
+                arg(&mut local_len),
+                arg(&mut keep),
+                arg(&mut first),
+            ];
+            // SAFETY: both input prefixes are sorted and the prior prefix
+            // contains exactly min(candidates, first) initialized keys.
+            unsafe {
+                launch(
+                    runtime,
+                    &runtime.search.merge_prefixes,
+                    grid(previous_len as usize + local_len as usize)?,
+                    LANES,
+                    &mut args,
+                )?;
+            }
+            if range.first + documents < self.documents.count {
+                return Ok(());
+            }
+            ranked = &prefixes[slot];
+        }
         let result = workspace
             .output
             .slice(query * workspace.k * 2..(query + 1) * workspace.k * 2)?;
@@ -459,8 +618,11 @@ pub(super) struct SearchWorkspace {
     output: DeviceBuffer<i64>,
     deleted: DeviceBuffer<i64>,
     ranker: ScoreRanker,
+    prefixes: Option<[DeviceBuffer<i64>; 2]>,
     k: usize,
     candidates: u32,
+    documents: u32,
+    pub(super) batch: usize,
 }
 
 impl SearchWorkspace {
@@ -468,35 +630,42 @@ impl SearchWorkspace {
         index: &CudaIndex,
         tokens: usize,
         options: &CudaSearchOptions,
-        batch: usize,
-        filtered: bool,
+        selection: SelectionOptions,
+        plan: SearchPlan,
+        subsets: Option<&[Vec<i64>]>,
     ) -> Result<Self> {
         let stream = &index.runtime.compute_stream;
-        let docs = index.documents.count as usize;
+        let total_docs = index.documents.count as usize;
+        let docs = plan.documents as usize;
         let mut deleted = index.deleted.iter().copied().collect::<Vec<_>>();
         deleted.sort_unstable();
-        let k = options.k.min(docs);
-        let candidates = u32::try_from(
-            k.max(options.max_candidates)
-                .min(k.saturating_add(deleted.len()))
-                .min(docs),
-        )?;
+        let (k, candidates) = rank_limits(options, index.documents.count, deleted.len());
         let deleted = DeviceBuffer::from_host(stream, &deleted)?;
         let output_len = k
-            .checked_mul(batch)
+            .checked_mul(plan.batch)
             .and_then(|n| n.checked_mul(2))
             .context("CUDA result size overflow")?;
         // SAFETY: each scratch allocation is initialized by its first producer
         // and used only on this allocation stream.
         unsafe {
             Ok(Self {
-                token: TokenWorkspace::new(index, tokens, options, filtered)?,
+                token: TokenWorkspace::new(index, tokens, options, selection, plan, subsets)?,
                 totals: DeviceBuffer::uninitialized_async(stream, docs + 1)?,
                 output: DeviceBuffer::uninitialized_async(stream, output_len)?,
                 deleted,
-                ranker: ScoreRanker::new(stream, index.documents.count, candidates)?,
+                ranker: ScoreRanker::new(stream, plan.documents, candidates.min(plan.documents))?,
+                prefixes: if docs < total_docs {
+                    Some([
+                        DeviceBuffer::uninitialized_async(stream, candidates as usize)?,
+                        DeviceBuffer::uninitialized_async(stream, candidates as usize)?,
+                    ])
+                } else {
+                    None
+                },
                 k,
                 candidates,
+                documents: plan.documents,
+                batch: plan.batch,
             })
         }
     }
@@ -505,6 +674,7 @@ impl SearchWorkspace {
         &self,
         runtime: &CudaRuntime,
         mse: u64,
+        documents: DocumentRange,
         count: usize,
         first: bool,
     ) -> Result<()> {
@@ -513,7 +683,7 @@ impl SearchWorkspace {
             mse,
             self.totals.cu_deviceptr(),
         ];
-        let mut docs = u32::try_from(self.totals.len() - 1)?;
+        let mut docs = documents.count;
         let mut token_count = u32::try_from(count)?;
         let mut reset = u32::from(first);
         let mut args = ptrs.iter_mut().map(arg).collect::<Vec<_>>();
@@ -523,11 +693,24 @@ impl SearchWorkspace {
             launch(
                 runtime,
                 &runtime.search.sum,
-                grid(self.totals.len())?,
+                grid(docs as usize + 1)?,
                 LANES,
                 &mut args,
             )
         }
+    }
+
+    pub(super) fn document_ranges(
+        &self,
+        total: u32,
+    ) -> impl Iterator<Item = DocumentRange> + use<> {
+        let width = self.documents;
+        (0..total)
+            .step_by(width as usize)
+            .map(move |first| DocumentRange {
+                first,
+                count: width.min(total - first),
+            })
     }
 
     pub(super) fn read_results(
@@ -596,6 +779,8 @@ pub(super) struct TokenWorkspace {
     pub(super) maxima: DeviceBuffer<u32>,
     pub(super) lut: DeviceBuffer<f32>,
     allowed: DeviceBuffer<u8>,
+    filter_upload: DeviceBuffer<i64>,
+    ranges: SearchRangeScratch,
     pub(super) tile: usize,
     score_grid: u32,
 }
@@ -605,11 +790,14 @@ impl TokenWorkspace {
         index: &CudaIndex,
         tokens: usize,
         options: &CudaSearchOptions,
-        filtered: bool,
+        selection: SelectionOptions,
+        plan: SearchPlan,
+        subsets: Option<&[Vec<i64>]>,
     ) -> Result<Self> {
-        let docs = index.documents.count as usize;
-        let tile = tokens.min((MAXIMA_TILE_BYTES / (docs * size_of::<u32>())).max(1));
-        let lut_len = tokens
+        let docs = plan.documents as usize;
+        let tile = plan.tokens;
+        let lut_tokens = if plan.batch_selection { tokens } else { tile };
+        let lut_len = lut_tokens
             .checked_mul(index.metadata.dim)
             .and_then(|n| n.checked_mul(index.weights.len()))
             .context("Query LUT size overflow")?;
@@ -618,6 +806,8 @@ impl TokenWorkspace {
             .div_ceil(LANES as usize)
             .min(2048) as u32;
         let stream = &index.runtime.compute_stream;
+        let filter_len = subsets.map_or(0, |sets| sets.iter().map(Vec::len).max().unwrap_or(0));
+        let filter_upload = DeviceBuffer::zeroed(stream, filter_len.min(docs).min(UPLOAD_CHUNK))?;
         // SAFETY: the scatter and LUT kernels use only initialized regions
         // and all work uses the allocation stream.
         unsafe {
@@ -626,13 +816,43 @@ impl TokenWorkspace {
                 lut: DeviceBuffer::uninitialized_async(stream, lut_len)?,
                 allowed: DeviceBuffer::uninitialized_async(
                     stream,
-                    if filtered { docs } else { 0 },
+                    if subsets.is_some() { docs } else { 0 },
+                )?,
+                filter_upload,
+                ranges: SearchRangeScratch::new(
+                    &index.runtime,
+                    index.metadata.dim,
+                    index.metadata.num_centroids,
+                    lut_tokens,
+                    if plan.batch_selection { plan.batch } else { 1 },
+                    selection,
                 )?,
                 tile,
                 score_grid,
             })
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DocumentRange {
+    pub(super) first: u32,
+    pub(super) count: u32,
+}
+
+impl DocumentRange {
+    fn ids(self, index: &CudaIndex) -> u64 {
+        let ptr = index.documents.pointer();
+        if ptr == 0 {
+            0
+        } else {
+            ptr + u64::from(self.first) * size_of::<i64>() as u64
+        }
+    }
+}
+
+pub(super) fn query_subset(subsets: Option<&[Vec<i64>]>, query: usize) -> Option<&[i64]> {
+    subsets.map(|sets| sets[if sets.len() == 1 { 0 } else { query }].as_slice())
 }
 
 pub(super) struct QueryRanges {

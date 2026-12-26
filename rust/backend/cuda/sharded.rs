@@ -3,11 +3,13 @@
 use super::{
     index::DocumentIds,
     query::QueryInput,
-    ranges::RangeShape,
-    search::{CpuPosting, QueryRanges, SearchWorkspace, TokenWorkspace},
+    search::{
+        query_subset, CpuPosting, DocumentRange, QueryRanges, SearchWorkspace, TokenWorkspace,
+    },
     selector::DeviceSelection,
     transfer::copy_device_prefix,
-    CudaIndex, CudaSearchOptions, DenseKernel, SelectionOptions,
+    workspace::{SearchPlan, WorkspaceBudget, UPLOAD_CHUNK},
+    CudaIndex, CudaSearchOptions, SelectionOptions,
 };
 use crate::backend::cpu::{index::CpuIndex, search::CpuSearchResult, CentroidLayout};
 use crate::storage::{
@@ -152,13 +154,41 @@ impl ShardedIndex {
         {
             return Ok(vec![CpuSearchResult::default(); batch]);
         }
-        let device_batch = options.batch_size.min(batch);
-        let workspace =
-            SearchWorkspace::new(primary, tokens, options, device_batch, subsets.is_some())?;
+        let budget = WorkspaceBudget::new(
+            primary,
+            others,
+            options,
+            selection,
+            subsets,
+            self.cpu.is_some(),
+        )?;
+        budget.run(batch.min(options.batch_size), tokens, |plan| {
+            self.search_with_plan(
+                primary, others, queries, batch, tokens, options, selection, plan, subsets,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_plan(
+        &self,
+        primary: &CudaIndex,
+        others: &[CudaIndex],
+        queries: QueryInput<'_>,
+        batch: usize,
+        tokens: usize,
+        options: &CudaSearchOptions,
+        selection: SelectionOptions,
+        plan: SearchPlan,
+        subsets: Option<&[Vec<i64>]>,
+    ) -> Result<Vec<CpuSearchResult>> {
+        let dim = self.dim();
+        let width = tokens * dim;
+        let workspace = SearchWorkspace::new(primary, tokens, options, selection, plan, subsets)?;
         let tile = workspace.token.tile;
         let secondary = others
             .iter()
-            .map(|index| TokenWorkspace::new(index, tile, options, subsets.is_some()))
+            .map(|index| TokenWorkspace::new(index, tokens, options, selection, plan, subsets))
             .collect::<Result<Vec<_>>>()?;
         let incoming = if others.is_empty() {
             None
@@ -172,114 +202,104 @@ impl ShardedIndex {
                 )?
             })
         };
+        let cpu_upload = self
+            .cpu
+            .as_ref()
+            .map(|_| {
+                DeviceBuffer::zeroed(
+                    &primary.runtime.compute_stream,
+                    (plan.documents as usize).min(UPLOAD_CHUNK),
+                )
+            })
+            .transpose()?;
 
         let mut output = Vec::with_capacity(batch);
         let mut cpu_candidates = Vec::new();
         for i in 0..batch {
-            let filter = subsets.map(|sets| &sets[if sets.len() == 1 { 0 } else { i }]);
+            let filter = query_subset(subsets, i);
             let cpu_filter = self
                 .cpu
                 .as_ref()
                 .and_then(|_| filter.map(|pids| pids.iter().copied().collect()));
-            let _filters = filter
-                .map(|pids| {
-                    std::iter::once((primary, &workspace.token))
+            let slot = i % plan.batch;
+            for documents in workspace.document_ranges(primary.documents.count) {
+                if let Some(pids) = filter {
+                    for (index, scratch) in std::iter::once((primary, &workspace.token))
                         .chain(others.iter().zip(&secondary))
-                        .map(|(index, scratch)| index.upload_subset(scratch, pids))
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?;
-
-            for start in (0..tokens).step_by(tile) {
-                let count = tile.min(tokens - start);
-                let offset = i * width + start * dim;
-                let span = offset..offset + count * dim;
-                with_scored_tile(
-                    primary,
-                    &workspace.token,
-                    queries,
-                    span.clone(),
-                    selection,
-                    filter.is_some(),
-                    |selected, ranges| {
-                        if let Some(incoming) = &incoming {
-                            for (index, scratch) in others.iter().zip(&secondary) {
-                                with_scored_tile(
-                                    index,
-                                    scratch,
-                                    queries,
-                                    span.clone(),
-                                    selection,
-                                    filter.is_some(),
-                                    |_, _| {
-                                        copy_device_prefix(
-                                            &scratch.maxima,
-                                            &index.runtime.compute_stream,
-                                            incoming,
-                                            &primary.runtime.compute_stream,
-                                            count * primary.documents.count as usize,
-                                        )?;
-                                        primary.combine_maxima(&workspace.token, incoming, count)
-                                    },
-                                )?;
-                            }
-                        }
-                        if let Some(cpu) = &self.cpu {
-                            let selected = selected.read(&primary.runtime.compute_stream)?;
-                            let tile_query: Cow<'_, [f32]> = match queries {
-                                QueryInput::Host(values) => Cow::Borrowed(&values[span.clone()]),
-                                QueryInput::Device(_, _) => Cow::Owned(
-                                    queries
-                                        .on_device(&primary.runtime, span.clone())?
-                                        .to_host_vec(&primary.runtime.compute_stream)?,
-                                ),
-                            };
-                            for (token, embedding) in tile_query.chunks_exact(dim).enumerate() {
-                                let cells =
-                                    token * selection.nprobe..(token + 1) * selection.nprobe;
-                                cpu.score_selected_token(
-                                    embedding,
-                                    &selected.ids[cells.clone()],
-                                    &selected.scores[cells.clone()],
-                                    &selected.valid[cells],
-                                    cpu_filter.as_ref(),
-                                    |pid, score| {
-                                        cpu_candidates.push(CpuPosting {
-                                            pid,
-                                            score,
-                                            token: token as u32,
-                                        });
-                                        if cpu_candidates.len() == 65_536 {
-                                            primary.scatter_cpu_postings(
-                                                &workspace.token,
-                                                ranges,
-                                                &cpu_candidates,
+                    {
+                        index.upload_subset(scratch, documents, pids)?;
+                    }
+                }
+                for start in (0..tokens).step_by(tile) {
+                    let count = tile.min(tokens - start);
+                    let offset = i * width + start * dim;
+                    let span = offset..offset + count * dim;
+                    primary.with_scored_tile(
+                        &workspace.token,
+                        queries,
+                        span.clone(),
+                        selection,
+                        documents,
+                        filter.is_some(),
+                        |device_query, selected, ranges| {
+                            if let Some(incoming) = &incoming {
+                                for (index, scratch) in others.iter().zip(&secondary) {
+                                    index.with_scored_tile(
+                                        scratch,
+                                        queries,
+                                        span.clone(),
+                                        selection,
+                                        documents,
+                                        filter.is_some(),
+                                        |_, _, _| {
+                                            copy_device_prefix(
+                                                &scratch.maxima,
+                                                &index.runtime.compute_stream,
+                                                incoming,
+                                                &primary.runtime.compute_stream,
+                                                count * documents.count as usize,
                                             )?;
-                                            cpu_candidates.clear();
-                                        }
-                                        Ok(())
-                                    },
+                                            primary.combine_maxima(
+                                                &workspace.token,
+                                                incoming,
+                                                documents,
+                                                count,
+                                            )
+                                        },
+                                    )?;
+                                }
+                            }
+                            if let Some((cpu, upload)) = self.cpu.as_ref().zip(cpu_upload.as_ref())
+                            {
+                                score_cpu_tile(
+                                    cpu,
+                                    primary,
+                                    &workspace.token,
+                                    documents,
+                                    queries,
+                                    device_query,
+                                    span,
+                                    selection,
+                                    selected,
+                                    ranges,
+                                    upload,
+                                    &mut cpu_candidates,
+                                    cpu_filter.as_ref(),
                                 )?;
                             }
-                            primary.scatter_cpu_postings(
-                                &workspace.token,
-                                ranges,
-                                &cpu_candidates,
-                            )?;
-                            cpu_candidates.clear();
-                        }
-                        workspace.sum_token_tile(
-                            &primary.runtime,
-                            ranges.mse_at(0),
-                            count,
-                            start == 0,
-                        )
-                    },
-                )?;
+                            workspace.sum_token_tile(
+                                &primary.runtime,
+                                ranges.mse_at(0),
+                                documents,
+                                count,
+                                start == 0,
+                            )
+                        },
+                    )?;
+                }
+                primary.finish_document_range(&workspace, documents, slot)?;
             }
-            let slot = i % device_batch;
-            primary.finish_device_query(&workspace, slot)?;
-            if slot + 1 == device_batch || i + 1 == batch {
+            if slot + 1 == plan.batch || i + 1 == batch {
                 output.extend(workspace.read_results(&primary.runtime, slot + 1)?);
             }
         }
@@ -287,46 +307,55 @@ impl ShardedIndex {
     }
 }
 
-fn with_scored_tile<T>(
+#[allow(clippy::too_many_arguments)]
+fn score_cpu_tile(
+    cpu: &CpuIndex,
     index: &CudaIndex,
     workspace: &TokenWorkspace,
+    documents: DocumentRange,
     query: QueryInput<'_>,
+    device_query: &DeviceBuffer<f32>,
     span: Range<usize>,
     options: SelectionOptions,
-    filtered: bool,
-    consume: impl FnOnce(&DeviceSelection, &QueryRanges) -> Result<T>,
-) -> Result<T> {
+    selected: &DeviceSelection,
+    ranges: &QueryRanges,
+    upload: &DeviceBuffer<CpuPosting>,
+    candidates: &mut Vec<CpuPosting>,
+    filter: Option<&HashSet<i64>>,
+) -> Result<()> {
     let dim = index.metadata().dim;
-    let len = span.len();
-    let tokens = len / dim;
-    let shape = RangeShape::for_queries(len, dim, tokens, options.nprobe)?;
-    index
-        .runtime
-        .with_posting_ranges(
-            &index.centroids,
-            &index.sizes,
-            index.local_sizes.as_ref().unwrap_or(&index.sizes),
-            query,
-            span,
-            tokens,
-            DenseKernel::Tile32x64,
-            options,
-            &shape,
-            |_, queries, selected, postings| {
-                let ranges = QueryRanges::new(
-                    selected,
-                    postings,
-                    0,
-                    shape.cells_per_query as usize,
-                    0,
-                    tokens,
-                )?;
-                index.enqueue_query_lut(queries, &workspace.lut, 0, len)?;
-                index.scatter_maxima(workspace, &ranges, filtered, 0, tokens)?;
-                consume(selected, &ranges)
+    let selected = selected.read(&index.runtime.compute_stream)?;
+    let tile_query: Cow<'_, [f32]> = match query {
+        QueryInput::Host(values) => Cow::Borrowed(&values[span]),
+        QueryInput::Device(_, _) => {
+            Cow::Owned(device_query.to_host_vec(&index.runtime.compute_stream)?)
+        },
+    };
+    for (token, embedding) in tile_query.chunks_exact(dim).enumerate() {
+        let cells = token * options.nprobe..(token + 1) * options.nprobe;
+        cpu.score_selected_token(
+            embedding,
+            &selected.ids[cells.clone()],
+            &selected.scores[cells.clone()],
+            &selected.valid[cells],
+            filter,
+            |pid, score| {
+                candidates.push(CpuPosting {
+                    pid,
+                    score,
+                    token: token as u32,
+                });
+                if candidates.len() == upload.len() {
+                    index.scatter_cpu_postings(workspace, ranges, documents, upload, candidates)?;
+                    candidates.clear();
+                }
+                Ok(())
             },
-        )?
-        .context("CUDA shard selection did not run")
+        )?;
+    }
+    index.scatter_cpu_postings(workspace, ranges, documents, upload, candidates)?;
+    candidates.clear();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -369,7 +398,7 @@ mod tests {
                 weights: DeviceBuffer::from_host(stream, &weights)?,
                 deleted: HashSet::new(),
                 documents: DeviceDocumentIds {
-                    count: 3,
+                    count: 9,
                     sparse: None,
                 },
                 metadata: IndexMetadata {
@@ -409,6 +438,51 @@ mod tests {
         let result = index.search(&query, 1, 2, &options, None)?;
         assert_eq!(result[0].passage_ids, [1]);
         assert_eq!(result[0].scores, [1.0]);
+        let constrained = CudaSearchOptions {
+            cuda_workspace_bytes: Some(343),
+            ..options
+        };
+        let budget = WorkspaceBudget::new(
+            &index.cuda[0],
+            &index.cuda[1..],
+            &constrained,
+            constrained.selection,
+            None,
+            false,
+        )?;
+        assert_eq!(budget.plan(1, 2)?.documents, 1);
+        assert_eq!(index.search(&query, 1, 2, &constrained, None)?, result);
+        let budgeted = CudaSearchOptions {
+            max_candidates: 1,
+            ..constrained
+        };
+        assert!(index.search(&query, 1, 2, &budgeted, None)?[0]
+            .passage_ids
+            .is_empty());
+
+        let attempts = std::cell::Cell::new(0);
+        WorkspaceBudget::new(
+            &index.cuda[0],
+            &index.cuda[1..],
+            &options,
+            options.selection,
+            None,
+            false,
+        )?
+        .run(1, 2, |plan| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                assert_eq!(plan.documents, 9);
+                Err(
+                    cuda_core::DriverError(cuda_core::sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY)
+                        .into(),
+                )
+            } else {
+                assert!(plan.documents < 9);
+                Ok(())
+            }
+        })?;
+        assert_eq!(attempts.get(), 2);
         Ok(())
     }
 }

@@ -309,7 +309,10 @@ class DLPackTests(unittest.TestCase):
                 xtr_warp_rs, "copy_cuda_array", side_effect=AssertionError
             ):
                 self.assertEqual(
-                    index.search([producer, values[1]], **options), expected
+                    index.search(
+                        [producer, values[1]], cuda_workspace_bytes=9_220, **options
+                    ),
+                    expected,
                 )
             self.assertEqual(producer.deletions, 1)
 

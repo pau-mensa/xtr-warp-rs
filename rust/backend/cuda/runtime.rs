@@ -23,6 +23,10 @@ pub fn cuda_device_count() -> Result<usize> {
 
 pub fn cuda_free_bytes(ordinal: usize) -> Result<usize> {
     let context = CudaContext::new(ordinal)?;
+    free_bytes(&context)
+}
+
+fn free_bytes(context: &CudaContext) -> Result<usize> {
     context.bind_to_thread()?;
     let mut free = 0;
     let mut total = 0;
@@ -109,6 +113,10 @@ impl CudaRuntime {
 
     pub fn ordinal(&self) -> usize {
         self.context.ordinal()
+    }
+
+    pub(super) fn free_bytes(&self) -> Result<usize> {
+        free_bytes(&self.context)
     }
 
     /// Borrow the native consumption stream handle for an interop producer.

@@ -19,6 +19,7 @@ mod selector;
 pub(crate) mod sharded;
 #[cfg(feature = "native-python")]
 mod transfer;
+mod workspace;
 
 pub use assignment::CudaCentroidAssigner;
 pub use dense::{CudaCentroidIndex, DenseKernel, DenseScores};

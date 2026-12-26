@@ -426,6 +426,7 @@ macro_rules! scatter_kernel {
             nprobe: u32,
             packed_width: u32,
             pid_width: u32,
+            first_document: u32,
             documents: u32,
         ) {
             let documents = documents as usize;
@@ -461,7 +462,8 @@ macro_rules! scatter_kernel {
                 if offset < (unsafe { *counts.add(cell) }) as u64 {
                     let row = unsafe { *begins.add(cell) } as usize + offset as usize;
                     let pid = unsafe { passage_at(pids, row, pid_width) };
-                    let slot = unsafe { document_slot(document_ids, documents, pid) };
+                    let slot =
+                        unsafe { document_slot(document_ids, first_document, documents, pid) };
                     if slot < documents && (allowed.is_null() || unsafe { *allowed.add(slot) != 0 })
                     {
                         unsafe {

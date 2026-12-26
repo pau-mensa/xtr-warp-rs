@@ -26,10 +26,11 @@ unsafe fn contains(ids: *const i64, len: usize, pid: i64) -> bool {
 }
 
 #[inline(always)]
-pub(super) unsafe fn document_slot(ids: *const i64, len: usize, pid: i64) -> usize {
+pub(super) unsafe fn document_slot(ids: *const i64, first: u32, len: usize, pid: i64) -> usize {
     if ids.is_null() {
-        return if pid >= 0 && (pid as u64) < len as u64 {
-            pid as usize
+        let first = first as i64;
+        return if pid >= first && pid < first + len as i64 {
+            (pid - first) as usize
         } else {
             len
         };
@@ -57,6 +58,7 @@ pub(super) unsafe fn keep_delta(target: *mut u32, score: f32, mse: f32) {
 pub unsafe fn xtr_mark_allowed_documents(
     allowed: *mut u8,
     document_ids: *const i64,
+    first_document: u32,
     documents: u32,
     subset: *const i64,
     count: u64,
@@ -64,7 +66,14 @@ pub unsafe fn xtr_mark_allowed_documents(
     let i = thread::index_1d().get();
     if (i as u64) < count {
         // The uploaded subset is deduplicated.
-        let slot = unsafe { document_slot(document_ids, documents as usize, *subset.add(i)) };
+        let slot = unsafe {
+            document_slot(
+                document_ids,
+                first_document,
+                documents as usize,
+                *subset.add(i),
+            )
+        };
         if slot < documents as usize {
             unsafe { *allowed.add(slot) = 1 };
         }
@@ -134,6 +143,63 @@ pub unsafe fn xtr_add_missing_similarity(totals: *mut f32, documents: u32) {
     }
 }
 
+#[inline(always)]
+fn global_key(key: i64, first_document: u32) -> i64 {
+    if key == i64::MIN {
+        key
+    } else {
+        key - first_document as i64
+    }
+}
+
+// Give each key its rank across both sorted prefixes. Keys from the new
+// partition have local document slots. Rebase before comparing ties.
+#[kernel]
+pub unsafe fn xtr_merge_document_prefixes(
+    previous: *const i64,
+    partition: *const i64,
+    output: *mut i64,
+    previous_len: u32,
+    partition_len: u32,
+    keep: u32,
+    first_document: u32,
+) {
+    let index = thread::index_1d().get();
+    let previous_len = previous_len as usize;
+    let partition_len = partition_len as usize;
+    if index >= previous_len + partition_len {
+        return;
+    }
+    let from_previous = index < previous_len;
+    let (rank, key, mut upper) = if from_previous {
+        (index, unsafe { *previous.add(index) }, partition_len)
+    } else {
+        let rank = index - previous_len;
+        (
+            rank,
+            global_key(unsafe { *partition.add(rank) }, first_document),
+            previous_len,
+        )
+    };
+    let mut lower = 0;
+    while lower < upper {
+        let middle = lower + (upper - lower) / 2;
+        let partner = if from_previous {
+            global_key(unsafe { *partition.add(middle) }, first_document)
+        } else {
+            unsafe { *previous.add(middle) }
+        };
+        if partner > key || (partner == key && !from_previous) {
+            lower = middle + 1;
+        } else {
+            upper = middle;
+        }
+    }
+    if rank + lower < keep as usize {
+        unsafe { *output.add(rank + lower) = key };
+    }
+}
+
 // Resolve slots to original PIDs and compact the final prefix after applying
 // tombstones. Keep the candidate-budget cutoff before tombstone filtering.
 #[kernel]
@@ -191,6 +257,7 @@ pub unsafe fn xtr_scatter_cpu_postings(
     candidates: *const CpuPosting,
     candidate_count: u32,
     document_ids: *const i64,
+    first_document: u32,
     documents: u32,
     mse: *const f32,
     maxima: *mut u32,
@@ -199,7 +266,7 @@ pub unsafe fn xtr_scatter_cpu_postings(
     if i < candidate_count as usize {
         let candidate = unsafe { *candidates.add(i) };
         let docs = documents as usize;
-        let slot = unsafe { document_slot(document_ids, docs, candidate.pid) };
+        let slot = unsafe { document_slot(document_ids, first_document, docs, candidate.pid) };
         if slot < docs {
             let token = candidate.token as usize;
             unsafe {

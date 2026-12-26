@@ -1,8 +1,9 @@
 //! Prepare compact posting descriptors directly from CUDA selection output.
 
 use super::{
-    query::QueryInput, selector::DeviceSelection, CudaCentroidIndex, CudaPostingSizes, CudaRuntime,
-    DenseKernel, SelectionOptions,
+    query::QueryInput,
+    selector::{DeviceSelection, SelectionScratch},
+    CudaCentroidIndex, CudaPostingSizes, CudaRuntime, DenseKernel, SelectionOptions,
 };
 use anyhow::{ensure, Context, Result};
 use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Stream};
@@ -106,6 +107,49 @@ impl DevicePostingRanges {
             totals: self.totals.to_host_vec(stream)?,
         })
     }
+
+    fn retain_after_stream_failure(&self) {
+        for storage in [
+            self.begins.storage(),
+            self.counts.storage(),
+            self.row_offsets.storage(),
+            self.tile_ends.storage(),
+            self.totals.storage(),
+        ] {
+            std::mem::forget(storage.clone());
+        }
+    }
+}
+
+pub(super) struct SearchRangeScratch {
+    selection: SelectionScratch,
+    ranges: DevicePostingRanges,
+    query_upload: DeviceBuffer<f32>,
+}
+
+impl SearchRangeScratch {
+    pub(super) fn new(
+        runtime: &CudaRuntime,
+        dim: usize,
+        centroids: usize,
+        tokens: usize,
+        batch: usize,
+        selection: SelectionOptions,
+    ) -> Result<Self> {
+        let stream = &runtime.compute_stream;
+        let rows = tokens
+            .checked_mul(batch)
+            .context("CUDA query batch size overflow")?;
+        let values = rows.checked_mul(dim).context("CUDA query size overflow")?;
+        Ok(Self {
+            selection: SelectionScratch::new(stream, rows, centroids, selection)?,
+            ranges: DevicePostingRanges::new(
+                stream,
+                &RangeShape::new(batch, tokens, selection.nprobe)?,
+            )?,
+            query_upload: DeviceBuffer::zeroed(stream, values)?,
+        })
+    }
 }
 
 impl CudaRuntime {
@@ -136,6 +180,7 @@ impl CudaRuntime {
             variant,
             options,
             &shape,
+            None,
             |runtime, _, _, ranges| ranges.read(&runtime.compute_stream),
         )
         .map(|ranges| ranges.unwrap_or_else(|| shape.empty()))
@@ -153,6 +198,7 @@ impl CudaRuntime {
         variant: DenseKernel,
         options: SelectionOptions,
         shape: &RangeShape,
+        scratch: Option<&SearchRangeScratch>,
         consume: impl FnOnce(
             &Self,
             &DeviceBuffer<f32>,
@@ -170,22 +216,30 @@ impl CudaRuntime {
             .total
             .checked_mul(i64::try_from(tokens_per_query)?)
             .context("Posting range count exceeds i64")?;
-        let queries = queries.on_device(self, query_range)?;
+        let queries = queries.on_device(self, query_range, scratch.map(|s| &s.query_upload))?;
         self.with_device_selection(
             centroids,
             sizes,
             &queries,
             variant,
             options,
+            scratch.map(|s| &s.selection),
             |runtime, queries, selected| {
                 let stream = &runtime.compute_stream;
-                let ranges = DevicePostingRanges::new(stream, shape)?;
+                let owned;
+                let ranges = match scratch {
+                    Some(scratch) => &scratch.ranges,
+                    None => {
+                        owned = DevicePostingRanges::new(stream, shape)?;
+                        &owned
+                    },
+                };
                 let result = runtime
-                    .enqueue_posting_ranges(shape, selected, local_sizes, &ranges)
-                    .and_then(|_| consume(runtime, queries, selected, &ranges));
+                    .enqueue_posting_ranges(shape, selected, local_sizes, ranges)
+                    .and_then(|_| consume(runtime, queries, selected, ranges));
                 if result.is_err() && stream.synchronize().is_err() {
+                    ranges.retain_after_stream_failure();
                     std::mem::forget((
-                        ranges,
                         local_sizes.offsets.storage().clone(),
                         runtime.prepare_ranges.clone(),
                         stream.clone(),
@@ -204,7 +258,9 @@ impl CudaRuntime {
         output: &DevicePostingRanges,
     ) -> Result<()> {
         ensure!(
-            selected.ids.len() == shape.cells,
+            selected.ids.len() == shape.cells
+                && output.begins.len() >= shape.cells
+                && output.totals.len() >= shape.queries as usize,
             "Selected posting cell count mismatch"
         );
         let mut pointers = [

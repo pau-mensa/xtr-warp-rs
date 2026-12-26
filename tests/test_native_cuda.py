@@ -79,6 +79,43 @@ def test_native_microbatch_matches_per_query(tmp_path):
         _assert_equal(expected, actual)
 
 
+def test_small_cuda_workspace_preserves_filtered_results(tmp_path):
+    """Force PID partitions with padded, empty, and filtered queries."""
+    generator = np.random.default_rng(42)
+    index = XTRWarp(tmp_path / "index").create(
+        _vectors(generator, (64, 15, 128)),
+        "cpu",
+        num_partitions=16,
+        nbits=2,
+    )
+    queries = _vectors(generator, (3, 5, 128))
+    queries[0, 3:] = 0
+    queries[1] = 0
+    options = {
+        "top_k": 8,
+        "bound": 16,
+        "nprobe": 4,
+        "max_candidates": 9,
+        "centroid_score_threshold": 0,
+    }
+    subsets = [[*range(60), 0, 12], [], [4, 38, 42, 63]]
+    index.load("cuda:0")
+    expected = index.search(queries, subset=subsets, **options)
+    assert expected[0]
+    assert expected[1] == []
+    with pytest.raises(
+        RuntimeError, match=r"cuda:0.*at least .*one query token and one document slot"
+    ):
+        index.search(queries, subset=subsets, cuda_workspace_bytes=1, **options)
+    for placement in ("cuda:0", {"cuda:0": 1, "cpu": 1}):
+        index.free()
+        index.load(placement)
+        actual = index.search(
+            queries, subset=subsets, cuda_workspace_bytes=3_370, **options
+        )
+        _assert_equal(expected, actual)
+
+
 @pytest.mark.skipif(_device_count() < 2, reason="requires two CUDA devices")
 @pytest.mark.parametrize("reverse", [False, True])
 def test_two_gpu_shards_match_single_gpu(tmp_path, reverse):
@@ -96,6 +133,9 @@ def test_two_gpu_shards_match_single_gpu(tmp_path, reverse):
     devices = [("cuda:0", 0.6), ("cuda:1", 0.4)]
     index.load(dict(reversed(devices) if reverse else devices))
     _assert_equal(expected, index.search(queries, **options))
+    _assert_equal(
+        expected, index.search(queries, cuda_workspace_bytes=9_744, **options)
+    )
 
 
 def test_cuda_maxsim_reranking_keeps_ties_and_negative_scores() -> None:

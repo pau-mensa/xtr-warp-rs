@@ -75,6 +75,7 @@ impl CudaIndex {
             DenseKernel::Tile32x64,
             options,
             &shape,
+            None,
             |_, queries, selected, ranges| {
                 let stream = &self.runtime.compute_stream;
                 let totals = ranges.totals.to_host_vec(stream)?;
@@ -356,19 +357,25 @@ mod tests {
                 vec![],
                 pids.clone(),
             ];
-            let ranked = index.search(
-                &queries,
-                3,
-                tokens,
-                &crate::backend::cuda::CudaSearchOptions {
-                    selection: options,
-                    k: 3,
-                    max_candidates: 4,
-                    max_rows_per_query: 1,
-                    ..Default::default()
-                },
-                Some(&subsets),
-            )?;
+            let ranked_search = |cuda_workspace_bytes| {
+                index.search(
+                    &queries,
+                    3,
+                    tokens,
+                    &crate::backend::cuda::CudaSearchOptions {
+                        selection: options,
+                        k: 3,
+                        max_candidates: 4,
+                        max_rows_per_query: 1,
+                        cuda_workspace_bytes,
+                        ..Default::default()
+                    },
+                    Some(&subsets),
+                )
+            };
+            let ranked = ranked_search(None)?;
+            let partitioned = ranked_search(Some(dim * (weights.len() + 1) * 4 + 600))?;
+            assert_eq!(partitioned, ranked);
             for ((query, actual), subset) in result.iter().zip(&ranked).zip(subsets) {
                 let subset = subset.into_iter().collect::<HashSet<_>>();
                 let mut deltas = HashMap::<i64, f32>::new();

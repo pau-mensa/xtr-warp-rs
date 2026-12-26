@@ -4,7 +4,7 @@ use super::CudaRuntime;
 #[cfg(feature = "native-python")]
 use anyhow::Context;
 use anyhow::{ensure, Result};
-use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Function, Module, Stream};
+use cuda_core::{launch_kernel_on_stream, DeviceBuffer, DeviceCopy, Function, Module, Stream};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::Arc;
@@ -30,16 +30,15 @@ impl QueryKernels {
         queries: &DeviceBuffer<f32>,
         tokens: u32,
         mut dim: u32,
-    ) -> Result<DeviceBuffer<u8>> {
-        // SAFETY: the mask kernel writes one flag for every query token.
-        let mask = unsafe { DeviceBuffer::uninitialized_async(stream, tokens as usize)? };
+        mask: &DeviceBuffer<u8>,
+    ) -> Result<()> {
         let mut source = queries.cu_deviceptr();
         let mut target = mask.cu_deviceptr();
         let mut args = [arg(&mut source), arg(&mut target), arg(&mut dim)];
         unsafe {
             launch_kernel_on_stream(&self.mask, (tokens, 1, 1), (32, 1, 1), 0, stream, &mut args)?
         };
-        Ok(mask)
+        Ok(())
     }
 }
 
@@ -75,12 +74,16 @@ impl QueryInput<'_> {
         self,
         runtime: &CudaRuntime,
         range: Range<usize>,
+        upload: Option<&DeviceBuffer<f32>>,
     ) -> Result<DeviceBuffer<f32>> {
         match self {
-            Self::Host(queries) => Ok(DeviceBuffer::from_host(
-                &runtime.compute_stream,
-                &queries[range],
-            )?),
+            Self::Host(queries) => match upload {
+                Some(buffer) => upload_prefix(runtime, buffer, &queries[range]),
+                None => Ok(DeviceBuffer::from_host(
+                    &runtime.compute_stream,
+                    &queries[range],
+                )?),
+            },
             #[cfg(feature = "native-python")]
             Self::Device(input, source_stream) => {
                 let view = input.slice(range)?;
@@ -90,10 +93,13 @@ impl QueryInput<'_> {
                 if input.storage().context().as_ref() == runtime.context.as_ref() {
                     return Ok(input);
                 }
-                // SAFETY: the transfer initializes this allocation on its
-                // stream before the CUDA selector consumes it.
-                let copy = unsafe {
-                    DeviceBuffer::uninitialized_async(&runtime.compute_stream, input.len())?
+                let copy = match upload {
+                    // SAFETY: the request's staging buffer is zero-initialized.
+                    Some(buffer) => unsafe { buffer_prefix(buffer, input.len())? },
+                    // SAFETY: the transfer fills the full allocation on its stream.
+                    None => unsafe {
+                        DeviceBuffer::uninitialized_async(&runtime.compute_stream, input.len())?
+                    },
                 };
                 super::transfer::copy_device_prefix(
                     &input,
@@ -106,6 +112,27 @@ impl QueryInput<'_> {
             },
         }
     }
+}
+
+/// The prefix must be initialized before any consumer reads it.
+pub(super) unsafe fn buffer_prefix<T: DeviceCopy>(
+    buffer: &DeviceBuffer<T>,
+    len: usize,
+) -> Result<DeviceBuffer<T>> {
+    let view = buffer.slice(0..len)?;
+    Ok(unsafe { DeviceBuffer::from_storage_copy(view.storage().clone(), len)? })
+}
+
+pub(super) fn upload_prefix<T: DeviceCopy>(
+    runtime: &CudaRuntime,
+    buffer: &DeviceBuffer<T>,
+    values: &[T],
+) -> Result<DeviceBuffer<T>> {
+    // SAFETY: the staging buffer was zero-initialized. Its raw readers
+    // and this upload are all ordered on the same stream.
+    let mut prefix = unsafe { buffer_prefix(buffer, values.len())? };
+    prefix.copy_from_host(&runtime.compute_stream, values)?;
+    Ok(prefix)
 }
 
 #[cfg(feature = "native-python")]

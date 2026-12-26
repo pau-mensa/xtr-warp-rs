@@ -1,6 +1,8 @@
 //! CUDA centroid selection with device-owned score and prefix buffers.
 
-use super::{dense::launch_dense, CudaCentroidIndex, CudaRuntime, DenseKernel};
+use super::{
+    dense::launch_dense, query::buffer_prefix, CudaCentroidIndex, CudaRuntime, DenseKernel,
+};
 use anyhow::{ensure, Context, Result};
 use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Function, Module, Stream};
 use std::ffi::c_void;
@@ -60,24 +62,7 @@ pub(super) struct ScoreRanker {
 
 impl ScoreRanker {
     pub(super) fn new(stream: &Arc<Stream>, count: u32, keep: u32) -> Result<Self> {
-        let runs = Runs {
-            count: count.div_ceil(TILE),
-            width: keep.min(TILE),
-        };
-        let capacity = runs.len(1)?;
-        // The tile sort initializes its full output. Each subsequent merge
-        // produces at most as many keys as the previous level.
-        // An odd run can require one extra output slot per retained key.
-        let mut next = runs;
-        let mut second = 0;
-        let mut first = capacity;
-        let mut active = &mut second;
-        let mut spare = &mut first;
-        while next.count > 1 {
-            next = next.next(keep);
-            *active = (*active).max(next.len(1)?);
-            std::mem::swap(&mut active, &mut spare);
-        }
+        let [first, second] = Self::capacity(count, keep)?;
         // SAFETY: sort and merge initialize every key before it is read.
         unsafe {
             Ok(Self {
@@ -89,25 +74,48 @@ impl ScoreRanker {
         }
     }
 
+    pub(super) fn capacity(count: u32, keep: u32) -> Result<[usize; 2]> {
+        let runs = Runs {
+            count: count.div_ceil(TILE),
+            width: keep.min(TILE),
+        };
+        runs.capacity(keep, 1)
+    }
+
+    #[cfg(feature = "native-python")]
     pub(super) fn rank(
         &self,
         runtime: &CudaRuntime,
         scores: &DeviceBuffer<f32>,
     ) -> Result<&DeviceBuffer<i64>> {
+        self.rank_prefix(runtime, scores, self.count)
+    }
+
+    pub(super) fn rank_prefix(
+        &self,
+        runtime: &CudaRuntime,
+        scores: &DeviceBuffer<f32>,
+        count: u32,
+    ) -> Result<&DeviceBuffer<i64>> {
+        ensure!(
+            count > 0 && count <= self.count,
+            "Invalid score rank extent"
+        );
         let limit = runtime.context.launch_limits()?.max_grid_dim().0;
         let stream = &runtime.compute_stream;
+        let keep = self.keep.min(count);
         let mut runs = Runs {
-            count: self.count.div_ceil(TILE),
-            width: self.keep.min(TILE),
+            count: count.div_ceil(TILE),
+            width: keep.min(TILE),
         };
         ensure!(runs.count <= limit, "Score rank exceeds CUDA grid limits");
         let mut active = &self.first;
         let mut scratch = &self.second;
         runtime
             .selection
-            .sort_tiles(stream, scores, active, self.count, runs, runs.count)?;
+            .sort_tiles(stream, scores, active, count, runs, runs.count)?;
         while runs.count > 1 {
-            let next = runs.next(self.keep);
+            let next = runs.next(keep);
             runtime
                 .selection
                 .merge_runs(stream, active, scratch, 1, runs, next, limit)?;
@@ -139,6 +147,39 @@ impl Runs {
             .and_then(|n| n.checked_mul(self.width as usize))
             .context("Centroid prefix storage size overflow")
     }
+
+    fn capacity(mut self, prefix: u32, tokens: u32) -> Result<[usize; 2]> {
+        let mut capacity = [0; 2];
+        let mut slot = 0;
+        loop {
+            capacity[slot] = capacity[slot].max(self.len(tokens)?);
+            if self.count <= 1 {
+                return Ok(capacity);
+            }
+            self = self.next(prefix);
+            slot ^= 1;
+        }
+    }
+}
+
+fn selection_runs(centroids: u32, options: SelectionOptions) -> (Runs, u32) {
+    let prefix = options.bound.min(options.nprobe.max(INITIAL_PREFIX)) as u32;
+    let runs = Runs {
+        count: centroids.div_ceil(TILE),
+        width: prefix.min(TILE),
+    };
+    (runs, prefix)
+}
+
+pub(super) fn selection_scratch_per_token(
+    centroids: u32,
+    options: SelectionOptions,
+) -> Result<usize> {
+    let (runs, prefix) = selection_runs(centroids, options);
+    let [first, second] = runs.capacity(prefix, 1)?;
+    // Dense scores, both ranking buffers, selected IDs/scores/valid flags,
+    // missing similarity, and the query token mask.
+    Ok((centroids as usize) * 4 + (first + second) * 8 + options.nprobe * 9 + 5)
 }
 
 pub(super) struct DeviceSelection {
@@ -172,6 +213,71 @@ impl DeviceSelection {
             valid: self.valid.to_host_vec(stream)?,
             missing_similarity: self.mse.to_host_vec(stream)?,
         })
+    }
+
+    fn prefix(&self, tokens: usize, nprobe: usize) -> Result<Self> {
+        let probes = tokens.checked_mul(nprobe).context("Probe count overflow")?;
+        // SAFETY: the selector has enqueued writes to these prefixes on
+        // this stream. The views share their allocation and access tracker.
+        unsafe {
+            Ok(Self {
+                ids: buffer_prefix(&self.ids, probes)?,
+                scores: buffer_prefix(&self.scores, probes)?,
+                valid: buffer_prefix(&self.valid, probes)?,
+                mse: buffer_prefix(&self.mse, tokens)?,
+            })
+        }
+    }
+}
+
+pub(super) struct SelectionScratch {
+    mask: DeviceBuffer<u8>,
+    dense: DeviceBuffer<f32>,
+    keys: [DeviceBuffer<i64>; 2],
+    output: DeviceSelection,
+}
+
+impl SelectionScratch {
+    pub(super) fn new(
+        stream: &Arc<Stream>,
+        rows: usize,
+        centroids: usize,
+        options: SelectionOptions,
+    ) -> Result<Self> {
+        let dense_len = rows
+            .checked_mul(centroids)
+            .context("Dense score size overflow")?;
+        let tokens = u32::try_from(rows)?;
+        let (initial, prefix) = selection_runs(u32::try_from(centroids)?, options);
+        let [first, second] = initial.capacity(prefix, tokens)?;
+        // SAFETY: all buffers are filled by the selector before use and
+        // subsequent batches reuse them in stream order.
+        unsafe {
+            Ok(Self {
+                mask: DeviceBuffer::uninitialized_async(stream, rows)?,
+                dense: DeviceBuffer::uninitialized_async(stream, dense_len)?,
+                keys: [
+                    DeviceBuffer::uninitialized_async(stream, first)?,
+                    DeviceBuffer::uninitialized_async(stream, second)?,
+                ],
+                output: DeviceSelection::new(stream, tokens, u32::try_from(options.nprobe)?)?,
+            })
+        }
+    }
+
+    fn retain_after_stream_failure(&self) {
+        for storage in [
+            self.mask.storage(),
+            self.dense.storage(),
+            self.keys[0].storage(),
+            self.keys[1].storage(),
+            self.output.ids.storage(),
+            self.output.scores.storage(),
+            self.output.valid.storage(),
+            self.output.mse.storage(),
+        ] {
+            std::mem::forget(storage.clone());
+        }
     }
 }
 
@@ -233,9 +339,10 @@ impl CudaRuntime {
         consume: impl FnOnce(&Self, &DeviceBuffer<f32>, &DeviceSelection) -> Result<T>,
     ) -> Result<Option<T>> {
         let uploaded = DeviceBuffer::from_host(&self.compute_stream, queries)?;
-        self.with_device_selection(index, sizes, &uploaded, variant, options, consume)
+        self.with_device_selection(index, sizes, &uploaded, variant, options, None, consume)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_device_selection<T>(
         &self,
         index: &CudaCentroidIndex,
@@ -243,6 +350,7 @@ impl CudaRuntime {
         queries: &DeviceBuffer<f32>,
         variant: DenseKernel,
         options: SelectionOptions,
+        scratch: Option<&SelectionScratch>,
         consume: impl FnOnce(&Self, &DeviceBuffer<f32>, &DeviceSelection) -> Result<T>,
     ) -> Result<Option<T>> {
         ensure!(
@@ -269,11 +377,7 @@ impl CudaRuntime {
         let dim = u32::try_from(index.dim)?;
         let limits = self.context.launch_limits()?.max_grid_dim();
         let dense_grid = variant.grid(tokens, centroids, limits)?;
-        let prefix = u32::try_from(options.bound.min(options.nprobe.max(INITIAL_PREFIX)))?;
-        let initial = Runs {
-            count: centroids.div_ceil(TILE),
-            width: prefix.min(TILE),
-        };
+        let (initial, prefix) = selection_runs(centroids, options);
         let tile_grid = initial
             .count
             .checked_mul(tokens)
@@ -284,33 +388,28 @@ impl CudaRuntime {
         );
 
         let stream = &self.compute_stream;
-        let mask = self.query.mask(stream, queries, tokens, dim)?;
-        let dense_len = rows
-            .checked_mul(index.count)
-            .context("Dense score size overflow")?;
-        // SAFETY: GEMM fills the complete score matrix on this stream.
-        let dense = unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, dense_len)? };
-        // A later level can be wider than its predecessor when an odd run
-        // needs padding. Size each ping-pong buffer for every level that uses it.
-        let mut capacity = [0; 2];
-        let mut runs = initial;
-        let mut slot = 0;
-        loop {
-            capacity[slot] = capacity[slot].max(runs.len(tokens)?);
-            if runs.count == 1 {
-                break;
-            }
-            runs = runs.next(prefix);
-            slot ^= 1;
-        }
-        // SAFETY: each pass initializes its entire logical run layout, and
-        // the next same-stream pass reads only that layout.
-        let first = unsafe { DeviceBuffer::<i64>::uninitialized_async(stream, capacity[0])? };
-        let second = unsafe { DeviceBuffer::<i64>::uninitialized_async(stream, capacity[1])? };
-        let output = DeviceSelection::new(stream, tokens, u32::try_from(options.nprobe)?)?;
+        let owned;
+        let scratch = match scratch {
+            Some(scratch) => scratch,
+            None => {
+                owned = SelectionScratch::new(stream, rows, index.count, options)?;
+                &owned
+            },
+        };
+        let SelectionScratch {
+            mask,
+            dense,
+            keys: [first, second],
+            output,
+        } = scratch;
+        ensure!(
+            rows <= mask.len(),
+            "CUDA selection exceeds reserved scratch"
+        );
 
         let function = self.dense.get(variant);
         let result = (|| {
+            self.query.mask(stream, queries, tokens, dim, mask)?;
             // SAFETY: all buffers are correctly sized, disjoint, and live on
             // this runtime's context and stream through the final readback.
             unsafe {
@@ -327,9 +426,9 @@ impl CudaRuntime {
                 )?;
             }
             self.selection
-                .sort_tiles(stream, &dense, &first, centroids, initial, tile_grid)?;
-            let mut active = &first;
-            let mut scratch = &second;
+                .sort_tiles(stream, dense, first, centroids, initial, tile_grid)?;
+            let mut active = first;
+            let mut scratch = second;
             let mut runs = initial;
             while runs.count > 1 {
                 let next = runs.next(prefix);
@@ -342,18 +441,14 @@ impl CudaRuntime {
             // retained run already has the requested prefix length.
             debug_assert_eq!(runs.width, prefix);
             self.selection.finish(
-                stream, &dense, active, sizes, &mask, &output, centroids, prefix, options,
+                stream, dense, active, sizes, mask, output, centroids, prefix, options,
             )?;
-            consume(self, queries, &output)
+            consume(self, queries, &output.prefix(rows, options.nprobe)?)
         })();
         if result.is_err() && stream.synchronize().is_err() {
+            scratch.retain_after_stream_failure();
             std::mem::forget((
-                mask,
                 queries.storage().clone(),
-                dense,
-                first,
-                second,
-                output,
                 index.centroids.storage().clone(),
                 sizes.sizes.storage().clone(),
                 function.clone(),

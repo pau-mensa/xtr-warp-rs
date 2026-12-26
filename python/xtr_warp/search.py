@@ -570,10 +570,25 @@ class XTRWarp:
         subset: list[list[int]] | list[int] | None = None,
         cuda_streams: int | None = None,
         show_progress: bool = True,
+        *,
+        cuda_workspace_bytes: int | None = None,
     ) -> list[list[tuple[int, float]]]:
-        """Search with a padded array or a list of variable-length queries."""
+        """Search with a padded array or a list of variable-length queries.
+
+        CUDA search sizes its scratch against the currently available VRAM.
+        Set `cuda_workspace_bytes` to an optional per-device cap for
+        retrieval scratch. Smaller budgets may require rescanning postings
+        for separate passage ID ranges. Rankings and search parameters stay
+        the same. The loaded index and prepared query tensors are separate
+        from the scratch budget.
+        """
         if self._searcher is None:
             raise RuntimeError("Index not loaded, call load() first")
+        if cuda_workspace_bytes is not None and (
+            self.device == "cpu" or cuda_workspace_bytes <= 0
+        ):
+            message = "cuda_workspace_bytes requires a positive CUDA search budget"
+            raise ValueError(message)
         round_half = self._precision == "float16"
         ragged = isinstance(queries_embeddings, (list, tuple))
         use_cuda_input = self.device != "cpu" and (
@@ -627,5 +642,6 @@ class XTRWarp:
             queries,
             batch_size=32 if batch_size is None else batch_size,
             max_rows_per_query=16_000_000,
+            cuda_workspace_bytes=cuda_workspace_bytes,
             **kwargs,
         )

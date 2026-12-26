@@ -38,6 +38,23 @@ at k=10. Index loading and warm-up were outside the capture range.
 
 [Full query-set runs](public-device-sustained.json)
 
+### Automatic CUDA workspace sizing
+
+The previous and updated wheels returned identical ordered PIDs and scores
+across the saved query sets on an RTX 5090. These are medians of three timed
+rounds after a 32-query warm-up, using the same options as the sustained run.
+
+| Workload | Previous QPS | Automatic workspace QPS |
+| --- | ---: | ---: |
+| Quora, unfiltered | 7,062 | 7,383 |
+| Quora, 10,000 allowed PIDs | 7,062 | 7,372 |
+| LoTTE, unfiltered | 1,430 | 1,485 |
+| LoTTE, 10,000 allowed PIDs | 4,047 | 4,213 |
+
+On the first 48 Quora queries, a 3 MiB scratch cap forced passage ID range
+rescans and returned identical results. Unfiltered throughput went from
+7,429 to 263 QPS. Filtered throughput went from 7,104 to 271 QPS.
+
 ## Archived CUDA search with host document reduction
 
 | Workload | Previous QPS | Native QPS | Change |
