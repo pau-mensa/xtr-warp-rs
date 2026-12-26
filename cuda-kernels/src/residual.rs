@@ -1,5 +1,6 @@
 //! Score contiguous posting tiles directly from raw packed residual bytes.
 
+use crate::search::{document_slot, keep_delta};
 use cuda_device::{SharedArray, kernel, thread, warp};
 
 #[kernel]
@@ -63,6 +64,20 @@ unsafe fn byte_score<const NBITS: u8>(lut: *const f32, byte: u8, i: usize) -> f3
     }
 }
 
+#[inline(always)]
+unsafe fn packed_score<const NBITS: u8>(
+    lut: *const f32,
+    row: *const u8,
+    packed_dim: usize,
+    centroid_score: f32,
+) -> f32 {
+    let mut sum = 0.0;
+    for i in 0..packed_dim {
+        sum += unsafe { byte_score::<NBITS>(lut, *row.add(i), i) };
+    }
+    centroid_score + sum
+}
+
 // Every block owns a tile of at most 256 source rows and a disjoint output
 // segment. The LUT is already arranged in raw-code order by the host.
 #[inline(always)]
@@ -76,11 +91,10 @@ unsafe fn score_thread<const NBITS: u8>(
     let tid = thread::threadIdx_x() as usize;
     if tid < tile.count as usize {
         let row = unsafe { residuals.add((tile.source_row as usize + tid) * packed_dim) };
-        let mut sum = 0.0;
-        for i in 0..packed_dim {
-            sum += unsafe { byte_score::<NBITS>(lut, *row.add(i), i) };
+        unsafe {
+            *output.add(tile.output_row as usize + tid) =
+                packed_score::<NBITS>(lut, row, packed_dim, tile.centroid_score);
         }
-        unsafe { *output.add(tile.output_row as usize + tid) = tile.centroid_score + sum };
     }
 }
 
@@ -241,17 +255,7 @@ unsafe fn range_tile(
     if block >= unsafe { *tile_ends.add(num_cells as usize - 1) } as u64 {
         return None;
     }
-    let mut lo = 0usize;
-    let mut hi = num_cells as usize;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if unsafe { *tile_ends.add(mid) } as u64 <= block {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let cell = lo;
+    let cell = unsafe { cell_for_tile(tile_ends, 0, num_cells as usize, block) };
     let first_block = if cell == 0 {
         0
     } else {
@@ -275,16 +279,33 @@ unsafe fn range_tile(
 }
 
 #[inline(always)]
+unsafe fn cell_for_tile(tile_ends: *const i64, mut lo: usize, mut hi: usize, block: u64) -> usize {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if unsafe { *tile_ends.add(mid) } as u64 <= block {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[inline(always)]
+unsafe fn passage_at(pids: *const u8, row: usize, pid_width: u32) -> i64 {
+    if pid_width == 4 {
+        (unsafe { *pids.cast::<i32>().add(row) }) as i64
+    } else {
+        unsafe { *pids.cast::<i64>().add(row) }
+    }
+}
+
+#[inline(always)]
 unsafe fn copy_range_pids(pids: *const u8, output: *mut i64, tile: ScoreTile, pid_width: u32) {
     let tid = thread::threadIdx_x() as usize;
     if tid < tile.count as usize {
         let row = tile.source_row as usize + tid;
-        let pid = if pid_width == 4 {
-            (unsafe { *pids.cast::<i32>().add(row) }) as i64
-        } else {
-            unsafe { *pids.cast::<i64>().add(row) }
-        };
-        unsafe { *output.add(tile.output_row as usize + tid) = pid };
+        unsafe { *output.add(tile.output_row as usize + tid) = passage_at(pids, row, pid_width) };
     }
 }
 
@@ -381,3 +402,90 @@ range_kernel_d128!(xtr_score_ranges_2bit_d128, 2, 32, 512);
 range_kernel_d128!(xtr_score_ranges_4bit_d128, 4, 64, 2048);
 range_kernel_generic!(xtr_score_ranges_2bit_generic, 2, 16);
 range_kernel_generic!(xtr_score_ranges_4bit_generic, 4, 32);
+
+// Scoring accumulates directly into token-major document maxima. Blocks
+// stride over CUDA-produced tile counts, so the launch and scratch size
+// are independent of the actual number of scored posting rows.
+macro_rules! scatter_kernel {
+    ($name:ident, $bits:literal, $shared_len:literal) => {
+        #[kernel]
+        pub unsafe fn $name(
+            residuals: *const u8,
+            pids: *const u8,
+            luts: *const f32,
+            begins: *const i64,
+            counts: *const i64,
+            tile_ends: *const i64,
+            centroid_scores: *const f32,
+            mse: *const f32,
+            document_ids: *const i64,
+            allowed: *const u8,
+            maxima: *mut u32,
+            first_token: u32,
+            tokens: u32,
+            nprobe: u32,
+            packed_width: u32,
+            pid_width: u32,
+            documents: u32,
+        ) {
+            let documents = documents as usize;
+            let first = first_token as usize * nprobe as usize;
+            let end = first + tokens as usize * nprobe as usize;
+            let start_tile = if first == 0 {
+                0
+            } else {
+                (unsafe { *tile_ends.add(first - 1) }) as u64
+            };
+            let end_tile = (unsafe { *tile_ends.add(end - 1) }) as u64;
+            let mut tile = start_tile + thread::blockIdx_x() as u64;
+            let dim = packed_width as usize;
+            let lut_len = dim * (8 / $bits) * (1 << $bits);
+            let lane = thread::threadIdx_x() as usize;
+            while tile < end_tile {
+                let cell = unsafe { cell_for_tile(tile_ends, first, end, tile) };
+                let begin = if cell == 0 {
+                    0
+                } else {
+                    (unsafe { *tile_ends.add(cell - 1) }) as u64
+                };
+                let offset = (tile - begin) * 256 + lane as u64;
+                let token = cell / nprobe as usize;
+                let lut = if $shared_len != 0 {
+                    static mut LUT: SharedArray<f32, $shared_len> = SharedArray::UNINIT;
+                    let shared = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LUT) };
+                    unsafe { stage_lut(luts, shared, token as u32, $shared_len) };
+                    shared.cast_const()
+                } else {
+                    unsafe { luts.add(token * lut_len) }
+                };
+                if offset < (unsafe { *counts.add(cell) }) as u64 {
+                    let row = unsafe { *begins.add(cell) } as usize + offset as usize;
+                    let pid = unsafe { passage_at(pids, row, pid_width) };
+                    let slot = unsafe { document_slot(document_ids, documents, pid) };
+                    if slot < documents && (allowed.is_null() || unsafe { *allowed.add(slot) != 0 })
+                    {
+                        unsafe {
+                            let score = packed_score::<$bits>(
+                                lut,
+                                residuals.add(row * dim),
+                                dim,
+                                *centroid_scores.add(cell),
+                            );
+                            let index = (token - first_token as usize) * documents + slot;
+                            keep_delta(maxima.add(index), score, *mse.add(token));
+                        }
+                    }
+                }
+                if $shared_len != 0 {
+                    thread::sync_threads();
+                }
+                tile += thread::gridDim_x() as u64;
+            }
+        }
+    };
+}
+
+scatter_kernel!(xtr_scatter_2bit_d128, 2, 512);
+scatter_kernel!(xtr_scatter_4bit_d128, 4, 2048);
+scatter_kernel!(xtr_scatter_2bit_generic, 2, 0);
+scatter_kernel!(xtr_scatter_4bit_generic, 4, 0);

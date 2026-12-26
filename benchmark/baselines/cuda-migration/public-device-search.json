@@ -1,0 +1,99 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "legacy_control": "baselines/cuda-migration/owned-cuda-search/saved-queries.json",
+  "options": {
+    "top_k": 10,
+    "nprobe": 4,
+    "bound": 128,
+    "t_prime": 8000,
+    "centroid_score_threshold": 0.4,
+    "max_candidates": 256,
+    "batch_size": 8
+  },
+  "runs": [
+    {
+      "dataset": "quora",
+      "queries": 32,
+      "subset_size": null,
+      "round_seconds": [
+        0.004617354000060914,
+        0.00441872399994736,
+        0.004902931000060562
+      ],
+      "legacy_qps": 953.808571037113,
+      "native_qps": 6930.376141742185,
+      "qps_change_percent": 626.6003212999562,
+      "reference_legacy_score_error": 7.62939453125e-06,
+      "reference_legacy_exact_ranked_ids": true,
+      "native_vs_reference": {
+        "changed_pid_sets": 0,
+        "changed_orders": 0,
+        "tied_cutoff_changes": 0,
+        "max_shared_score_error": 0.0
+      }
+    },
+    {
+      "dataset": "quora",
+      "queries": 32,
+      "subset_size": 10000,
+      "round_seconds": [
+        0.005590497000071082,
+        0.004771257000015794,
+        0.00455494700008785
+      ],
+      "legacy_qps": 711.6475510349981,
+      "native_qps": 6706.827991008255,
+      "qps_change_percent": 842.4367415097616,
+      "reference_legacy_score_error": 5.7220458984375e-06,
+      "reference_legacy_exact_ranked_ids": true,
+      "native_vs_reference": {
+        "changed_pid_sets": 0,
+        "changed_orders": 0,
+        "tied_cutoff_changes": 0,
+        "max_shared_score_error": 0.0
+      }
+    },
+    {
+      "dataset": "lotte_lifestyle_dev_search",
+      "queries": 8,
+      "subset_size": null,
+      "round_seconds": [
+        0.004714143000001059,
+        0.004842886999995244,
+        0.004905355000005329
+      ],
+      "legacy_qps": 173.52914796211093,
+      "native_qps": 1651.9072198066683,
+      "qps_change_percent": 851.9479806166931,
+      "reference_legacy_score_error": 3.814697265625e-06,
+      "reference_legacy_exact_ranked_ids": true,
+      "native_vs_reference": {
+        "changed_pid_sets": 0,
+        "changed_orders": 0,
+        "tied_cutoff_changes": 0,
+        "max_shared_score_error": 0.0
+      }
+    },
+    {
+      "dataset": "lotte_lifestyle_dev_search",
+      "queries": 8,
+      "subset_size": 10000,
+      "round_seconds": [
+        0.002176525000095353,
+        0.002811964999978045,
+        0.0021734959999548664
+      ],
+      "legacy_qps": 141.1142856733391,
+      "native_qps": 3675.5837859199974,
+      "qps_change_percent": 2504.685817868566,
+      "reference_legacy_score_error": 3.814697265625e-06,
+      "reference_legacy_exact_ranked_ids": true,
+      "native_vs_reference": {
+        "changed_pid_sets": 0,
+        "changed_orders": 0,
+        "tied_cutoff_changes": 0,
+        "max_shared_score_error": 0.0
+      }
+    }
+  ]
+}

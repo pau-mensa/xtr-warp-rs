@@ -198,7 +198,7 @@ impl CudaIndex {
         Ok(())
     }
 
-    fn enqueue_query_lut(
+    pub(super) fn enqueue_query_lut(
         &self,
         queries: &DeviceBuffer<f32>,
         lut: &DeviceBuffer<f32>,
@@ -366,9 +366,13 @@ fn arg<T>(value: &mut T) -> *mut c_void {
 mod tests {
     use super::*;
     use crate::{
-        backend::{cpu::residual::PackedResidualScorer, cuda::CudaRuntime},
+        backend::{
+            cpu::{residual::PackedResidualScorer, search::finish_ranked},
+            cuda::CudaRuntime,
+        },
         storage::metadata::IndexMetadata,
     };
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
@@ -396,7 +400,16 @@ mod tests {
             let centroids = runtime.upload_centroids(&centers, dim)?;
             let sizes = runtime.upload_posting_sizes(&counts)?;
             let stream = &runtime.compute_stream;
-            let index = CudaIndex {
+            let mut index = CudaIndex {
+                documents: {
+                    let mut unique = pids.clone();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    super::super::index::DeviceDocumentIds {
+                        count: unique.len() as u32,
+                        sparse: Some(DeviceBuffer::from_host(stream, &unique)?),
+                    }
+                },
                 centroids,
                 sizes,
                 local_sizes: None,
@@ -447,6 +460,59 @@ mod tests {
             let expected = search(516)?;
             for budget in [129, 256, 257, 258, 515] {
                 assert_eq!(search(budget)?, expected, "window budget {budget}");
+            }
+            index.update_tombstones(&[pids[3]]);
+            let subsets = vec![
+                vec![pids[7], pids[3], pids[2], pids[2]],
+                vec![],
+                pids.clone(),
+            ];
+            let ranked = index.search(
+                &queries,
+                3,
+                tokens,
+                &crate::backend::cuda::CudaSearchOptions {
+                    selection: options,
+                    k: 3,
+                    max_candidates: 4,
+                    max_rows_per_query: 1,
+                    ..Default::default()
+                },
+                Some(&subsets),
+            )?;
+            for ((query, actual), subset) in result.iter().zip(&ranked).zip(subsets) {
+                let subset = subset.into_iter().collect::<HashSet<_>>();
+                let mut deltas = HashMap::<i64, f32>::new();
+                for (token, &mse) in query.missing_similarity.iter().enumerate() {
+                    let mut maxima = HashMap::<i64, f32>::new();
+                    let range = query.cell_offsets[token * nprobe] as usize
+                        ..query.cell_offsets[(token + 1) * nprobe] as usize;
+                    for (&pid, &score) in query.pids[range.clone()].iter().zip(&query.scores[range])
+                    {
+                        if subset.contains(&pid) {
+                            let delta = (score - mse).max(0.0);
+                            maxima
+                                .entry(pid)
+                                .and_modify(|max| *max = max.max(delta))
+                                .or_insert(delta);
+                        }
+                    }
+                    for (pid, delta) in maxima {
+                        *deltas.entry(pid).or_default() += delta;
+                    }
+                }
+                let baseline = query.missing_similarity.iter().sum::<f32>();
+                assert_eq!(
+                    *actual,
+                    finish_ranked(
+                        deltas
+                            .into_iter()
+                            .map(|(pid, delta)| (pid, baseline + delta)),
+                        3,
+                        4,
+                        &index.deleted
+                    ),
+                );
             }
             assert_eq!(result.len(), 3);
             assert!(result[1].pids.is_empty());

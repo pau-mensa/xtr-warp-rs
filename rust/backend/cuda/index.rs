@@ -32,6 +32,70 @@ pub struct CudaIndex {
     pub(super) residuals: DeviceBuffer<u8>,
     pub(super) weights: DeviceBuffer<f32>,
     pub(super) deleted: HashSet<i64>,
+    pub(super) documents: DeviceDocumentIds,
+}
+
+/// Slot order follows unsigned-free, nonnegative passage ID order. Dense
+/// indexes can address slots directly, while sparse IDs use a sorted table.
+pub(super) enum DocumentIds {
+    Dense(u32),
+    Sparse(Vec<i64>),
+}
+
+pub(super) struct DeviceDocumentIds {
+    pub(super) count: u32,
+    pub(super) sparse: Option<DeviceBuffer<i64>>,
+}
+
+impl DocumentIds {
+    pub(super) fn load(layout: &CompactedLayout) -> Result<Self> {
+        const READ_ROWS: i64 = 1 << 20;
+        let mut file = File::open(&layout.codes_path)?;
+        let header = NpyHeader::read(&mut file)?;
+        let rows = layout.metadata.num_embeddings;
+        let dense_limit = layout
+            .metadata
+            .num_passages
+            .max(1024)
+            .saturating_mul(2)
+            .min(u32::MAX as usize) as i64;
+        let mut max_pid = -1;
+        for start in (0..rows).step_by(READ_ROWS as usize) {
+            let pids = header.read_integer_rows(&mut file, start, READ_ROWS.min(rows - start))?;
+            max_pid = max_pid.max(pids.into_iter().max().unwrap_or(-1));
+            if max_pid >= dense_limit {
+                break;
+            }
+        }
+        if max_pid < dense_limit {
+            return Ok(Self::Dense(u32::try_from(max_pid + 1)?));
+        }
+        let mut distinct = HashSet::new();
+        for start in (0..rows).step_by(READ_ROWS as usize) {
+            let pids = header.read_integer_rows(&mut file, start, READ_ROWS.min(rows - start))?;
+            distinct.extend(pids.into_iter().filter(|&pid| pid >= 0));
+        }
+        let mut ids = distinct.into_iter().collect::<Vec<_>>();
+        ids.sort_unstable();
+        Ok(Self::Sparse(ids))
+    }
+
+    fn upload(&self, runtime: &CudaRuntime) -> Result<DeviceDocumentIds> {
+        let (count, sparse) = match self {
+            Self::Dense(count) => (*count, None),
+            Self::Sparse(ids) => (
+                u32::try_from(ids.len()).context("CUDA index exceeds the document slot limit")?,
+                Some(DeviceBuffer::from_host(&runtime.compute_stream, ids)?),
+            ),
+        };
+        Ok(DeviceDocumentIds { count, sparse })
+    }
+}
+
+impl DeviceDocumentIds {
+    pub(super) fn pointer(&self) -> u64 {
+        self.sparse.as_ref().map_or(0, DeviceBuffer::cu_deviceptr)
+    }
 }
 
 impl CudaIndex {
@@ -40,12 +104,20 @@ impl CudaIndex {
     pub fn load(index_path: &Path, ordinal: usize) -> Result<Self> {
         let _publication = read_guard(index_path)?;
         let layout = CompactedLayout::open_locked(index_path)?;
-        Self::load_partition(index_path, &layout, 0..layout.sizes.len(), ordinal)
+        let documents = DocumentIds::load(&layout)?;
+        Self::load_partition(
+            index_path,
+            &layout,
+            &documents,
+            0..layout.sizes.len(),
+            ordinal,
+        )
     }
 
-    pub(crate) fn load_partition(
+    pub(super) fn load_partition(
         index_path: &Path,
         layout: &CompactedLayout,
+        documents: &DocumentIds,
         cells: Range<usize>,
         ordinal: usize,
     ) -> Result<Self> {
@@ -106,6 +178,7 @@ impl CudaIndex {
             .upload_payload(&mut residual_file, residual_bytes, staging)
             .context("Uploading packed residuals")?;
         let deleted = load_tombstones(index_path)?;
+        let documents = documents.upload(&runtime)?;
         Ok(Self {
             runtime,
             metadata,
@@ -117,6 +190,7 @@ impl CudaIndex {
             residuals,
             weights,
             deleted,
+            documents,
         })
     }
 
@@ -142,6 +216,11 @@ impl CudaIndex {
             + self.weights.num_bytes()
             + self.sizes.offsets.num_bytes()
             + self.metadata.num_centroids * size_of::<i64>()
+            + self
+                .documents
+                .sparse
+                .as_ref()
+                .map_or(0, DeviceBuffer::num_bytes)
     }
 
     /// Prepare posting ranges from the saved centroid and offset tables.

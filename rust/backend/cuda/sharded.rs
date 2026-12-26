@@ -1,6 +1,6 @@
 //! Search whole posting lists across native CUDA and CPU snapshots.
 
-use super::{CudaIndex, CudaSearchOptions, DenseKernel, ScoredPostingQuery};
+use super::{index::DocumentIds, CudaIndex, CudaSearchOptions, DenseKernel, ScoredPostingQuery};
 use crate::backend::cpu::{
     index::CpuIndex,
     search::{finish_ranked, CpuSearchResult},
@@ -38,6 +38,7 @@ impl ShardedIndex {
             "Duplicate physical devices in shard map"
         );
         let cells = shard_boundaries(&layout.offsets, &ratios)?;
+        let documents = DocumentIds::load(&layout)?;
         let mut cpu = None;
         let mut cuda = Vec::new();
         for ((device, _), cells) in placements.iter().zip(cells) {
@@ -53,7 +54,9 @@ impl ShardedIndex {
                 },
                 SearchDevice::Cpu => (),
                 SearchDevice::Cuda(ordinal) if cuda.is_empty() || !cells.is_empty() => {
-                    cuda.push(CudaIndex::load_partition(index, &layout, cells, ordinal)?);
+                    cuda.push(CudaIndex::load_partition(
+                        index, &layout, &documents, cells, ordinal,
+                    )?);
                 },
                 SearchDevice::Cuda(_) => (),
             }

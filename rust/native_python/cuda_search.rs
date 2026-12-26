@@ -5,7 +5,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::path::PathBuf;
 
-/// Standalone CUDA search with a host reference document reducer.
+/// Standalone CUDA index search.
 #[pyclass]
 pub(super) struct CudaSearcher {
     index: CudaSearchIndex,

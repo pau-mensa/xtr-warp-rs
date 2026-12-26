@@ -6,7 +6,23 @@ indexes. The archived runs supply the previous QPS on the same saved workloads.
 CPU measurements compare two warmed rounds using mmap. CUDA measurements compare
 three warmed rounds on an RTX 5090 with driver 615.71.09.
 
-## CUDA
+## CUDA search with device document reduction
+
+The same saved workload ran with on-device posting maxima and top-k.
+Only the ranked results are copied back. A separate comparison against the
+installed host-reduction wheel returned identical scores and ordered IDs in
+all four workloads.
+
+| Workload | Archived control QPS | Host reduction QPS | Device reduction QPS |
+| --- | ---: | ---: | ---: |
+| Quora, unfiltered | 953.81 | 728.02 | 6,930.38 |
+| Quora, 10,000 allowed PIDs | 711.65 | 1,245.14 | 6,706.83 |
+| LoTTE, unfiltered | 173.53 | 5.08 | 1,651.91 |
+| LoTTE, 10,000 allowed PIDs | 141.11 | 26.35 | 3,675.58 |
+
+[Device reduction runs](public-device-search.json)
+
+## Archived CUDA search with host document reduction
 
 | Workload | Previous QPS | Native QPS | Change |
 | --- | ---: | ---: | ---: |
@@ -18,8 +34,8 @@ three warmed rounds on an RTX 5090 with driver 615.71.09.
 The public path matched the standalone native reference scores and ordered
 top-10 IDs in all four cases. The earlier standalone comparison matched the
 previous backend's ranking with a maximum shared-score difference of 0.00000763.
-The native CUDA path uses a host document reducer, so workloads with large
-posting lists still transfer candidate PIDs and scores to the host.
+This implementation copied candidate PIDs and scores to a host document
+reducer, with transfer and merge costs growing with the posting lists.
 
 [Public CUDA runs](public-native-search.json) · [Archived CUDA control](owned-cuda-search/saved-queries.json)
 

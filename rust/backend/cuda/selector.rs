@@ -50,6 +50,74 @@ impl SelectionKernels {
     }
 }
 
+/// Device scratch for a sorted prefix of one contiguous score row.
+pub(super) struct ScoreRanker {
+    first: DeviceBuffer<i64>,
+    second: DeviceBuffer<i64>,
+    count: u32,
+    keep: u32,
+}
+
+impl ScoreRanker {
+    pub(super) fn new(stream: &Arc<Stream>, count: u32, keep: u32) -> Result<Self> {
+        let runs = Runs {
+            count: count.div_ceil(TILE),
+            width: keep.min(TILE),
+        };
+        let capacity = runs.len(1)?;
+        // The tile sort initializes its full output. Each subsequent merge
+        // produces at most as many keys as the previous level.
+        // An odd run can require one extra output slot per retained key.
+        let mut next = runs;
+        let mut second = 0;
+        let mut first = capacity;
+        let mut active = &mut second;
+        let mut spare = &mut first;
+        while next.count > 1 {
+            next = next.next(keep);
+            *active = (*active).max(next.len(1)?);
+            std::mem::swap(&mut active, &mut spare);
+        }
+        // SAFETY: sort and merge initialize every key before it is read.
+        unsafe {
+            Ok(Self {
+                first: DeviceBuffer::uninitialized_async(stream, first)?,
+                second: DeviceBuffer::uninitialized_async(stream, second)?,
+                count,
+                keep,
+            })
+        }
+    }
+
+    pub(super) fn rank(
+        &self,
+        runtime: &CudaRuntime,
+        scores: &DeviceBuffer<f32>,
+    ) -> Result<&DeviceBuffer<i64>> {
+        let limit = runtime.context.launch_limits()?.max_grid_dim().0;
+        let stream = &runtime.compute_stream;
+        let mut runs = Runs {
+            count: self.count.div_ceil(TILE),
+            width: self.keep.min(TILE),
+        };
+        ensure!(runs.count <= limit, "Score rank exceeds CUDA grid limits");
+        let mut active = &self.first;
+        let mut scratch = &self.second;
+        runtime
+            .selection
+            .sort_tiles(stream, scores, active, self.count, runs, runs.count)?;
+        while runs.count > 1 {
+            let next = runs.next(self.keep);
+            runtime
+                .selection
+                .merge_runs(stream, active, scratch, 1, runs, next, limit)?;
+            std::mem::swap(&mut active, &mut scratch);
+            runs = next;
+        }
+        Ok(active)
+    }
+}
+
 /// Shape for one level of token-local, sorted centroid runs.
 #[derive(Clone, Copy)]
 struct Runs {
