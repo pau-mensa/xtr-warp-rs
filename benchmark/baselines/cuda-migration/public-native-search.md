@@ -22,6 +22,22 @@ all four workloads.
 
 [Device reduction runs](public-device-search.json)
 
+The installed wheel also ran three warmed rounds over the complete saved query
+sets with the same search options.
+
+| Workload | Queries | Sustained QPS |
+| --- | ---: | ---: |
+| Quora, unfiltered | 10,000 | 3,955.14 |
+| Quora, 10,000 allowed PIDs | 10,000 | 4,117.73 |
+| LoTTE, unfiltered | 417 | 993.45 |
+| LoTTE, 10,000 allowed PIDs | 417 | 2,705.83 |
+
+Nsight Systems captured one 131,072-byte query upload and one 1,280-byte
+ranked-results readback for a warmed batch of eight unfiltered LoTTE queries
+at k=10. Index loading and warm-up were outside the capture range.
+
+[Full query-set runs](public-device-sustained.json)
+
 ## Archived CUDA search with host document reduction
 
 | Workload | Previous QPS | Native QPS | Change |
