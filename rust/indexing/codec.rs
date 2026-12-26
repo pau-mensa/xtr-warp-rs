@@ -3,7 +3,7 @@
 use super::{decode_half_values, BuildDevice};
 use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,
-    codec_stats::{nearest_rank_75, residual_buckets},
+    codec_stats::{nearest_rank_75, residual_buckets, BucketParameters},
     encoding::{half_residual, packed_width},
 };
 use crate::storage::{
@@ -81,42 +81,15 @@ pub(super) fn fit(
     );
     let count = centroids.len() / dim;
     let heldout = heldout_embeddings(source, options.codec_sample_max_tokens, options.seed)?;
-    let codes = match device {
+    let (buckets, average, threshold) = match device {
         BuildDevice::Cpu { num_threads } => {
-            CpuCentroidAssigner::new(dim, &centroids, num_threads)?.assign(&heldout)?
+            cpu_statistics(dim, &centroids, &heldout, options.nbits, num_threads)?
         },
         #[cfg(feature = "cuda")]
         BuildDevice::Cuda { ordinal } => {
-            crate::backend::cuda::CudaCentroidAssigner::new(ordinal, dim, &centroids)?
-                .assign(&heldout)?
+            crate::backend::cuda::codec::fit(ordinal, dim, &centroids, &heldout, options.nbits)?
         },
     };
-
-    let mut residuals = Vec::with_capacity(heldout.len());
-    let mut norms = Vec::with_capacity(codes.len());
-    let mut absolute_sums = vec![0.0f64; dim];
-    for (embedding, &code) in heldout.chunks_exact(dim).zip(&codes) {
-        let start = usize::try_from(code)? * dim;
-        let mut squared_norm = 0.0;
-        for ((&value, &center), sum) in embedding
-            .iter()
-            .zip(&centroids[start..start + dim])
-            .zip(&mut absolute_sums)
-        {
-            let residual = half_residual(value, center);
-            ensure!(residual.is_finite(), "Held-out residuals must be finite");
-            residuals.push(residual);
-            squared_norm += residual * residual;
-            *sum += f64::from(residual.abs());
-        }
-        norms.push(squared_norm.sqrt());
-    }
-    let average: Vec<_> = absolute_sums
-        .into_iter()
-        .map(|sum| (sum / codes.len() as f64) as f32)
-        .collect();
-    let buckets = residual_buckets(&mut residuals, options.nbits)?;
-    let threshold = nearest_rank_75(&mut norms)?;
 
     let mut file = BufWriter::new(File::create(snapshot.join("centroids.npy"))?);
     write_header(&mut file, Dtype::F16, &[count, dim])?;
@@ -150,6 +123,42 @@ pub(super) fn fit(
         dim,
         created_at: String::new(),
     })
+}
+
+fn cpu_statistics(
+    dim: usize,
+    centroids: &[f16],
+    heldout: &[f16],
+    nbits: u8,
+    num_threads: usize,
+) -> Result<(BucketParameters, Vec<f32>, f32)> {
+    let codes = CpuCentroidAssigner::new(dim, centroids, num_threads)?.assign(heldout)?;
+    let mut residuals = Vec::with_capacity(heldout.len());
+    let mut norms = Vec::with_capacity(codes.len());
+    let mut absolute_sums = vec![0.0f64; dim];
+    for (embedding, &code) in heldout.chunks_exact(dim).zip(&codes) {
+        let start = usize::try_from(code)? * dim;
+        let mut squared_norm = 0.0;
+        for ((&value, &center), sum) in embedding
+            .iter()
+            .zip(&centroids[start..start + dim])
+            .zip(&mut absolute_sums)
+        {
+            let residual = half_residual(value, center);
+            ensure!(residual.is_finite(), "Held-out residuals must be finite");
+            residuals.push(residual);
+            squared_norm += residual * residual;
+            *sum += f64::from(residual.abs());
+        }
+        norms.push(squared_norm.sqrt());
+    }
+    let average: Vec<_> = absolute_sums
+        .into_iter()
+        .map(|sum| (sum / codes.len() as f64) as f32)
+        .collect();
+    let buckets = residual_buckets(&mut residuals, nbits)?;
+    let threshold = nearest_rank_75(&mut norms)?;
+    Ok((buckets, average, threshold))
 }
 
 fn heldout_embeddings(
@@ -226,4 +235,32 @@ pub(super) fn write_f32(root: &Path, name: &str, shape: &[usize], values: &[f32]
         writer.write_all(&value.to_le_bytes())?;
     }
     Ok(writer.flush()?)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
+    fn device_codec_quantiles_and_norms_match_the_cpu_reference() -> Result<()> {
+        let dim = 8;
+        let samples = (0..259 * dim)
+            .map(|i| f16::from_f32(((i * 13 + i / 5) % 31) as f32 * 0.125 - 2.0))
+            .collect::<Vec<_>>();
+        let centroids = (0..69 * dim)
+            .map(|i| f16::from_f32(((i * 17 + i / 3) % 23) as f32 * 0.0625 - 1.0))
+            .collect::<Vec<_>>();
+        for nbits in [2, 4] {
+            let (cpu_buckets, cpu_mean, cpu_threshold) =
+                cpu_statistics(dim, &centroids, &samples, nbits, 1)?;
+            let (cuda_buckets, cuda_mean, cuda_threshold) =
+                crate::backend::cuda::codec::fit(0, dim, &centroids, &samples, nbits)?;
+            assert_eq!(cuda_buckets.cutoffs, cpu_buckets.cutoffs);
+            assert_eq!(cuda_buckets.weights, cpu_buckets.weights);
+            assert_eq!(cuda_mean, cpu_mean);
+            assert_eq!(cuda_threshold, cpu_threshold);
+        }
+        Ok(())
+    }
 }

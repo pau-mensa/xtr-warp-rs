@@ -215,6 +215,7 @@ fn mutate(
             row_offset,
             meta.num_embeddings,
             old_threshold,
+            options.device,
         )?
     } else {
         false
@@ -516,6 +517,7 @@ fn stage_threshold(
     count: usize,
     old_count: i64,
     old: f64,
+    device: BuildDevice,
 ) -> Result<bool> {
     if count == 0 {
         return Ok(false);
@@ -524,15 +526,23 @@ fn stage_threshold(
     let lower = last / 4 * 3 + last % 4 * 3 / 4;
     let fraction = (last % 4 * 3 % 4) as f64 / 4.0;
     let ranks = [lower, lower + usize::from(fraction > 0.0)];
-    let [a, b] = norm_order_statistics(norms, count, ranks)?;
-    let delta = f64::from(b - a);
-    let new = if fraction < 0.5 {
-        f64::from(a) + delta * fraction
-    } else {
-        f64::from(b) - delta * (1.0 - fraction)
+    let blended = match device {
+        BuildDevice::Cpu { .. } => {
+            let [a, b] = norm_order_statistics(norms, count, ranks)?;
+            let delta = f64::from(b - a);
+            let new = if fraction < 0.5 {
+                f64::from(a) + delta * fraction
+            } else {
+                f64::from(b) - delta * (1.0 - fraction)
+            };
+            let old_count = old_count.max(0) as f64;
+            ((old * old_count + new * count as f64) / (old_count + count as f64)) as f32
+        },
+        #[cfg(feature = "cuda")]
+        BuildDevice::Cuda { ordinal } => crate::backend::cuda::codec::streamed_threshold(
+            ordinal, norms, count, ranks, fraction, old, old_count,
+        )?,
     };
-    let old_count = old_count.max(0) as f64;
-    let blended = ((old * old_count + new * count as f64) / (old_count + count as f64)) as f32;
     write_f32(stage, "cluster_threshold.npy", &[], &[blended])?;
     Ok(true)
 }

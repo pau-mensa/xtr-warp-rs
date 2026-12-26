@@ -1,6 +1,7 @@
 //! Native CUDA runtime and ahead-of-time compiled kernels.
 
 mod assignment;
+pub(crate) mod codec;
 mod dense;
 mod encoding;
 mod index;
