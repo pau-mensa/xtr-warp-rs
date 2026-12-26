@@ -9,7 +9,6 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
-from xtr_warp import XTRWarp, xtr_warp_rs
 from xtr_warp_cuda_probe import DenseScorer, copy_cuda_array
 
 
@@ -266,6 +265,13 @@ class DLPackTests(unittest.TestCase):
         self.assertEqual(source.deletions, 1)
 
     def test_public_search_keeps_cuda_batches_and_ragged_queries_on_device(self):
+        try:
+            from xtr_warp import XTRWarp, xtr_warp_rs
+        except ImportError:
+            self.skipTest("requires the public CUDA wheel")
+        if not hasattr(xtr_warp_rs, "CudaSearcher"):
+            self.skipTest("requires the public CUDA wheel")
+
         documents = self.rng.standard_normal((16, 11, 128), dtype=np.float32)
         with TemporaryDirectory() as path:
             index = XTRWarp(path).create(documents, "cpu", num_partitions=4)
@@ -286,17 +292,25 @@ class DLPackTests(unittest.TestCase):
             for data, host, code, bits in cases:
                 storage = DeviceArray(self.driver, data)
                 self.addCleanup(storage.close)
-                producer = ForeignProducer(storage, data.shape, dtype_code=code, dtype_bits=bits)
+                producer = ForeignProducer(
+                    storage, data.shape, dtype_code=code, dtype_bits=bits
+                )
                 expected = index.search(host, **options)
-                with patch.object(xtr_warp_rs, "copy_cuda_array", side_effect=AssertionError):
+                with patch.object(
+                    xtr_warp_rs, "copy_cuda_array", side_effect=AssertionError
+                ):
                     self.assertEqual(index.search(producer, **options), expected)
                 self.assertEqual(producer.deletions, 1)
             storage = DeviceArray(self.driver, values[0, :2])
             self.addCleanup(storage.close)
             producer = ForeignProducer(storage, (2, 128))
             expected = index.search([values[0, :2], values[1]], **options)
-            with patch.object(xtr_warp_rs, "copy_cuda_array", side_effect=AssertionError):
-                self.assertEqual(index.search([producer, values[1]], **options), expected)
+            with patch.object(
+                xtr_warp_rs, "copy_cuda_array", side_effect=AssertionError
+            ):
+                self.assertEqual(
+                    index.search([producer, values[1]], **options), expected
+                )
             self.assertEqual(producer.deletions, 1)
 
             undersized = ForeignProducer(storage, (6, 128))

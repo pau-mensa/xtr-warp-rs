@@ -374,10 +374,7 @@ impl CudaReranker {
         top_k: usize,
     ) -> PyResult<Vec<(i64, f32)>> {
         let dim = queries.dim;
-        if query >= queries.batch
-            || documents.len() != passage_ids.len()
-            || passage_ids.iter().any(|&pid| pid < 0)
-        {
+        if query >= queries.batch || documents.len() != passage_ids.len() {
             return Err(PyValueError::new_err(
                 "Invalid reranking query or candidate list",
             ));
@@ -440,7 +437,13 @@ impl CudaReranker {
             elements = elements
                 .checked_add(len)
                 .ok_or_else(|| PyValueError::new_err("Document batch size overflow"))?;
-            offsets.push((elements / dim) as u64);
+            let end = offsets
+                .last()
+                .copied()
+                .unwrap_or(0u64)
+                .checked_add(rows as u64)
+                .ok_or_else(|| PyValueError::new_err("Document row count overflow"))?;
+            offsets.push(end);
             arrays.push(array);
         }
         let packed = upload_arrays(runtime, arrays, segments, elements, false)?;

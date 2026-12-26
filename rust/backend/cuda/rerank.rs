@@ -3,7 +3,7 @@
 use super::{search::read_ranked_results, selector::ScoreRanker, CudaRuntime};
 use crate::backend::cpu::search::CpuSearchResult;
 use anyhow::{ensure, Context, Result};
-use cuda_core::{launch_kernel_on_stream, DeviceBuffer};
+use cuda_core::{launch_kernel_on_stream, memory::memset_d8_async, DeviceBuffer};
 use std::ffi::c_void;
 
 pub(crate) struct RerankWorkspace<'a> {
@@ -41,6 +41,21 @@ impl<'a> RerankWorkspace<'a> {
             "MaxSim grid exceeds CUDA limits"
         );
         let stream = &self.runtime.compute_stream;
+        if dim == 0 {
+            let result = self.scores.slice(start_output..start_output + count)?;
+            stream.context().bind_to_thread()?;
+            // SAFETY: every zero-dimensional dot product is zero and this
+            // output slice only covers the current candidate batch.
+            unsafe {
+                memset_d8_async(
+                    result.cu_deviceptr(),
+                    0,
+                    result.num_bytes(),
+                    stream.cu_stream(),
+                )?;
+            }
+            return Ok(());
+        }
         let device_offsets = DeviceBuffer::from_host(stream, offsets)?;
         let mut query = queries
             .slice(start_query..start_query + tokens * dim)?
@@ -87,7 +102,6 @@ impl<'a> RerankWorkspace<'a> {
         let stream = &self.runtime.compute_stream;
         let k = top_k.min(ids.len());
         let ranker = ScoreRanker::new(stream, u32::try_from(ids.len())?, u32::try_from(k)?)?;
-        let ids = DeviceBuffer::from_host(stream, ids)?;
         // SAFETY: the rank result kernel fills all k output entries.
         let output = unsafe { DeviceBuffer::<i64>::uninitialized_async(stream, k * 2)? };
         let ranked = ranker.rank(self.runtime, &self.scores)?;
@@ -96,16 +110,20 @@ impl<'a> RerankWorkspace<'a> {
         unsafe {
             self.runtime.write_ranked_results(
                 ranked,
-                ids.cu_deviceptr(),
+                0,
                 None,
                 output.cu_deviceptr(),
                 k as u32,
                 k as u32,
             )?
         };
-        read_ranked_results(self.runtime, &output, 1, k)?
+        let mut result = read_ranked_results(self.runtime, &output, 1, k)?
             .pop()
-            .context("Missing CUDA MaxSim result")
+            .context("Missing CUDA MaxSim result")?;
+        for slot in &mut result.passage_ids {
+            *slot = ids[*slot as usize];
+        }
+        Ok(result)
     }
 }
 

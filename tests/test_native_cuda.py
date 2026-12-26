@@ -98,19 +98,28 @@ def test_two_gpu_shards_match_single_gpu(tmp_path, reverse):
     _assert_equal(expected, index.search(queries, **options))
 
 
-def test_cuda_maxsim_reranking_keeps_ties_and_negative_scores():
+def test_cuda_maxsim_reranking_keeps_ties_and_negative_scores() -> None:
+    """Check negative MaxSim scores and deterministic ordering on CUDA."""
     queries = np.array([[[1, 0], [0, 1]], [[0, 1], [1, 0]]], dtype=np.float32)
     docs = [
         np.array(matrix, dtype=np.float32)
         for matrix in ([[-1, -3], [-3, -1]], [[-1, -1]], [[-4, -4]], [[1, 2]])
     ]
-    options = dict(
-        queries_embeddings=queries,
-        documents_embeddings=docs,
-        candidates=[[(2, 0), (1, 0), (0, 0), (3, 0)], []],
-        top_k=3,
-        max_rerank=3,
-    )
+    options = {
+        "queries_embeddings": queries,
+        "documents_embeddings": docs,
+        "candidates": [[(2, 0), (1, 0), (0, 0), (3, 0)], []],
+        "top_k": 3,
+        "max_rerank": 3,
+    }
     expected = rerank_with_maxsim(**options, device="cpu")
     assert expected == [[(0, -2.0), (1, -2.0), (2, -8.0)], []]
+    _assert_equal(expected, rerank_with_maxsim(**options, device="cuda:0"))
+
+    options["queries_embeddings"] = queries[0, :, :0]
+    options["documents_embeddings"] = [doc[:, :0] for doc in docs]
+    options["candidates"] = [[(2, 0), (-1, 0), (0, 0)]]
+    options["top_k"] = -1
+    expected = rerank_with_maxsim(**options, device="cpu")
+    assert expected == [[(-1, 0.0), (0, 0.0)]]
     _assert_equal(expected, rerank_with_maxsim(**options, device="cuda:0"))

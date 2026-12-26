@@ -34,7 +34,8 @@ def rerank_with_maxsim(
                 print(f"[rerank_with_maxsim] reranked {i}/{len(candidates)} queries")
             pids = [pid for pid, _ in items[:max_rerank]]
             docs = [_cuda_input(documents_embeddings[pid]) for pid in pids]
-            reranked.append(reranker.rerank(queries, i, docs, pids, top_k))
+            k = top_k if top_k >= 0 else max(0, len(pids) + top_k)
+            reranked.append(reranker.rerank(queries, i, docs, pids, k))
         return reranked
 
     queries = as_float_array(queries_embeddings)

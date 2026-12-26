@@ -446,7 +446,7 @@ fn train_outliers(
                 norm_bytes.resize(count * size_of::<f32>(), 0);
                 norms.read_exact(&mut norm_bytes)?;
                 let values = decode_f32(block.dtype(), &rows);
-                let outlier_mask = match options.device {
+                let outlier_mask: Vec<u8> = match options.device {
                     BuildDevice::Cpu { .. } => norm_bytes
                         .chunks_exact(4)
                         .map(|bytes| {

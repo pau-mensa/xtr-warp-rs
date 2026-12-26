@@ -14,6 +14,7 @@ from . import xtr_warp_rs
 
 
 def is_cuda_dlpack(values) -> bool:
+    """Identify a CUDA DLPack producer without consuming its capsule."""
     return (
         not isinstance(values, np.ndarray)
         and hasattr(values, "__dlpack_device__")
