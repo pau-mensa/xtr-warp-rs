@@ -23,7 +23,7 @@ use crate::storage::{
     metadata::IndexMetadata,
     npy::{read_floats, write_header, Dtype},
     posting_publish::{new_stage, read_guard, stage_file, IndexWriter, MaintenanceFiles},
-    sync_dir,
+    sync_dir, sync_file,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
@@ -501,7 +501,7 @@ fn prepare_checkpoint(
         metadata
     };
     for name in CODEC_FILES {
-        File::open(snapshot.path().join(name))?.sync_all()?;
+        sync_file(&snapshot.path().join(name))?;
     }
     let file = File::create(snapshot.path().join(PLAN))?;
     serde_json::to_writer(

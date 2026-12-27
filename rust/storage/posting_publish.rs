@@ -4,8 +4,8 @@ use super::chunk::{chunk_files, ChunkMetadata};
 use super::compacted::invalidate_repacked_residuals;
 use super::metadata::IndexMetadata;
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
-use super::sync_dir;
 use super::tombstones::remove_published_tombstones;
+use super::{sync_dir, sync_file};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -157,7 +157,7 @@ pub(crate) fn publish(
     };
     let files = pending.validate(index_path, stage.path(), false)?;
     for name in &files {
-        File::open(stage.path().join(name))?.sync_all()?;
+        sync_file(&stage.path().join(name))?;
     }
     sync_dir(stage.path())?;
     let journal = NamedTempFile::new_in(index_path)?;
