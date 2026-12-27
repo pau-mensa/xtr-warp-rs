@@ -265,21 +265,6 @@ impl CudaRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::npy::NpyHeader;
-    use std::{fs::File, path::Path};
-
-    fn read(path: &Path) -> Result<Vec<u8>> {
-        let mut file = File::open(path)?;
-        let header = NpyHeader::read(&mut file)?;
-        header.read_rows(&mut file, 0, header.shape[0])
-    }
-
-    fn floats(path: &Path) -> Result<Vec<f32>> {
-        Ok(read(path)?
-            .chunks_exact(4)
-            .map(|row| f32::from_ne_bytes(row.try_into().unwrap()))
-            .collect())
-    }
 
     #[test]
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
@@ -372,44 +357,6 @@ mod tests {
                 assert!(runtime
                     .score_cells(&index, &queries, &weights, &[invalid], ScoreKernel::Thread)
                     .is_err());
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
-    fn matches_captured_legacy_cuda_scores() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cuda_migration");
-        let mut runtime = CudaRuntime::new(0)?;
-        for dataset in ["quora", "lotte_lifestyle_dev_search"] {
-            let fixture = root.join(dataset);
-            let query = floats(&fixture.join("query.npy"))?;
-            let weights = floats(&fixture.join("weights.npy"))?;
-            let packed = read(&fixture.join("packed.npy"))?;
-            let centroid_score = floats(&fixture.join("centroid_score.npy"))?[0];
-            let expected = floats(&fixture.join("scores.npy"))?;
-            let index = runtime.upload_packed_index(&packed, query.len(), 4)?;
-            let cells = [SelectedCell {
-                start: 0,
-                count: expected.len(),
-                token: 0,
-                centroid_score,
-            }];
-            let variants = if query.len() == 128 {
-                &[ScoreKernel::Thread, ScoreKernel::Warp][..]
-            } else {
-                &[ScoreKernel::Thread][..]
-            };
-            for &variant in variants {
-                let out = runtime.score_cells(&index, &query, &weights, &cells, variant)?;
-                assert_eq!(out.scores.len(), expected.len());
-                for (&got, &expected) in out.scores.iter().zip(&expected) {
-                    assert!(
-                        (got - expected).abs() < 1e-5,
-                        "{dataset}: got {got}, expected {expected}"
-                    );
-                }
             }
         }
         Ok(())

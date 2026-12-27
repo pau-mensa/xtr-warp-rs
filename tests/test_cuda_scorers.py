@@ -4,18 +4,25 @@ import os
 import unittest
 
 import numpy as np
-from xtr_warp_cuda_probe import DenseScorer
+from xtr_warp import xtr_warp_rs
 
 
-class DenseTests(unittest.TestCase):
+@unittest.skipUnless(hasattr(xtr_warp_rs, "DenseScorer"), "requires the CUDA extension")
+class ScorerTests(unittest.TestCase):
     def test_invalid_layout(self):
         with self.assertRaises(ValueError):
-            DenseScorer(np.zeros((8, 128), np.float32)[:, ::2])
+            xtr_warp_rs.DenseScorer(np.zeros((8, 128), np.float32)[:, ::2])
         with self.assertRaises(ValueError):
-            DenseScorer(np.zeros((8, 0), np.float32))
+            xtr_warp_rs.DenseScorer(np.zeros((8, 0), np.float32))
+
+    def test_invalid_packed_layout(self):
+        with self.assertRaises(ValueError):
+            xtr_warp_rs.PackedScorer(np.zeros((8, 64), np.uint8)[:, ::2], 4)
+        with self.assertRaises(ValueError):
+            xtr_warp_rs.PackedScorer(np.zeros((8, 64), np.uint8), 3)
 
     @unittest.skipUnless(
-        os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1", "requires GPU"
+        os.environ.get("XTR_WARP_TEST_CUDA") == "1", "requires GPU"
     )
     def test_tiled_dots(self):
         rng = np.random.default_rng(42)
@@ -26,7 +33,7 @@ class DenseTests(unittest.TestCase):
             queries = rng.standard_normal((33, dim), dtype=np.float32) / np.float32(
                 dim**0.5
             )
-            scorer = DenseScorer(centroids)
+            scorer = xtr_warp_rs.DenseScorer(centroids)
             for variant in ["16x32", "32x64"]:
                 scores, kernel_ms = scorer.score(queries, variant, repeats=2)
                 np.testing.assert_allclose(
@@ -37,7 +44,7 @@ class DenseTests(unittest.TestCase):
                 self.assertEqual(empty.shape, (0, len(centroids)))
 
     @unittest.skipUnless(
-        os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1", "requires GPU"
+        os.environ.get("XTR_WARP_TEST_CUDA") == "1", "requires GPU"
     )
     def test_selects_probes_and_missing_similarity(self):
         rng = np.random.default_rng(42)
@@ -45,7 +52,7 @@ class DenseTests(unittest.TestCase):
         queries = rng.integers(-32, 32, (5, 96)).astype(np.float32)
         queries[-1] = 0
         sizes = np.arange(len(centroids), dtype=np.int64) % 17
-        scorer = DenseScorer(centroids)
+        scorer = xtr_warp_rs.DenseScorer(centroids)
         dense = queries @ centroids.T
         order = np.argsort(-dense[:-1], axis=1, kind="stable")
         for bound, nprobe, target in [(1, 0, 0), (259, 4, 1400), (997, 769, 4000)]:

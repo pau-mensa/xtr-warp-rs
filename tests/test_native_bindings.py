@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-import xtr_warp_cuda_probe as probe
-from xtr_warp_cuda_probe import (
+from xtr_warp import xtr_warp_rs
+from xtr_warp.xtr_warp_rs import (
     CpuSearcher,
     add_from_npy,
     append_centroids,
@@ -47,7 +47,7 @@ class CpuSearchTests(unittest.TestCase):
     def test_frozen_codec_build(self):
         """Create and load a native index from NPY embeddings and a frozen codec."""
         devices = ["cpu"]
-        if os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1":
+        if os.environ.get("XTR_WARP_TEST_CUDA") == "1":
             devices.append("cuda:0")
 
         for nbits in (2, 4):
@@ -269,7 +269,7 @@ class CpuSearchTests(unittest.TestCase):
 
     def check_cuda_search(self, index):
         """Search a saved index on CUDA with masks, filters and deletions."""
-        searcher = probe.CudaSearcher(index)
+        searcher = xtr_warp_rs.CudaSearcher(index)
         queries = np.zeros((3, 2, 8), np.float32)
         queries[0, 0, 0] = queries[2, 1, 0] = 1.0
         results = searcher.search(
@@ -349,7 +349,7 @@ class CpuSearchTests(unittest.TestCase):
             np.save(source, np.tile(vectors, (12, 1)))
             np.save(source.with_suffix(".doclens.npy"), np.full(12, 2, dtype=np.int32))
             variants = [("small-tiles", "cpu", 1), ("wide-tiles", "cpu", 16)]
-            if os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1":
+            if os.environ.get("XTR_WARP_TEST_CUDA") == "1":
                 variants.extend(
                     [("small-cuda", "cuda:0", 1), ("wide-cuda", "cuda:0", 16)]
                 )

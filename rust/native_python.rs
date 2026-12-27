@@ -1,4 +1,4 @@
-//! PyO3 bindings shared by the main extension and the diagnostic wheel.
+//! PyO3 bindings for the XTR-WARP extension.
 
 use crate::backend::cpu::residual;
 #[cfg(feature = "cuda")]

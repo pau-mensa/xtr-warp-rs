@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from xtr_warp import xtr_warp_rs
+
 # Build tiny test-only shared libraries in an isolated temporary directory.
 # The production extension still uses the real driver's dynamically loaded API.
 HIDE_DRIVER = r"""
@@ -17,7 +19,7 @@ HIDE_DRIVER = r"""
 void *dlopen(const char *path, int flags) {
     void *(*real_dlopen)(const char *, int) = dlsym(RTLD_NEXT, "dlopen");
     if (path && strstr(path, "libcuda.so")) {
-        return real_dlopen("/xtr-warp-cuda-probe/no-driver/libcuda.so", flags);
+        return real_dlopen("/xtr-warp-tests/no-driver/libcuda.so", flags);
     }
     return real_dlopen(path, flags);
 }
@@ -25,7 +27,7 @@ void *dlopen(const char *path, int flags) {
 DRIVER_STUB = "int cuDriverGetVersion(int *version) { *version = %d; return 0; }"
 
 CHECK_FALLBACK = """
-from xtr_warp_cuda_probe import PackedDecoder, cuda_device_count
+from xtr_warp.xtr_warp_rs import PackedDecoder, cuda_device_count
 assert PackedDecoder('cpu').decode(bytes([0x12]), 4) == bytes([8, 4])
 assert PackedDecoder('auto').device == 'cpu'
 for call in (cuda_device_count, lambda: PackedDecoder('cuda:0')):
@@ -40,7 +42,10 @@ for call in (cuda_device_count, lambda: PackedDecoder('cuda:0')):
 
 
 @unittest.skipUnless(
-    sys.platform == "linux" and shutil.which("cc"), "requires Linux and cc"
+    sys.platform == "linux"
+    and shutil.which("cc")
+    and hasattr(xtr_warp_rs, "CudaSearcher"),
+    "requires Linux, cc, and the CUDA extension",
 )
 class DriverErrors(unittest.TestCase):
     """The CPU fallback and explicit CUDA errors must survive a bad driver."""

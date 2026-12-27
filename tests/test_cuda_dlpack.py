@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
-from xtr_warp_cuda_probe import DenseScorer, copy_cuda_array
+from xtr_warp import XTRWarp, xtr_warp_rs
 
 
 class CudaDriver:
@@ -206,7 +206,8 @@ class ForeignProducer:
 
 
 @unittest.skipUnless(
-    os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1", "requires GPU"
+    os.environ.get("XTR_WARP_TEST_CUDA") == "1",
+    "set XTR_WARP_TEST_CUDA=1 on a CUDA host",
 )
 class DLPackTests(unittest.TestCase):
     @classmethod
@@ -221,7 +222,7 @@ class DLPackTests(unittest.TestCase):
         cls.driver.close()
 
     def test_ephemeral_producer_on_nondefault_stream(self):
-        scorer = DenseScorer(self.centroids)
+        scorer = xtr_warp_rs.DenseScorer(self.centroids)
         expected = scorer.score(self.queries)[0]
         for version in (None, (1, 0)):
             storage = DeviceArray(self.driver, self.queries)
@@ -233,7 +234,7 @@ class DLPackTests(unittest.TestCase):
             np.testing.assert_array_equal(actual, expected)
 
     def test_offsets_versions_and_deleter(self):
-        scorer = DenseScorer(self.centroids)
+        scorer = xtr_warp_rs.DenseScorer(self.centroids)
         expected = scorer.score(self.queries[2:5])[0]
         for version in (None, (1, 0), (1, 2)):
             storage = DeviceArray(self.driver, self.queries)
@@ -259,19 +260,12 @@ class DLPackTests(unittest.TestCase):
         storage = DeviceArray(self.driver, batch)
         self.addCleanup(storage.close)
         source = ForeignProducer(storage, batch.shape, dtype_bits=16)
-        actual = copy_cuda_array(source)
+        actual = xtr_warp_rs.copy_cuda_array(source)
         self.assertEqual(actual.dtype, np.float32)
         np.testing.assert_array_equal(actual, batch)
         self.assertEqual(source.deletions, 1)
 
     def test_public_search_keeps_cuda_batches_and_ragged_queries_on_device(self):
-        try:
-            from xtr_warp import XTRWarp, xtr_warp_rs
-        except ImportError:
-            self.skipTest("requires the public CUDA wheel")
-        if not hasattr(xtr_warp_rs, "CudaSearcher"):
-            self.skipTest("requires the public CUDA wheel")
-
         documents = self.rng.standard_normal((16, 11, 128), dtype=np.float32)
         with TemporaryDirectory() as path:
             index = XTRWarp(path).create(documents, "cpu", num_partitions=4)
@@ -322,7 +316,7 @@ class DLPackTests(unittest.TestCase):
             self.assertEqual(undersized.deletions, 1)
 
     def test_invalid_layouts_and_errors_release_ownership(self):
-        scorer = DenseScorer(self.centroids)
+        scorer = xtr_warp_rs.DenseScorer(self.centroids)
         tensor = DeviceArray(self.driver, self.queries)
         self.addCleanup(tensor.close)
         cases = [

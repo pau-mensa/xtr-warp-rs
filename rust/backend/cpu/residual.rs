@@ -194,8 +194,6 @@ pub(crate) fn score_4bit(residual: &[u8], lut: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::npy::{Dtype, NpyHeader};
-    use std::{fs::File, path::Path};
 
     #[test]
     fn quantized_native_batches_match_scalar() -> Result<()> {
@@ -219,43 +217,6 @@ mod tests {
                     assert!(scorer.score(&[], 0.0).is_err());
                     assert!(scorer.score_rows(&[], 0.0)?.is_empty());
                 }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn scores_match_captured_legacy_cuda_inputs() -> Result<()> {
-        fn read(path: &Path) -> Result<(NpyHeader, Vec<u8>)> {
-            let mut file = File::open(path)?;
-            let header = NpyHeader::read(&mut file)?;
-            let bytes = header.read_rows(&mut file, 0, header.shape[0])?;
-            Ok((header, bytes))
-        }
-        fn floats(path: &Path) -> Result<Vec<f32>> {
-            let (header, bytes) = read(path)?;
-            assert_eq!(header.dtype, Dtype::F32);
-            Ok(bytes
-                .chunks_exact(4)
-                .map(|row| f32::from_ne_bytes(row.try_into().unwrap()))
-                .collect())
-        }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cuda_migration");
-        for dataset in ["quora", "lotte_lifestyle_dev_search"] {
-            let fixture = root.join(dataset);
-            let query = floats(&fixture.join("query.npy"))?;
-            let weights = floats(&fixture.join("weights.npy"))?;
-            let centroid_score = floats(&fixture.join("centroid_score.npy"))?[0];
-            let expected = floats(&fixture.join("scores.npy"))?;
-            let (header, packed) = read(&fixture.join("packed.npy"))?;
-            assert_eq!(header.dtype, Dtype::U8);
-            assert_eq!(
-                header.shape,
-                [expected.len() as i64, (query.len() / 2) as i64]
-            );
-            let scorer = PackedResidualScorer::new(&query, &weights, 4)?;
-            for (row, expected) in packed.chunks_exact(query.len() / 2).zip(expected) {
-                assert!((scorer.score(row, centroid_score)? - expected).abs() < 1e-5);
             }
         }
         Ok(())

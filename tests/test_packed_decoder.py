@@ -1,4 +1,4 @@
-"""Run against an installed diagnostic wheel, with GPU testing opt-in."""
+"""Check packed residual decoding through the native extension."""
 
 # Keep the installed-wheel tests free of pytest and other dependencies.
 # ruff: noqa: PT009, PT027
@@ -6,7 +6,7 @@
 import os
 import unittest
 
-from xtr_warp_cuda_probe import PackedDecoder, cuda_device_count
+from xtr_warp.xtr_warp_rs import PackedDecoder, cuda_device_count
 
 
 def reference(packed: bytes, nbits: int) -> bytes:
@@ -40,7 +40,7 @@ class PackedDecoderTests(unittest.TestCase):
         """Auto chooses a compatible accelerator, or CPU if unavailable."""
         decoder = PackedDecoder()
         self.check_decoder(decoder)
-        if os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1":
+        if os.environ.get("XTR_WARP_TEST_CUDA") == "1":
             self.assertTrue(decoder.device.startswith("cuda:"))
 
     def test_invalid_device(self) -> None:
@@ -51,7 +51,7 @@ class PackedDecoderTests(unittest.TestCase):
             PackedDecoder("cuda:2147483648")
 
     @unittest.skipUnless(
-        os.environ.get("XTR_CUDA_PROBE_REQUIRE_GPU") == "1", "requires GPU"
+        os.environ.get("XTR_WARP_TEST_CUDA") == "1", "requires GPU"
     )
     def test_cuda(self) -> None:
         """Require a successful real driver launch and ordered result copy."""

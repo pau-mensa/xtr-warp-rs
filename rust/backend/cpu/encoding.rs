@@ -152,7 +152,7 @@ mod tests {
         }
 
         let fixture: Fixture = serde_json::from_str(include_str!(
-            "../../../benchmark/baselines/cuda-migration/residual-encoding/frozen-assigned-rows.json"
+            "../../../tests/fixtures/residual-encoding.json"
         ))?;
         let centroids: Vec<_> = fixture
             .centroid_bits

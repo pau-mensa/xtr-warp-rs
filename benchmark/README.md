@@ -18,17 +18,9 @@ Use an environment with the local XTR-WARP CPU or CUDA extension installed, plus
 use paired `.npy` and `.doclens.npy` chunks in the same directory. To reuse a
 saved index, pass `--reuse-index`.
 
-The cached XTR-WARP benchmark and the kernel diagnostics run with the native
-wheel. The optional encoder and comparison frameworks are installed separately.
+The cached XTR-WARP benchmark runs with the native wheel. Install encoders
+and comparison frameworks separately to benchmark them.
 
-Run the public CUDA search comparison against the archived control from the
-repository root.
-
-```bash
-python benchmark/cuda_search_adapter.py --output /tmp/public-native-search.json
-```
-
-The measured comparison is in [public native search report](baselines/cuda-migration/public-native-search.md).
 GPU memory in the YAML benchmark is a sampled change in free memory across
 visible devices.
 
