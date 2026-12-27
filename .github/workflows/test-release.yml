@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.distribution == 'xtr-warp-rs-cuda' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(inputs.distribution == 'xtr-warp-rs-cuda' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     runs-on: ${{ matrix.os }}

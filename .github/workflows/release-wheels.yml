@@ -3,22 +3,28 @@ name: Release Wheels
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Wheel platform group
+        type: choice
+        options: [linux-windows, macos]
+        default: linux-windows
       publish:
         description: Upload wheels to PyPI
         type: boolean
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
   cpu:
+    if: inputs.target == 'linux-windows'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+        os: [ubuntu-22.04, windows-latest]
         python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
@@ -47,6 +53,7 @@ jobs:
           path: dist/*.whl
 
   cuda:
+    if: inputs.target == 'linux-windows'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -87,15 +94,56 @@ jobs:
           name: cuda-linux-py${{ matrix.python }}
           path: dist/*.whl
 
+  macos:
+    if: inputs.target == 'macos'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v6
+      - run: cargo test --release
+      - name: Build and test macOS CPU wheels
+        shell: bash
+        run: |
+          mkdir -p dist
+          for version in 3.10 3.11 3.12 3.13 3.14; do
+            environment="$RUNNER_TEMP/macos-python-$version"
+            wheel_dir="$RUNNER_TEMP/macos-wheel-$version"
+            uv venv --python "$version" "$environment"
+            python="$environment/bin/python"
+            uv pip install --python "$python" maturin pytest pytest-cov
+            "$environment/bin/maturin" build --release --strip --interpreter "$python" --out "$wheel_dir"
+            uv pip install --python "$python" "$wheel_dir"/*.whl
+            "$python" -m pytest tests/
+            cp "$wheel_dir"/*.whl dist/
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpu-macos-wheels
+          path: dist/*.whl
+
   publish:
     needs: [cpu, cuda]
-    if: inputs.publish
+    if: inputs.publish && inputs.target == 'linux-windows'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+  publish-macos:
+    needs: macos
+    if: inputs.publish && inputs.target == 'macos'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cpu-macos-wheels
+          path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}

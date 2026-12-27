@@ -44,6 +44,10 @@ distributed as `xtr-warp-rs-cuda` and exposes the same `xtr_warp` Python module.
 Use one of these distributions per environment. CUDA search requires an NVIDIA
 driver compatible with CUDA 13 and a GPU with compute capability 8.0 or newer.
 
+Linux and Windows wheels ship together. The release workflow's optional
+`macos` target builds and tests the macOS ARM64 CPU wheels for Python
+3.10–3.14 on one runner, with its own publishing step.
+
 ### Build from Source
 
 **Install Rust:**
