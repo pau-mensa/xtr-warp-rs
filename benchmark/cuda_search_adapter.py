@@ -12,6 +12,7 @@ from xtr_warp import XTRWarp, xtr_warp_rs
 
 
 def main():
+    """Compare warmed CUDA searches against the archived control."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=["quora", "lotte_lifestyle_dev_search"])
     parser.add_argument("--rounds", default=3, type=int)
@@ -59,7 +60,6 @@ def main():
             expected = direct.search(
                 queries,
                 subsets=None if subset is None else [subset],
-                max_rows_per_query=16_000_000,
                 **options,
             )
             times = []

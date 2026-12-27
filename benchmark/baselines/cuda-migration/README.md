@@ -21,3 +21,22 @@ OMP_NUM_THREADS=4 .venv/bin/python benchmark/cuda_migration_baseline.py lotte_li
 ```
 
 The generated `.npz` files and full local indexes are needed for differential testing in another environment. The reports identify the exact inputs used here.
+
+## Migration switches
+
+The experiments in this directory used temporary switches to compare implementations
+while the Torch adapter was available. Commits `756377a` and `1de369d` removed
+the adapter and its runtime switches. Use the [current benchmark](../../README.md)
+for native wheels.
+
+| Retired switch | Purpose during migration | Current behavior |
+| --- | --- | --- |
+| `XTR_WARP_NATIVE_CUDA`, `XTR_WARP_NATIVE_MERGER` | Compare packed scoring and PID reduction separately | CUDA scoring updates token maxima directly on the GPU |
+| `XTR_WARP_NATIVE_SELECTOR`, `XTR_WARP_NATIVE_GEMM` | Compare centroid ranking algorithms and matrix tile shapes | Native FP32 scoring and deterministic prefix selection |
+| `XTR_WARP_NATIVE_BATCH`, `XTR_WARP_NATIVE_WAVE_ROWS`, `XTR_WARP_CUDA_SCORE_TILE_BYTES` | Batch requests and bound temporary candidate and dense matrices | Automatic workspace sizing with an optional `cuda_workspace_bytes` cap |
+| `XTR_WARP_NATIVE_SHARD_ASSEMBLY`, `XTR_WARP_NATIVE_SHARD_STAGING` | Test device reduction and exercise host staging even with peer access | Device reduction with stream-ordered transfers via `cuMemcpyPeerAsync` |
+| `XTR_WARP_NATIVE_ASSIGNMENT`, `XTR_WARP_NATIVE_ENCODER`, `XTR_WARP_NATIVE_CODEC_STATS` | Validate each native indexing stage against Torch | Native indexing on the selected device |
+| `XTR_WARP_NATIVE_DISK_MUTATIONS` | Test native NPY updates and staged publication | Native publication for disk mutations |
+
+`XTR_CUDA_PROBE_REQUIRE_GPU=1` is a test setting for the diagnostic wheel.
+The existing `XTR_WARP_INT8=0` CPU precision option predates the migration.

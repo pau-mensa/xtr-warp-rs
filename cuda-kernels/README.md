@@ -18,6 +18,11 @@ The portable image targets `sm_80` and uses PTX 7.0. It is forward-compatible on
 | `xtr_decode_2bit` | input device address (u64), output device address (u64), packed byte count (u32) | Four bucket IDs per byte, in dimension order |
 | `xtr_decode_4bit` | input device address (u64), output device address (u64), packed byte count (u32) | Two bucket IDs per byte, in dimension order |
 
-Each CUDA thread reads one input byte and writes a disjoint output range. The host checks the quantization width and sizes and retains both device allocations until completion. The native runtime is built and tested separately from the legacy Torch feature.
+Each CUDA thread reads one input byte and writes a disjoint output range. The host checks the quantization width and sizes and retains both device allocations until completion.
 
 The fused scoring entries `xtr_score_{2bit,4bit}_d128`, `xtr_score_{2bit,4bit}_d128_warp` and `xtr_score_{2bit,4bit}_generic` take four u64 device addresses (packed rows, raw-code LUTs, tile descriptors, FP32 output) followed by the u32 packed row width. Each block consumes one 32-byte tile descriptor (u64 source row, u64 output row, u32 count, u32 token, f32 centroid score, u32 padding) and emits up to 256 scores into its disjoint output segment. The D=128 specialization stages each token's LUT in shared memory; the generic thread kernel reads the LUT directly. The warp specialization changes the accumulation order through warp shuffles.
+
+Ranked search uses `xtr_scatter_{2bit,4bit}_shared` for dimensions up to 128
+with packed row widths divisible by eight. Each block stages the token's lookup
+table and loads aligned 64-bit words. Other widths use the generic byte loop.
+Both accumulate in packed byte order and update token maxima directly.

@@ -237,7 +237,7 @@ pub unsafe fn xtr_score_4bit_d128_warp(
     }
 }
 
-// The legacy adapter supplies per-cell ranges and their exclusive output
+// The posting scorer supplies per-cell ranges and their exclusive output
 // offsets directly. Map a block to its cell using the cumulative tile counts;
 // zero-sized cells are skipped by the upper-bound search.
 #[inline(always)]
@@ -403,6 +403,26 @@ range_kernel_d128!(xtr_score_ranges_4bit_d128, 4, 64, 2048);
 range_kernel_generic!(xtr_score_ranges_2bit_generic, 2, 16);
 range_kernel_generic!(xtr_score_ranges_4bit_generic, 4, 32);
 
+// CUDA allocations are aligned. For whole-word rows load eight packed
+// bytes at a time, retaining the exact FP32 addition order of packed_score.
+#[inline(always)]
+unsafe fn score_words<const NBITS: u8>(
+    lut: *const f32,
+    row: *const u8,
+    packed_dim: usize,
+    centroid_score: f32,
+) -> f32 {
+    let mut sum = 0.0;
+    for i in 0..packed_dim / 8 {
+        let word = unsafe { *row.cast::<u64>().add(i) };
+        for j in 0..8 {
+            let byte = (word >> (8 * j)) as u8;
+            sum += unsafe { byte_score::<NBITS>(lut, byte, 8 * i + j) };
+        }
+    }
+    centroid_score + sum
+}
+
 // Scoring accumulates directly into token-major document maxima. Blocks
 // stride over CUDA-produced tile counts, so the launch and scratch size
 // are independent of the actual number of scored posting rows.
@@ -454,7 +474,7 @@ macro_rules! scatter_kernel {
                 let lut = if $shared_len != 0 {
                     static mut LUT: SharedArray<f32, $shared_len> = SharedArray::UNINIT;
                     let shared = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LUT) };
-                    unsafe { stage_lut(luts, shared, token as u32, $shared_len) };
+                    unsafe { stage_lut(luts, shared, token as u32, lut_len) };
                     shared.cast_const()
                 } else {
                     unsafe { luts.add(token * lut_len) }
@@ -467,12 +487,13 @@ macro_rules! scatter_kernel {
                     if slot < documents && (allowed.is_null() || unsafe { *allowed.add(slot) != 0 })
                     {
                         unsafe {
-                            let score = packed_score::<$bits>(
-                                lut,
-                                residuals.add(row * dim),
-                                dim,
-                                *centroid_scores.add(cell),
-                            );
+                            let row = residuals.add(row * dim);
+                            let centroid = *centroid_scores.add(cell);
+                            let score = if $shared_len != 0 {
+                                score_words::<$bits>(lut, row, dim, centroid)
+                            } else {
+                                packed_score::<$bits>(lut, row, dim, centroid)
+                            };
                             let index = (token - first_token as usize) * documents + slot;
                             keep_delta(maxima.add(index), score, *mse.add(token));
                         }
@@ -487,7 +508,7 @@ macro_rules! scatter_kernel {
     };
 }
 
-scatter_kernel!(xtr_scatter_2bit_d128, 2, 512);
-scatter_kernel!(xtr_scatter_4bit_d128, 4, 2048);
+scatter_kernel!(xtr_scatter_2bit_shared, 2, 512);
+scatter_kernel!(xtr_scatter_4bit_shared, 4, 2048);
 scatter_kernel!(xtr_scatter_2bit_generic, 2, 0);
 scatter_kernel!(xtr_scatter_4bit_generic, 4, 0);

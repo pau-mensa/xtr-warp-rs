@@ -179,7 +179,10 @@ impl NpyHeader {
         start: i64,
         count: i64,
     ) -> Result<Vec<i64>> {
-        ensure!(self.shape.len() == 1, "Expected one-dimensional integer array");
+        ensure!(
+            self.shape.len() == 1,
+            "Expected one-dimensional integer array"
+        );
         let range = self.row_range(start, count)?;
         file.seek(SeekFrom::Start(range.start))?;
         read_integer_values(BufReader::new(file), self.dtype, usize::try_from(count)?)
@@ -257,7 +260,11 @@ pub(crate) fn read_integer_payload(mut file: File) -> Result<Vec<i64>> {
         header.shape.len() == 1,
         "Expected one-dimensional integer array"
     );
-    read_integer_values(BufReader::new(file), header.dtype, usize::try_from(header.shape[0])?)
+    read_integer_values(
+        BufReader::new(file),
+        header.dtype,
+        usize::try_from(header.shape[0])?,
+    )
 }
 
 fn read_integer_values(mut reader: impl Read, dtype: Dtype, count: usize) -> Result<Vec<i64>> {
@@ -300,7 +307,8 @@ pub(crate) fn read_floats(path: &Path, shape: &[i64]) -> Result<Vec<f32>> {
     );
     ensure!(
         matches!(header.dtype, Dtype::F16 | Dtype::F32 | Dtype::F64),
-        "Expected floating-point dtype: {}", path.display()
+        "Expected floating-point dtype: {}",
+        path.display()
     );
     let values = decode_f32(header.dtype, &bytes);
     ensure!(
@@ -326,8 +334,14 @@ pub(crate) fn decode_f32(dtype: Dtype, bytes: &[u8]) -> Vec<f32> {
             .map(|row| f64::from_ne_bytes(row.try_into().unwrap()) as f32)
             .collect(),
         Dtype::U8 => bytes.iter().map(|&value| f32::from(value)).collect(),
-        Dtype::I32 => bytes.chunks_exact(4).map(|value| i32::from_ne_bytes(value.try_into().unwrap()) as f32).collect(),
-        Dtype::I64 => bytes.chunks_exact(8).map(|value| i64::from_ne_bytes(value.try_into().unwrap()) as f32).collect(),
+        Dtype::I32 => bytes
+            .chunks_exact(4)
+            .map(|value| i32::from_ne_bytes(value.try_into().unwrap()) as f32)
+            .collect(),
+        Dtype::I64 => bytes
+            .chunks_exact(8)
+            .map(|value| i64::from_ne_bytes(value.try_into().unwrap()) as f32)
+            .collect(),
     }
 }
 

@@ -1,5 +1,7 @@
 # End-to-end fused scoring adapter, 2026-12-23
 
+> Historical experiment. The [migration switches](../README.md#migration-switches) in this report have been retired.
+
 Measured on the RTX 5090 with the same Torch version, index and FP32 query inputs as Phase 0. `make build-cuda` compiles the temporary adapter, and `XTR_WARP_NATIVE_CUDA=1` enables it per search. Selected ranges and prefix offsets stay on the GPU. A tile-count scan maps blocks to cells, and the Rust kernel emits the PID and score arrays consumed by the existing merger. The launch uses the current Torch stream, with completion events retaining the tensors and module. Subset searches use the legacy filtered scorer. The adapter runs on each CUDA shard, including hybrid placement.
 
 Three alternating full-search pairs follow warm-ups for both modes. Index loading is outside the timings. Search options match Phase 0, including the default candidate budget, batch size 32, one host thread and the standard stream pool. Peak scratch is the difference between Torch's allocated high-water mark and its pre-search allocated bytes. The resident allocation varies across calls (also observed in Phase 0), so the table reports medians of the per-call differences.

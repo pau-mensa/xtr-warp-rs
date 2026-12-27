@@ -110,39 +110,48 @@ impl ResolvedOptions {
     }
 }
 
-/// Sort only as many global ranks as needed to determine probes and MSE.
-/// The tail remains available when the first prefix cannot reach t_prime.
-fn select_cells(ranks: &mut [(usize, f32)], offsets: &[usize], resolved: &ResolvedOptions) -> f32 {
+/// Keep the best prefix in a bounded buffer. Scores arrive in increasing
+/// centroid ID order, so a later tie cannot displace the current cutoff.
+fn select_cells(
+    scores: &[f32],
+    ranks: &mut Vec<(usize, f32)>,
+    offsets: &[usize],
+    resolved: &ResolvedOptions,
+) -> f32 {
     let order = |a: &(usize, f32), b: &(usize, f32)| {
         b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0))
     };
-    let sort_prefix = |ranks: &mut [(usize, f32)], len| {
-        if len < ranks.len() {
-            ranks.select_nth_unstable_by(len, order);
+    let mut prefix = resolved.bound.min(resolved.nprobe.max(128));
+    loop {
+        ranks.clear();
+        let mut cutoff = f32::NEG_INFINITY;
+        for (cell, &score) in scores.iter().enumerate() {
+            if score > cutoff {
+                ranks.push((cell, score));
+                if ranks.len() == 2 * prefix {
+                    let (_, pivot, _) = ranks.select_nth_unstable_by(prefix - 1, order);
+                    cutoff = pivot.1;
+                    ranks.truncate(prefix);
+                }
+            }
         }
-        ranks[..len].sort_unstable_by(order);
-    };
-    let prefix = resolved.bound.min(resolved.nprobe.max(128));
-    sort_prefix(ranks, prefix);
-
-    let mut count = 0usize;
-    let mut reached_target = |&(cell, _): &(usize, f32)| {
-        count += offsets[cell + 1] - offsets[cell];
-        count >= resolved.t_prime
-    };
-    if let Some(&(_, score)) = ranks[..prefix].iter().find(|row| reached_target(row)) {
-        return score;
+        if ranks.len() > prefix {
+            ranks.select_nth_unstable_by(prefix, order);
+            ranks.truncate(prefix);
+        }
+        ranks.sort_unstable_by(order);
+        let mut count = 0;
+        for &(cell, score) in ranks.iter() {
+            count += offsets[cell + 1] - offsets[cell];
+            if count >= resolved.t_prime {
+                return score;
+            }
+        }
+        if prefix == resolved.bound {
+            return ranks[prefix - 1].1;
+        }
+        prefix = resolved.bound;
     }
-    if prefix == resolved.bound {
-        return ranks[prefix - 1].1;
-    }
-
-    sort_prefix(&mut ranks[prefix..], resolved.bound - prefix);
-    ranks[prefix..resolved.bound]
-        .iter()
-        .find(|row| reached_target(row))
-        .unwrap_or(&ranks[resolved.bound - 1])
-        .1
 }
 
 /// Linear merge of two sorted, deduplicated PID lists. Missing entries
@@ -323,13 +332,19 @@ impl CpuIndex {
             return Ok(CpuSearchResult::default());
         }
         let mut dense_scores = Vec::with_capacity(self.metadata.num_centroids);
-        let mut ranks = Vec::with_capacity(self.metadata.num_centroids);
+        let mut ranks = Vec::new();
         let mut cell_scores = Vec::new();
         let mut token_max = Vec::new();
         let mut document_deltas = Vec::new();
         let mut merge_scratch = Vec::new();
         let mut baseline = 0.0f32;
-        for tile in query.chunks(self.metadata.dim * dense::QUERY_TILE) {
+        // Avoid streaming the centroid table for trailing padding in ragged batches.
+        let dim = self.metadata.dim;
+        let tokens = query
+            .chunks_exact(dim)
+            .rposition(|row| row.iter().any(|&v| v != 0.0))
+            .map_or(0, |last| last + 1);
+        for tile in query[..tokens * dim].chunks(dim * dense::QUERY_TILE) {
             self.centroids.score_tile(tile, &mut dense_scores);
             for (token, padded_scores) in tile
                 .chunks_exact(self.metadata.dim)
@@ -339,18 +354,19 @@ impl CpuIndex {
                 if !token.iter().any(|&v| v != 0.0) {
                     continue;
                 }
-                ensure!(
-                    scores.iter().all(|v| v.is_finite()),
-                    "Non-finite centroid score"
-                );
-                if scores.iter().copied().fold(f32::NEG_INFINITY, f32::max)
-                    < options.centroid_score_threshold
-                {
+                // Reductions over booleans allow SIMD validation and
+                // thresholding in a single pass, including inactive tokens.
+                let (finite, active) = scores.iter().fold((true, false), |(finite, active), &s| {
+                    (
+                        finite & s.is_finite(),
+                        active | (s >= options.centroid_score_threshold),
+                    )
+                });
+                ensure!(finite, "Non-finite centroid score");
+                if !active {
                     continue;
                 }
-                ranks.clear();
-                ranks.extend(scores.iter().copied().enumerate());
-                let mse = select_cells(&mut ranks, &self.offsets, resolved);
+                let mse = select_cells(scores, &mut ranks, &self.offsets, resolved);
                 baseline += mse;
                 let scorer = TokenScorer::new(self, token, options.int8)?;
                 token_max.clear();
@@ -462,9 +478,10 @@ mod tests {
         let mut expected = scores.clone();
         expected
             .sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0)));
+        let values: Vec<_> = scores.iter().map(|&(_, score)| score).collect();
+        let mut ranks = Vec::new();
         for (nprobe, bound) in [(1, 1), (4, 200), (128, 128), (129, 300), (4, 511)] {
             for t_prime in [0, 1, 128, 1024, 5500, 100000] {
-                let mut ranks = scores.clone();
                 let mut count = 0;
                 let reference = expected[..bound]
                     .iter()
@@ -479,7 +496,10 @@ mod tests {
                     bound,
                     t_prime,
                 };
-                assert_eq!(select_cells(&mut ranks, &offsets, &options), reference);
+                assert_eq!(
+                    select_cells(&values, &mut ranks, &offsets, &options),
+                    reference
+                );
                 assert_eq!(&ranks[..nprobe], &expected[..nprobe]);
             }
         }

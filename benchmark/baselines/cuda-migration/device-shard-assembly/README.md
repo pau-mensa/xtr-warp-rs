@@ -1,5 +1,7 @@
 # Device-side hybrid candidate assembly
 
+> Historical experiment. The [migration switches](../README.md#migration-switches) in this report have been retired.
+
 Enable `XTR_WARP_NATIVE_SHARD_ASSEMBLY=1` with
 `XTR_WARP_NATIVE_MERGER=1` in a CUDA-enabled build. The CUDA shard's candidate
 arrays stay on the scoring GPU. CPU shards upload flat arrays in bulk per

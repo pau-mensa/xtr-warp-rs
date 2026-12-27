@@ -1,5 +1,7 @@
 # Deterministic adaptive centroid prefixes, 2026-12-23
 
+> Historical experiment. The [migration switches](../README.md#migration-switches) in this report have been retired.
+
 This experiment adds two opt-in modes to the native selector. `XTR_WARP_NATIVE_SELECTOR=ranked` computes the full configured bound using a signed 64-bit key made from the FP32 score order and descending centroid position (ascending centroid ID on ties). `XTR_WARP_NATIVE_SELECTOR=prefix` uses the same key order but selects only `min(bound, max(nprobe, 128))` initially. Each active token's block checks whether its inclusive posting-count prefix reaches t-prime or the bound. Only unresolved blocks run a weighted radix search over the full score row. This finds the score at the first qualifying cumulative posting count or the bound's final rank without a host retry count, a second sort or probe truncation. Full and adaptive modes share the deterministic key ordering, including ties crossing the prefix boundary.
 
 The GPU test exercises full and adaptive selection against a scalar stable-sort reference, including weighted retries, a target beyond the bound, an all-tied score row with unequal posting sizes, nprobe larger than 128, masked tokens and nonfinite scores. All 88 Python regression tests passed with the prefix mode and both other native stages enabled.

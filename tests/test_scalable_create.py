@@ -34,6 +34,19 @@ def _cuda_available():
         return False
 
 
+@pytest.mark.parametrize("single_file", [False, True])
+def test_create_preserves_embeddings_in_output_directory(tmp_path, single_file):
+    """Reject overlapping paths before clearing any input files."""
+    directory = tmp_path / "input"
+    _write_embeddings(directory, [np.ones((4, 8), dtype=np.float32)], 1)
+    original = _hashes(directory)
+    source = directory / "embeddings_0.npy" if single_file else directory
+    with pytest.raises(ValueError, match="outside the output index directory"):
+        XTRWarp(directory).create(source, "cpu")
+    assert _hashes(directory) == original
+    assert not (directory / "build_state.json").exists()
+
+
 def test_kmeans_sample_memory_cap(tmp_path):
     generator = np.random.default_rng(42)
     documents = generator.standard_normal((10, 50, 8), dtype=np.float32)

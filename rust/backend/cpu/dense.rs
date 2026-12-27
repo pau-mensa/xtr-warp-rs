@@ -74,12 +74,28 @@ impl CentroidTable {
             return;
         }
         if self.layout == CentroidLayout::Rows {
-            for query in queries.chunks_exact(self.dim) {
-                if query.iter().any(|&v| v != 0.0) {
-                    append_dots(query, &self.values, scores);
-                } else {
-                    scores.resize(scores.len() + self.stride, 0.0);
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                scores.resize(rows * self.stride, 0.0);
+                // SAFETY: CPU features checked above, each input row has
+                // self.dim elements and each result row has stride elements.
+                unsafe {
+                    match rows {
+                        1 => x86::row_dots::<1>(queries, &self.values, self.dim, scores),
+                        2 => x86::row_dots::<2>(queries, &self.values, self.dim, scores),
+                        3 => x86::row_dots::<3>(queries, &self.values, self.dim, scores),
+                        4 => x86::row_dots::<4>(queries, &self.values, self.dim, scores),
+                        _ => unreachable!("Validated query tile width"),
+                    }
                 }
+                return;
+            }
+            for query in queries.chunks_exact(self.dim) {
+                scores.extend(
+                    self.values
+                        .chunks_exact(self.dim)
+                        .map(|row| scalar(query, row)),
+                );
             }
             return;
         }
@@ -119,20 +135,6 @@ impl CentroidTable {
     }
 }
 
-fn append_dots(query: &[f32], centroids: &[f32], scores: &mut Vec<f32>) {
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        // SAFETY: Runtime feature detection above, rows match query width.
-        unsafe { x86::dot_products(query, centroids, scores) };
-        return;
-    }
-    scores.extend(
-        centroids
-            .chunks_exact(query.len())
-            .map(|row| scalar(query, row)),
-    );
-}
-
 fn scalar(query: &[f32], row: &[f32]) -> f32 {
     query.iter().zip(row).map(|(&q, &c)| q * c).sum()
 }
@@ -142,20 +144,33 @@ mod x86 {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn dot_products(query: &[f32], centroids: &[f32], scores: &mut Vec<f32>) {
-        let dim = query.len();
+    pub(super) unsafe fn row_dots<const ROWS: usize>(
+        queries: &[f32],
+        centroids: &[f32],
+        dim: usize,
+        scores: &mut [f32],
+    ) {
         let vector_end = dim / 8 * 8;
-        scores.extend(centroids.chunks_exact(dim).map(|row| {
-            let mut accumulator = _mm256_setzero_ps();
+        let stride = centroids.len() / dim;
+        for (cell, row) in centroids.chunks_exact(dim).enumerate() {
+            // Load each centroid once for all query rows, preserving the
+            // eight independent accumulators and reduction order per dot.
+            let mut accum = [_mm256_setzero_ps(); ROWS];
             for offset in (0..vector_end).step_by(8) {
-                let q = _mm256_loadu_ps(query.as_ptr().add(offset));
                 let c = _mm256_loadu_ps(row.as_ptr().add(offset));
-                accumulator = _mm256_fmadd_ps(q, c, accumulator);
+                for r in 0..ROWS {
+                    let q = _mm256_loadu_ps(queries.as_ptr().add(r * dim + offset));
+                    accum[r] = _mm256_fmadd_ps(q, c, accum[r]);
+                }
             }
-            let mut lanes = [0.0; 8];
-            _mm256_storeu_ps(lanes.as_mut_ptr(), accumulator);
-            lanes.into_iter().sum::<f32>() + super::scalar(&query[vector_end..], &row[vector_end..])
-        }));
+            for r in 0..ROWS {
+                let mut lanes = [0.0; 8];
+                _mm256_storeu_ps(lanes.as_mut_ptr(), accum[r]);
+                let tail = &queries[r * dim + vector_end..(r + 1) * dim];
+                scores[r * stride + cell] =
+                    lanes.into_iter().sum::<f32>() + super::scalar(tail, &row[vector_end..]);
+            }
+        }
     }
 
     #[target_feature(enable = "avx512f")]
@@ -203,13 +218,23 @@ mod tests {
     #[test]
     fn contiguous_centroid_scores_match_scalar_for_partial_vectors() {
         for dim in [4, 12, 96, 128, 132] {
-            let q: Vec<_> = (0..dim).map(|d| (d as f32 * 0.3).sin()).collect();
+            let queries: Vec<_> = (0..dim * QUERY_TILE)
+                .map(|d| (d as f32 * 0.3).sin())
+                .collect();
             let c: Vec<_> = (0..dim * 65).map(|d| (d as f32 * 0.1).cos()).collect();
+            let table = CentroidTable::new(c.clone(), dim, CentroidLayout::Rows).unwrap();
             let mut scores = Vec::new();
-            append_dots(&q, &c, &mut scores);
-            assert_eq!(scores.len(), 65);
-            for (row, score) in c.chunks_exact(dim).zip(scores) {
-                assert!((scalar(&q, row) - score).abs() < 2e-5);
+            let mut single = Vec::new();
+            for rows in 1..=QUERY_TILE {
+                table.score_tile(&queries[..rows * dim], &mut scores);
+                assert_eq!(scores.len(), rows * 65);
+                for (q, output) in queries.chunks_exact(dim).zip(scores.chunks_exact(65)) {
+                    table.score_tile(q, &mut single);
+                    assert_eq!(output, single);
+                    for (row, &score) in c.chunks_exact(dim).zip(output) {
+                        assert!((scalar(q, row) - score).abs() < 2e-5);
+                    }
+                }
             }
         }
     }

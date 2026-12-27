@@ -1,5 +1,7 @@
 # CUDA centroid selection with device MSE estimation, 2026-12-23
 
+> Historical experiment. The [migration switches](../README.md#migration-switches) in this report have been retired.
+
 `XTR_WARP_NATIVE_SELECTOR=1` enables the native selector in a `make build-cuda` build. The dense centroid GEMM and sorted Torch top-k still provide the full configured bound. All padded token rows retain their known shape. A Rust kernel checks the active-token mask and centroid threshold, scans the global posting counts until the inclusive prefix reaches the configured t-prime (or bound is exhausted), and emits probes, validity bytes and MSE. Active zero scores are preserved. No dynamic token-count tensors or host reads are needed for this stage. Centroid score ties still follow Torch's top-k ordering; the adaptive-prefix experiment will need a consistent secondary centroid order.
 
 ## Paired full-search measurements

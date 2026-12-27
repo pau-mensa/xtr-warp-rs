@@ -1,5 +1,7 @@
 # Torch-independent tiled FP32 centroid scoring, 2026-12-23
 
+> Historical experiment. The [migration switches](../README.md#migration-switches) in this report have been retired.
+
 The portable native kernel computes `queries @ centroids.T` directly from row-major FP32 buffers. It cooperatively stages 32-wide K tiles, transposes the centroid tile into padded shared memory, and accumulates with explicit FP32 round-to-nearest FMA. Both output axes and partial dimension tiles are masked on load and store. The two tested tiles are M16×N32 and M32×N64 using 256 threads per block. SM80 assembly uses 40 and 48 registers respectively, 6,272 and 12,416 shared bytes, and no register spills or local stack frames.
 
 `CudaRuntime::upload_centroids` and `score_centroids` provide a persistent Torch-independent Rust operation. The stripped diagnostic wheel exposes the same operation as `DenseScorer` accepting contiguous NumPy FP32 matrices. `XTR_WARP_NATIVE_GEMM=16x32` or `32x64` enables the corresponding kernel through the normal CUDA scorer, including hybrid placement. The default continues using the existing GEMM while performance variants are evaluated.

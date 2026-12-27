@@ -267,7 +267,16 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
     fn scores_owned_postings_in_query_and_cell_order() -> Result<()> {
-        for (nbits, dim, pid_width) in [(2, 96, 4), (4, 96, 8), (2, 128, 8), (4, 128, 4)] {
+        for (nbits, dim, pid_width) in [
+            (2, 12, 4),
+            (4, 12, 8), // Non-word strides
+            (2, 96, 4),
+            (4, 96, 8),
+            (2, 128, 8),
+            (4, 128, 4),
+            (2, 160, 4),
+            (4, 160, 8), // LUTs larger than the shared buffer
+        ] {
             let mut runtime = CudaRuntime::new(0)?;
             let nprobe = 3;
             let tokens = 3;
@@ -326,6 +335,15 @@ mod tests {
             queries[0] = 1.0;
             queries[2 * dim + 1] = 1.0;
             queries[2 * tokens * dim + 1] = 1.0;
+            // Exercise the entire packed row without changing centroid scores.
+            for row in queries
+                .chunks_exact_mut(dim)
+                .filter(|q| q[0] != 0.0 || q[1] != 0.0)
+            {
+                for (d, value) in row[3..].iter_mut().enumerate() {
+                    *value = (d as f32 * 0.17).cos();
+                }
+            }
 
             let options = SelectionOptions {
                 bound: 3,

@@ -222,10 +222,8 @@ with the request and its selected posting lists.
 
 Large CUDA posting arrays upload in 16 MiB host blocks during load.
 
-CUDA search treats the requested batch size and stream count as upper bounds.
-Its default dense score tile target is 128 MiB, configurable with
-`XTR_WARP_CUDA_SCORE_TILE_BYTES`. A query whose score matrix exceeds the
-target runs in its own batch.
+CUDA search treats the requested batch size as an upper bound and sizes
+[retrieval scratch](#cuda-search-workspace) against available VRAM.
 
 The table below compares pure CUDA against a 10/90 GPU/CPU shard. Sharded mode trades roughly **40% of CUDA's QPS** for a substantial cut in peak GPU memory — and is still **8-23× faster than fast-plaid CUDA** on every dataset.
 
@@ -285,11 +283,16 @@ bound                       None        Centroids considered before selecting to
 t_prime                     None        Missing-token penalty (larger = harsher, smaller = more forgiving) (e.g 5000)
 centroid_score_threshold    None        Per-token filter to skip weak tokens, from 0 to 1 (e.g 0.5)
 max_candidates              None        Cap on document candidates before final selection (e.g 64000)
-batch_size                  8192        Batch size for centroid scoring (watch out for VRAM spike in large indices)
+batch_size                  8192        Upper bound on queries per CUDA centroid scoring batch
 num_threads                 1           Upper bound for CPU parallelism during search (not used on CUDA)
 subset                      None        List of passage IDs to restrict search to (from filter())
-cuda_streams                None        Per-device CUDA stream pool size for merger + decompress fan-out (default 8; 0 or 1 disables fan-out; ignored on CPU)
+cuda_streams                None        Accepted for compatibility and ignored by native search
+cuda_workspace_bytes        None        Optional per-device limit on CUDA retrieval scratch, in bytes
 ```
+
+CPU search uses int8 residual lookup tables by default. Set
+`XTR_WARP_INT8=0` for FP32 residual scoring when comparing precision or
+investigating close rankings. This setting does not affect CUDA search.
 
 ### Indexing
 
@@ -307,7 +310,7 @@ max_points_per_centroid    256         Maximum points per centroid during K-mean
 nbits                      4           Product quantization bits for compression
 n_samples_kmeans           None        Samples for K-means clustering
 seed                       42          Random seed for reproducibility
-use_triton_kmeans          None        Whether to use Triton-based K-means
+use_triton_kmeans          None        Accepted for compatibility. The device selects the native K-means backend
 metadata                   None        List of dicts (one per document) for metadata filtering
 resume                     False       Resume an interrupted disk-backed build from completed chunk checkpoints
 ```
@@ -344,6 +347,9 @@ scores = xtr_warp.search(
 
 print(scores)
 ```
+
+Use a dedicated output directory for the index. A fresh build removes existing
+NPY, JSON and DuckDB files there. Keep source embeddings outside that directory.
 
 **Required format for path-based inputs:**
 - Embeddings must be stored as `.npy` files (2D tensors with shape `[total_tokens, embedding_dim]`)
@@ -453,9 +459,8 @@ metadata                    None        List of dicts (one per new document) for
 
 Returns the list of newly assigned passage IDs.
 
-Set `XTR_WARP_NATIVE_DISK_MUTATIONS=1` to use the native encoder and staged
-publication for `add` and `update` with NPY disk sources. The native path
-supports CPU and CUDA-enabled builds and uses the saved codec.
+Both CPU and CUDA builds use the native encoder and staged publication for
+`add` and `update` with NPY disk sources.
 
 #### Update
 

@@ -11,7 +11,7 @@ import shutil
 from contextlib import contextmanager
 from numbers import Integral
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -20,6 +20,9 @@ from .device_planner import compute_device_ratios, warn_on_vram_overflow
 from .embedding_input import as_float_array, embedding_path, is_cuda_dlpack, query_batch
 from .filtering import MetadataStore
 from .hyperparams import optimize as _optimize_hyperparams
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -107,9 +110,9 @@ class XTRWarp:
         ``use_triton_kmeans`` argument is accepted for compatibility.
         """
         device = _device_name(device)
-        if resume and not isinstance(embeddings_source, (str, os.PathLike)):
-            raise ValueError("resume=True requires a durable disk embedding source")
-
+        source_signature = self._build_source_signature(
+            embeddings_source, resume=resume
+        )
         self.free()
         self.device = device
         self._metadata = None
@@ -137,8 +140,6 @@ class XTRWarp:
         with embedding_path(embeddings_source, indexing_chunk_size) as source:
             if source is None:
                 raise ValueError("No embeddings provided")
-            durable = isinstance(embeddings_source, (str, os.PathLike))
-            source_signature = self._disk_source_signature(source) if durable else None
             config = {"source": source_signature, "options": options}
             if metadata is not None and len(metadata) != xtr_warp_rs.embedding_count(
                 source
@@ -182,6 +183,25 @@ class XTRWarp:
                 raise
             self._write_build_state("complete", config)
         return self
+
+    def _build_source_signature(
+        self, embeddings_source, *, resume: bool
+    ) -> dict | None:
+        if not isinstance(embeddings_source, (str, os.PathLike)):
+            if resume:
+                message = "resume=True requires a durable disk embedding source"
+                raise ValueError(message)
+            return None
+
+        # A fresh build clears the index directory, including NPY payloads.
+        # Check both the source path and its target before touching the index.
+        source = Path(embeddings_source)
+        root = Path(self.index).resolve()
+        resolved = source.resolve()
+        if source.parent.resolve() == root or resolved.is_relative_to(root):
+            message = "Store embedding files outside the output index directory"
+            raise ValueError(message)
+        return self._disk_source_signature(source)
 
     @staticmethod
     def _prepare_index_directory(index_path: str, *, resume: bool) -> None:
@@ -403,7 +423,7 @@ class XTRWarp:
 
         metadata_path = os.path.join(self.index, "metadata.json")
         try:
-            with open(metadata_path, "r") as f:
+            with open(metadata_path) as f:
                 self._metadata = json.load(f)
         except FileNotFoundError:
             logger.warning(
@@ -575,6 +595,9 @@ class XTRWarp:
     ) -> list[list[tuple[int, float]]]:
         """Search with a padded array or a list of variable-length queries.
 
+        Native search accepts ``cuda_streams`` and ``show_progress`` for
+        compatibility and ignores both arguments.
+
         CUDA search sizes its scratch against the currently available VRAM.
         Set `cuda_workspace_bytes` to an optional per-device cap for
         retrieval scratch. Smaller budgets may require rescanning postings
@@ -613,10 +636,9 @@ class XTRWarp:
         subsets = (
             None if subset is None else self._prepare_subsets(queries.shape[0], subset)
         )
-        optimized = self.optimize_hyperparams(top_k, queries)
-        if optimized is None:
+        defaults = self.optimize_hyperparams(top_k, queries)
+        if defaults is None:
             raise RuntimeError("Index metadata could not be accessed")
-        defaults = optimized
         values = (bound, nprobe, centroid_score_threshold, max_candidates, t_prime)
         bound, nprobe, threshold, max_candidates, t_prime = (
             default if value is None else value
@@ -641,7 +663,6 @@ class XTRWarp:
         return self._searcher.search(
             queries,
             batch_size=32 if batch_size is None else batch_size,
-            max_rows_per_query=16_000_000,
             cuda_workspace_bytes=cuda_workspace_bytes,
             **kwargs,
         )

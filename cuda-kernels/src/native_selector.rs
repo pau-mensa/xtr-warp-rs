@@ -1,10 +1,26 @@
 //! Bounded, stable per-token centroid selection without a host top-k.
 
 use crate::adaptive_selector::{key_score, score_order, weighted_rank};
-use cuda_device::{SharedArray, kernel, thread};
+use cuda_device::{SharedArray, kernel, thread, warp};
 
 const TILE: usize = 256;
 const RANK_BLOCK: usize = 128;
+
+#[inline(always)]
+fn compare(key: i64, other: i64, lane: usize, width: usize, stride: usize) -> i64 {
+    if (lane & width == 0) == (lane & stride == 0) {
+        key.max(other)
+    } else {
+        key.min(other)
+    }
+}
+
+#[inline(always)]
+fn warp_step(key: i64, lane: usize, width: usize, stride: usize) -> i64 {
+    let hi = warp::shuffle_xor((key >> 32) as u32, stride as u32);
+    let lo = warp::shuffle_xor(key as u32, stride as u32);
+    compare(key, ((hi as i64) << 32) | lo as i64, lane, width, stride)
+}
 
 #[kernel]
 pub unsafe fn xtr_sort_centroid_tiles(
@@ -20,37 +36,44 @@ pub unsafe fn xtr_sort_centroid_tiles(
     let lane = thread::threadIdx_x() as usize;
     let token = block / tiles_per_token as usize;
     let centroid = (block % tiles_per_token as usize) * TILE + lane;
-    let key = if centroid < centroids as usize {
+    let mut key = if centroid < centroids as usize {
         let score = unsafe { *scores.add(token * centroids as usize + centroid) };
         ((score_order(score) as i64) << 32) | (u32::MAX - centroid as u32) as i64
     } else {
         i64::MIN
     };
-    unsafe { *shared.add(lane) = key };
-    thread::sync_threads();
 
+    // Bitonic network. Each lane keeps its own key. Only comparisons
+    // spanning warps need shared memory and block-wide barriers.
     let mut width = 2;
     while width <= TILE {
         let mut stride = width / 2;
-        while stride > 0 {
-            let other = lane ^ stride;
-            if lane < other {
-                unsafe {
-                    let a = *shared.add(lane);
-                    let b = *shared.add(other);
-                    if (a < b) == (lane & width == 0) {
-                        *shared.add(lane) = b;
-                        *shared.add(other) = a;
-                    }
-                }
-            }
+        while stride >= 32 {
+            unsafe { *shared.add(lane) = key };
             thread::sync_threads();
+            let partner = unsafe { *shared.add(lane ^ stride) };
+            thread::sync_threads();
+            key = compare(key, partner, lane, width, stride);
             stride /= 2;
         }
+        // Fixed shuffle distances let the compiler use immediate operands.
+        if width >= 32 {
+            key = warp_step(key, lane, width, 16);
+        }
+        if width >= 16 {
+            key = warp_step(key, lane, width, 8);
+        }
+        if width >= 8 {
+            key = warp_step(key, lane, width, 4);
+        }
+        if width >= 4 {
+            key = warp_step(key, lane, width, 2);
+        }
+        key = warp_step(key, lane, width, 1);
         width *= 2;
     }
     if lane < keep as usize {
-        unsafe { *output.add(block * keep as usize + lane) = *shared.add(lane) };
+        unsafe { *output.add(block * keep as usize + lane) = key };
     }
 }
 
@@ -172,8 +195,8 @@ pub unsafe fn xtr_finish_native_selection(
     } else {
         thread::sync_threads();
         let mse = unsafe {
-            weighted_rank::<true>(
-                all_scores.add(token * centroids as usize).cast(),
+            weighted_rank(
+                all_scores.add(token * centroids as usize),
                 sizes,
                 centroids as usize,
                 bound,

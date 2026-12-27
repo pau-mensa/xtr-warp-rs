@@ -66,8 +66,8 @@ impl SearchKernels {
     pub(super) fn load(module: &Arc<Module>) -> Result<Self> {
         Ok(Self {
             scatter: [
-                module.load_function("xtr_scatter_2bit_d128")?,
-                module.load_function("xtr_scatter_4bit_d128")?,
+                module.load_function("xtr_scatter_2bit_shared")?,
+                module.load_function("xtr_scatter_4bit_shared")?,
                 module.load_function("xtr_scatter_2bit_generic")?,
                 module.load_function("xtr_scatter_4bit_generic")?,
             ],
@@ -430,11 +430,12 @@ impl CudaIndex {
             },
             workspace.maxima.cu_deviceptr(),
         ];
+        let packed_width = self.metadata.dim / (8 / usize::from(self.metadata.nbits));
         let mut values = [
             u32::try_from(start)?,
             u32::try_from(count)?,
             ranges.nprobe,
-            u32::try_from(self.metadata.dim / (8 / usize::from(self.metadata.nbits)))?,
+            u32::try_from(packed_width)?,
             self.pid_width,
             documents.first,
             documents.count,
@@ -444,8 +445,10 @@ impl CudaIndex {
             .map(arg)
             .chain(values.iter_mut().map(arg))
             .collect::<Vec<_>>();
-        let variant =
-            usize::from(self.metadata.dim != 128) * 2 + usize::from(self.metadata.nbits == 4);
+        // Shared LUTs fit up to 128 components. Whole-word strides
+        // keep every packed row aligned for the kernel's u64 loads.
+        let shared = self.metadata.dim <= 128 && packed_width.is_multiple_of(size_of::<u64>());
+        let variant = usize::from(!shared) * 2 + usize::from(self.metadata.nbits == 4);
         // SAFETY: the ranges and LUT were initialized on this stream. Every
         // posting maps to its token's distinct row of atomic document maxima.
         unsafe {
