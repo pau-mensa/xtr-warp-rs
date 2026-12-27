@@ -20,15 +20,16 @@
 
 ## ⭐️ Overview
 
-xtr-warp-rs is a high-performance implementation of the **WARP** engine for multi-vector retrieval, as described in the [WARP paper (SIGIR 2025)](https://arxiv.org/abs/2501.17788). Originally built with [XTR models (NeurIPS 2023)](https://arxiv.org/abs/2304.01982) in mind, as it turns out, it significantly outperforms all other multi-vector search engines while keeping retrieval metrics competitive.
+xtr-warp-rs implements [WARP](https://arxiv.org/abs/2501.17788) for multi-vector
+retrieval. It selects centroid posting lists per query token and scores packed
+residuals directly before merging document scores.
 
-Compared to the current SOTA (FastPlaid), xtr-warp-rs focuses on doing less work per query while staying close in quality: it prunes the centroid/posting-list space per token, uses an error-aware merge that keeps ranking stable with fewer examined candidates, and keeps the hot path (selection → decompression → merge) highly optimized and parallel friendly.
+The native Rust search engine runs on CPU or CUDA. Indexes can be memory-mapped
+on CPU, loaded on one GPU, or sharded across GPUs and RAM. The wheels run with
+NumPy and support CUDA tensor input through DLPack.
 
-**Speed**: Achieves **10-40x** speedup on CUDA and **7-147x** on CPU (depending on dataset and thread count) vs FastPlaid.
-
-**Memory**: During search WARP reduces peak CPU memory by **60%** on average vs FastPlaid, reaching **82%** on individual datasets. The sharded execution mode treats RAM+VRAM as a unified pool and cuts peak GPU memory by another **38%** on average over pure CUDA. During index creation the VRAM usage is around **10%** less, with an optional streaming mode that reduces it further by **66%** at a **20-25%** speed cost.
-
-The [historical benchmark section](#benchmarks) covers the previous runtime. The [native CUDA comparison](benchmark/baselines/cuda-migration/public-native-search.md) reports measured migration throughput.
+The latest [search benchmarks](#benchmarks) cover nine datasets, including
+LoTTE Lifestyle with 42.6 million embeddings.
 
 &nbsp;
 
@@ -137,129 +138,54 @@ for the limiting device.
 
 ## Benchmarks
 
-- `qps` stands for **Queries Per Second** (higher is better)
-- `indexing` stands for the time it took the engine to build the index (lower is better)
+Measured on a Ryzen 9 9950X and an RTX 5090 using saved 4-bit indexes, the same
+FP32 query embeddings for both engines, and top-k of 10. Throughput is the
+median of warmed runs. Peak RSS and VRAM are sampled per process during a
+separate search pass and include resident index memory.
 
-### CUDA
+### CPU search
 
-| Dataset (Size) | Metric | fast-plaid | xtr-warp-rs |
-|----------------|--------|------------|-------------|
-| arguana (8,674) | qps | 78.27 | 2706.59 (+3358.4%) |
-|  | indexing | 3.01s | 0.94s |
-|  | ndcg@10 | 0.47 | 0.50 |
-|  | recall@10 | 0.73 | 0.76 |
-| fiqa (57,638) | qps | 60.81 | 2423.17 (+3884.8%) |
-|  | indexing | 6.02s | 3.92s |
-|  | ndcg@10 | 0.41 | 0.36 |
-|  | recall@10 | 0.48 | 0.42 |
-| nfcorpus (3,633) | qps | 81.20 | 3208.68 (+3851.0%) |
-|  | indexing | 2.28s | 0.61s |
-|  | ndcg@10 | 0.37 | 0.37 |
-|  | recall@10 | 0.18 | 0.17 |
-| quora (522,931) | qps | 131.38 | 2404.28 (+1730.0%) |
-|  | indexing | 6.57s | 9.78s |
-|  | ndcg@10 | 0.88 | 0.86 |
-|  | recall@10 | 0.95 | 0.94 |
-| scidocs (25,657) | qps | 76.79 | 1830.73 (+2284.4%) |
-|  | indexing | 5.29s | 3.01s |
-|  | ndcg@10 | 0.19 | 0.18 |
-|  | recall@10 | 0.19 | 0.19 |
-| scifact (5,183) | qps | 72.38 | 3063.71 (+4133.0%) |
-|  | indexing | 3.03s | 0.84s |
-|  | ndcg@10 | 0.74 | 0.73 |
-|  | recall@10 | 0.86 | 0.85 |
-| trec-covid (171,332) | qps | 32.68 | 340.14 (+940.7%) |
-|  | indexing | 17.28s | 21.79s |
-|  | ndcg@10 | 0.84 | 0.80 |
-|  | recall@10 | 0.02 | 0.02 |
-| webis-touche2020 (382,545) | qps | 36.41 | 741.70 (+1937.1%) |
-|  | indexing | 29.25s | 38.71s |
-|  | ndcg@10 | 0.25 | 0.24 |
-|  | recall@10 | 0.16 | 0.16 |
+Both engines used four CPU workers on the same 32 evenly spaced queries per
+dataset. XTR-WARP used memory mapping and its default int8 residual scorer.
+The median per-dataset reduction in peak RSS was **92%** relative to FastPlaid.
 
-### CPU
+| Dataset (passages) | FastPlaid QPS | XTR-WARP QPS | FastPlaid peak RSS (GiB) | XTR-WARP peak RSS (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| ArguAna (8,674) | 5.7 | 706.2 | 2.88 | 0.18 |
+| FiQA (57,638) | 6.4 | 825.4 | 3.04 | 0.33 |
+| NFCorpus (3,633) | 11.2 | 2,090.1 | 1.75 | 0.14 |
+| Quora (522,931) | 24.3 | 695.0 | 1.89 | 0.34 |
+| SciDocs (25,657) | 6.5 | 545.0 | 3.17 | 0.28 |
+| SciFact (5,183) | 7.9 | 1,038.1 | 1.96 | 0.16 |
+| TREC-COVID (171,332) | 2.9 | 121.6 | 8.77 | 0.82 |
+| Webis-Touché 2020 (382,545) | 3.4 | 355.9 | 7.89 | 0.44 |
+| LoTTE Lifestyle dev (268,893) | 1.0 | 39.7 | 15.70 | 0.61 |
 
-#### Search Speed
+### CUDA and hybrid search
 
-| Dataset (Size) | QPS fast-plaid | QPS xtr-warp-rs (Single) | QPS xtr-warp-rs (Multi) |
-|----------------|----------------|--------------------------|-------------------------|
-| arguana (8,674) | 7.84 | 277.80 (+3443.4%) | 748.12 (+9442.3%) |
-| fiqa (57,638) | 6.67 | 167.49 (+2411.1%) | 600.11 (+8897.2%) |
-| nfcorpus (3,633) | 15.34 | 503.21 (+3180.4%) | 2252.32 (+14582.7%) |
-| quora (522,931) | 22.27 | 170.44 (+665.3%) | 614.35 (+2658.6%) |
-| scidocs (25,657) | 8.58 | 140.68 (+1539.6%) | 389.29 (+4437.2%) |
-| scifact (5,183) | 11.27 | 414.32 (+3576.3%) | 1007.34 (+8838.2%) |
-| trec-covid (171,332) | 2.73 | 47.81 (+1651.3%) | 183.31 (+6614.7%) |
-| webis-touche2020 (382,545) | 3.58 | 72.95 (+1937.7%) | 258.83 (+7129.9%) |
+Hybrid places approximately 10% of the postings on CUDA and the rest in RAM.
+It reduced peak VRAM by a median of **52%** and retained a median of **7%**
+of pure-CUDA throughput across the nine datasets. Ordered passage IDs
+matched pure CUDA on every dataset.
 
-#### Search Memory
+| Dataset (passages) | Queries | FastPlaid CUDA QPS | XTR-WARP CUDA QPS | XTR-WARP hybrid QPS | FastPlaid CUDA GiB | XTR-WARP CUDA GiB | XTR-WARP hybrid GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ArguAna (8,674) | 512 | 259 | 14,488 | 1,171 | 2.60 | 0.90 | 0.53 |
+| FiQA (57,638) | 512 | 176 | 14,971 | 999 | 3.33 | 1.22 | 0.56 |
+| NFCorpus (3,633) | 323 | 443 | 32,856 | 1,719 | 1.10 | 0.87 | 0.53 |
+| Quora (522,931) | 512 | 389 | 9,421 | 792 | 1.71 | 1.31 | 0.63 |
+| SciDocs (25,657) | 512 | 242 | 11,732 | 693 | 2.63 | 1.10 | 0.56 |
+| SciFact (5,183) | 300 | 328 | 19,951 | 1,753 | 1.48 | 0.87 | 0.53 |
+| TREC-COVID (171,332) | 50 | 82 | 2,389 | 129 | 11.07 | 2.39 | 0.73 |
+| Webis-Touché 2020 (382,545) | 49 | 96 | 6,306 | 292 | 7.62 | 3.83 | 0.89 |
+| LoTTE Lifestyle dev (268,893) | 417 | 17 | 2,100 | 472 | 13.04 | 3.74 | 0.87 |
 
-| Dataset (Size) | Peak fast-plaid (GB) | Peak xtr-warp-rs (GB) |
-|----------------|----------------------|-----------------------|
-| arguana (8,674) | 8.43 | 2.79 (-66.91%) |
-| fiqa (57,638) | 9.08 | 3.54 (-61.07%) |
-| nfcorpus (3,633) | 10.05 | 1.83 (-81.78%) |
-| quora (522,931) | 7.76 | 6.52 (-15.99%) |
-| scidocs (25,657) | 9.70 | 3.70 (-61.85%) |
-| scifact (5,183) | 9.91 | 2.48 (-74.99%) |
-| trec-covid (171,332) | 14.57 | 6.95 (-52.27%) |
-| webis-touche2020 (382,545) | 25.34 | 8.78 (-65.36%) |
-
-### Sharded Index (RAM + VRAM as unified memory)
-
-When the index is too large for the available VRAM — or when you want to free up GPU memory for other workloads — xtr-warp-rs can shard it between RAM and GPU memory, treating both as a single unified pool. The split is configured at load time via the `device` argument to `load()`, which accepts three forms:
-
-- `str` — a single device (e.g. `"cuda"`, `"cpu"`, or `"auto"`). No sharding.
-- `list[str]` — a list of devices (e.g. `["cuda:0", "cpu"]`). Ratios are auto-computed to fill accelerator VRAM first and place the remainder on CPU.
-- `dict[str, float]` — explicit ratios per device (e.g. `{"cuda": 0.1, "cpu": 0.9}` keeps 10% of the work on GPU and 90% on CPU).
-
-You can also call `recommend_device_map(devices)` to get a suggested ratio dict based on available memory, or `estimate_index_memory()` to inspect per-component byte sizes before deciding on a split.
-
-Automatic placement budgets whole posting lists and search workspace for
-each CUDA device. The workspace estimate uses two batches of sixteen
-64-token queries with four probes per token. Actual search memory varies
-with the request and its selected posting lists.
-
-Large CUDA posting arrays upload in 16 MiB host blocks during load.
-
-CUDA search treats the requested batch size as an upper bound and sizes
-[retrieval scratch](#cuda-search-workspace) against available VRAM.
-
-The table below compares pure CUDA against a 10/90 GPU/CPU shard. Sharded mode trades roughly **40% of CUDA's QPS** for a substantial cut in peak GPU memory — and is still **8-23× faster than fast-plaid CUDA** on every dataset.
-
-| Dataset (Size) | Peak GPU CUDA (GB) | Peak GPU Sharded (GB) | QPS CUDA | QPS Sharded |
-|----------------|--------------------|-----------------------|----------|-------------|
-| arguana (8,674) | 6.28 | 5.68 (-10%) | 2706.59 | 1341.49 |
-| fiqa (57,638) | 3.72 | 2.73 (-27%) | 2423.17 | 1334.50 |
-| nfcorpus (3,633) | 0.85 | 0.46 (-46%) | 3208.68 | 1732.16 |
-| quora (522,931) | 18.54 | 16.38 (-12%) | 2404.28 | 1155.82 |
-| scidocs (25,657) | 7.13 | 6.06 (-15%) | 1830.73 | 1117.98 |
-| scifact (5,183) | 1.42 | 1.04 (-27%) | 3063.71 | 1666.75 |
-| trec-covid (171,332) | 6.74 | 1.38 (-80%) | 340.14 | 254.14 |
-| webis-touche2020 (382,545) | 5.78 | 0.86 (-85%) | 741.70 | 615.12 |
-
-### Streamed Indexing
-
-To showcase the benefits and tradeoffs of the stream mode during index creation I ran a benchmark using the `webis-touche2020` dataset (~380K documents). The objective was to split the dataset embeddings into multiple files, achieving a fixed number of documents per file, with a hard cap on 25k documents per file:
-- 128k documents per file, 2 splits
-- 64k documents per file, 4 splits
-- 32k documents per file, 8 splits
-- 25k documents per file, 16 splits
-
-<p align="center">
-  <img src="assets/memory_benchmark.png" alt="Memory Benchmark" width="1200">
-</p>
-
-The experiment results demonstrate a **20-25%** speed decrease that stays constant across all split sizes, but a memory usage that decreases the more splits we have, ranging from **38%** savings on the least aggresive split (only 2) to **66%** on the most aggressive one (16 splits).
-
-&nbsp;
-
-> [!NOTE]  
-> These benchmarks were run on an NVIDIA 5090 with an AMD Ryzen 9950 CPU and using `float32` memory mapped tensors
-
-### Reproducibility
-
-Check the [docs](benchmark/README.md) on how to run the benchmark scripts in order to reproduce the results.
+These comparisons use each engine's search settings and independently built
+indexes. Retrieval quality varies by workload. For example, on LoTTE
+Lifestyle the XTR-WARP CUDA run scored 0.463 nDCG@10 and FastPlaid scored
+0.516. The report includes all quality metrics, the bounded single-thread
+sample, tail latency, and forced low-VRAM results.
+[Benchmark report](benchmark/baselines/pre-release-ee01b1e.md)
 
 ## Usage
 
@@ -408,6 +334,22 @@ device                    "auto"         Where to load the index. Accepts a sing
 dtype                     np.float32  Query precision. The native search engines store centroid scores in FP32.
 mmap                      True           Whether or not to load the large tensors ("codes" and "residuals") using memory mapping. Applied to CPU shards only when sharding is enabled
 ```
+
+### Device placement
+
+Pass a single device to `load()` for CPU or single-GPU search. Pass a list of
+devices for automatic sharding based on available memory, or give each device
+a share explicitly.
+
+```python
+idx.load({"cuda:0": 0.1, "cpu": 0.9})
+```
+
+The shares apply to posting rows and are rounded to whole posting lists.
+Use `recommend_device_map(devices)` to propose a placement and
+`estimate_index_memory()` to inspect estimated resident memory.
+[CUDA workspace sizing](#cuda-search-workspace) describes how search uses
+the free VRAM after loading.
 
 ### Index Mutability
 

@@ -2,6 +2,16 @@
 
 ## Quick Start
 
+For an installed-wheel search comparison, use [release_search.py](release_search.py)
+with saved indexes and query embeddings. It uses `psutil` for RSS and
+`nvidia-ml-py` for GPU memory. The [pre-release report](baselines/pre-release-ee01b1e.md)
+records the sample sizes, settings, and measurements for nine datasets.
+
+```bash
+python benchmark/release_search.py quora .indices/quora /tmp/quora-cuda.json \
+  --device cuda:0 --queries 512 --quality
+```
+
 Use an environment with the local XTR-WARP CPU or CUDA extension installed, plus
 `psutil`, `pyyaml` and `ranx`. Query caches are NumPy arrays at
 `embeddings/<dataset>/queries_embeddings_<dataset>.npy`. Document embeddings
@@ -183,15 +193,15 @@ Results are saved as JSON files in `experiments/results/` with the naming conven
 
 The benchmark system caches document and query embeddings to speed up repeated experiments:
 - Embeddings are stored in the `embeddings/` directory
-- Files are named: `{documents|queries}_embeddings_{dataset_name}.pt`
-- Delete these files to force re-computation of embeddings
+- Query caches use `queries_embeddings_{dataset_name}.npy`.
+- Document chunks use `documents_embeddings_{dataset_name}_{chunk}.npy` and a matching `.doclens.npy` sidecar.
 
 ## Memory Monitoring
 
 The benchmark automatically tracks memory usage:
 - CPU memory via `psutil`
 - The implementation of the cpu memory monitor (RAM) is not very accurate, do not rely too much on it.
-- GPU memory via `torch.cuda` (when using CUDA)
+- GPU memory via sampled CUDA driver free memory in the YAML runner
 - Memory is measured before and after indexing/search phases
 - Peak memory usage is recorded for GPU operations
 
