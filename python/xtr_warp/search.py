@@ -1,167 +1,75 @@
-"""Public ``XTRWarp`` class: orchestrates index creation, mutation, loading,
-and search.
-
-Internals are split across:
-
-- :mod:`xtr_warp.embedding_source` — passage embedding sources (memory / disk)
-- :mod:`xtr_warp.kmeans` — centroid k-means
-- :mod:`xtr_warp.hyperparams` — automatic search hyperparameter tuning
-- :mod:`xtr_warp.device_planner` — VRAM-aware shard ratios
-- :mod:`xtr_warp.index_maintenance` — centroid expansion and threshold recalibration
-"""
+"""Build, load, and search XTR-WARP indexes with the native backends."""
 
 from __future__ import annotations
 
-import glob
 import hashlib
 import json
 import logging
+import math
 import os
+import shutil
 from contextlib import contextmanager
+from numbers import Integral
 from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING
 
 import numpy as np
-import torch
 
 from . import xtr_warp_rs
 from .device_planner import compute_device_ratios, warn_on_vram_overflow
+from .embedding_input import as_float_array, embedding_path, is_cuda_dlpack, query_batch
 from .filtering import MetadataStore
 from .hyperparams import optimize as _optimize_hyperparams
-from .index_maintenance import maybe_expand_centroids, recalibrate_threshold
-from .kmeans import compute_kmeans
 
-logging.basicConfig(level=logging.WARNING)
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 logger = logging.getLogger(__name__)
 
 
-class TorchWithCudaNotFoundError(Exception):
-    """Exception raised when PyTorch with CUDA support is not found."""
+def _cuda_available() -> bool:
+    try:
+        return xtr_warp_rs.cuda_device_count() > 0
+    except RuntimeError:
+        return False
 
 
-def _load_torch_path(device: str) -> str:
-    """Find the path to the shared library for PyTorch with CUDA."""
-    search_paths = [
-        os.path.join(os.path.dirname(torch.__file__), "lib", f"libtorch_{device}.so"),
-        os.path.join(os.path.dirname(torch.__file__), "**", f"libtorch_{device}.so"),
-        os.path.join(os.path.dirname(torch.__file__), "lib", "libtorch_cuda.so"),
-        os.path.join(os.path.dirname(torch.__file__), "**", "libtorch_cuda.dylib"),
-        os.path.join(os.path.dirname(torch.__file__), "lib", "libtorch_cpu.so"),
-        os.path.join(os.path.dirname(torch.__file__), "**", "libtorch.so"),
-        os.path.join(os.path.dirname(torch.__file__), "**", "libtorch.dylib"),
-        os.path.join(os.path.dirname(torch.__file__), "lib", f"torch_{device}.dll"),
-        os.path.join(os.path.dirname(torch.__file__), "lib", "torch.dll"),
-        os.path.join(os.path.dirname(torch.__file__), "lib", f"c10_{device}.dll"),
-        os.path.join(os.path.dirname(torch.__file__), "lib", "c10.dll"),
-        os.path.join(os.path.dirname(torch.__file__), "**", f"torch_{device}.dll"),
-        os.path.join(os.path.dirname(torch.__file__), "**", "torch.dll"),
-    ]
-
-    for path_pattern in search_paths:
-        found_libs = glob.glob(path_pattern, recursive=True)
-        if found_libs:
-            return found_libs[0]
-
-    error = """
-    Could not find torch binary.
-    Please ensure PyTorch is installed.
-    """
-    raise TorchWithCudaNotFoundError(error) from IndexError
-
-
-def search_on_device(
-    search_config,
-    queries_embeddings: torch.Tensor,
-    loaded_index,
-    torch_path: str,
-    subsets: list[list[int]] | None = None,
-    show_progress: bool = True,
-) -> list[list[tuple[int, float]]]:
-    """Perform a search on a loaded index."""
-    scores = loaded_index.search(
-        torch_path=torch_path,
-        queries_embeddings=queries_embeddings,
-        search_config=search_config,
-        subsets=subsets,
-        show_progress=show_progress,
-    )
-
-    return [
-        [
-            (passage_id, score)
-            for score, passage_id in zip(score.scores, score.passage_ids)
-        ]
-        for score in scores
-    ]
+def _device_name(device: str) -> str:
+    name = str(device).lower()
+    if name == "auto":
+        return "cuda:0" if _cuda_available() else "cpu"
+    if name == "cpu":
+        return name
+    if name == "cuda":
+        return "cuda:0"
+    if name.startswith("cuda:") and name[5:].isascii() and name[5:].isdigit():
+        return f"cuda:{int(name[5:])}"
+    raise ValueError(f"Unsupported device {device!r}")
 
 
 class XTRWarp:
-    """A class for creating and searching a XTRWarp index.
+    """Create, mutate, and search a persistent XTR-WARP index."""
 
-    Args:
-    ----
-    index:
-        Path to the directory where the index is stored or will be stored.
-
-    """
-
-    def __init__(
-        self,
-        index: str,
-        device: str | None = None,
-    ) -> None:
+    def __init__(self, index: str, device: str | None = None) -> None:
+        self.index = os.fspath(index)
+        self.device = device
+        self.devices: list[str] | None = None
+        self.dtype = None
         self._searcher = None
-        self.index: str = index
-        self.devices: list | None = None
-        self.dtype: torch.dtype | None = None
-        self._torch_initialized: dict[str, str] = {}
         self._metadata: dict | None = None
-        self.device: str | None = device
-        self._mmap: bool = True
         self._metadata_store: MetadataStore | None = None
         self._device_arg: str | list[str] | dict[str, float] | None = None
-
-    def _ensure_torch_initialized(self, device: str) -> str:
-        """Initialize torch once per device type."""
-        device_type = device.split(":")[0]  # 'cuda:0' -> 'cuda'
-        if device_type not in self._torch_initialized:
-            torch_path = _load_torch_path(device=device_type)
-            xtr_warp_rs.initialize_torch(torch_path)
-            self._torch_initialized[device_type] = torch_path
-        return self._torch_initialized[device_type]
+        self._mmap = True
 
     def free(self) -> None:
-        """Free the loaded index from memory."""
-        if self._searcher is not None:
-            self._searcher.free()
-            self._searcher = None
+        """Release the loaded index and its metadata connection."""
+        self._searcher = None
         if self._metadata_store is not None:
             self._metadata_store.close()
             self._metadata_store = None
 
-    def _reload_if_loaded(self) -> None:
-        """Free and re-load the index using the same parameters as the last ``load()`` call."""
-        if self._searcher is None:
-            return
-        if self._device_arg is None:
-            return
-        self.free()
-        self._metadata = None
-        self.load(device=self._device_arg, dtype=self.dtype, mmap=self._mmap)
-
-    def __del__(self):
-        """Destructor."""
-        self.free()
-
     @contextmanager
     def _with_reload(self, *, reload: bool = True) -> Iterator[None]:
-        """Free the index for the body of the with-block, optionally re-loading after.
-
-        Used by ``add`` / ``update`` / ``compact`` to mutate the on-disk
-        index while no searcher is holding it open. ``self._metadata`` is
-        invalidated unconditionally — the on-disk metadata may have changed
-        regardless of whether the index gets reloaded.
-        """
         was_loaded = self._searcher is not None
         if was_loaded:
             self.free()
@@ -170,15 +78,11 @@ class XTRWarp:
         finally:
             self._metadata = None
             if reload and was_loaded:
-                self.load(
-                    device=self._device_arg or self.devices,
-                    dtype=self.dtype,
-                    mmap=self._mmap,
-                )
+                self.load(device=self._device_arg, dtype=self.dtype, mmap=self._mmap)
 
     def create(  # noqa: PLR0913
         self,
-        embeddings_source: list[torch.Tensor] | torch.Tensor | str | Path,
+        embeddings_source: list | np.ndarray | str | Path,
         device: str,
         kmeans_niters: int = 4,
         max_points_per_centroid: int = 256,
@@ -198,212 +102,131 @@ class XTRWarp:
         codec_sample_max_tokens: int = 1_000_000,
         resume: bool = False,
     ) -> "XTRWarp":
-        """Create and saves the XTRWarp index.
+        """Train a codebook and encode a NumPy, DLPack, or NPY input.
 
-        Args:
-        ----
-        embeddings_source:
-            A list of document embeddings or the path to a folder where the embeddings
-            are stored. The stored embeddings must be in `.npy` format,
-            in a 2D tensor `[total_len, dim]` with a matching `.doclens.npy` sidecar.
-        device:
-            The device to use for the indexing (eg. cpu, cuda, mps, etc.)
-        kmeans_niters:
-            Number of iterations for the K-means algorithm.
-        max_points_per_centroid:
-            The maximum number of points per centroid for K-means.
-        nbits:
-            Number of bits to use for quantization (default is 4).
-        n_samples_kmeans:
-            Number of samples to use for K-means. If None, it will be calculated based
-            on the number of documents.
-        seed:
-            Optional seed for the random number generator used in index creation.
-        use_triton_kmeans:
-            Whether to use the Triton-based K-means implementation. If None, it will be
-            set to True if the device is not "cpu".
-        num_partitions:
-            Explicit centroid/codebook count. If omitted, the corpus-size heuristic
-            is used. This value must not exceed the sampled token count.
-        kmeans_sample_max_bytes:
-            Maximum bytes occupied by the float32 K-means sample. Defaults to 2 GiB;
-            set to None to disable the guard.
-        kmeans_data_chunk_size:
-            Maximum training points in a K-means distance tile.
-        kmeans_centroid_chunk_size:
-            Maximum centroids in a K-means distance tile.
-        indexing_chunk_size:
-            Maximum documents retained in memory while encoding one index chunk.
-        compression_batch_size:
-            Maximum token embeddings compressed at once on the selected device.
-        codec_sample_max_tokens:
-            Maximum token embeddings retained while training residual quantization.
-        resume:
-            Preserve and reuse a contiguous prefix of completed compression chunks.
-
+        A durable NPY source can resume after interruption. Disk embeddings use
+        token rows in a two-dimensional array with a matching doclens sidecar.
+        ``device`` selects the clustering backend. The legacy
+        ``use_triton_kmeans`` argument is accepted for compatibility.
         """
-        self.device = device
-        torch_path = self._ensure_torch_initialized(device)
-
-        embeddings_path = None
-        documents_embeddings = None
-
-        if isinstance(embeddings_source, (list, torch.Tensor)):
-            if isinstance(embeddings_source, torch.Tensor):
-                documents_embeddings = [
-                    embeddings_source[i] for i in range(embeddings_source.shape[0])
-                ]
-            elif isinstance(embeddings_source, list):
-                documents_embeddings = embeddings_source
-
-            documents_embeddings = [
-                embedding.squeeze(0) if embedding.dim() == 3 else embedding
-                for embedding in documents_embeddings
-            ]
-        else:
-            embeddings_path = Path(embeddings_source)
-
-        if resume and embeddings_path is None:
-            error = "resume=True requires a durable disk embedding source"
-            raise ValueError(error)
-        source_description = (
-            self._disk_source_signature(embeddings_path)
-            if embeddings_path
-            else {"kind": "in-memory", "documents": len(documents_embeddings or [])}
+        device = _device_name(device)
+        source_signature = self._build_source_signature(
+            embeddings_source, resume=resume
         )
-        build_configuration = {
-            "source": source_description,
-            "device": device,
-            "nbits": nbits,
-            "seed": seed,
-            "kmeans_niters": kmeans_niters,
-            "max_points_per_centroid": max_points_per_centroid,
-            "n_samples_kmeans": n_samples_kmeans,
-            "use_triton_kmeans": use_triton_kmeans,
-            "num_partitions": num_partitions,
-            "kmeans_sample_max_bytes": kmeans_sample_max_bytes,
-            "kmeans_data_chunk_size": kmeans_data_chunk_size,
-            "kmeans_centroid_chunk_size": kmeans_centroid_chunk_size,
-            "indexing_chunk_size": indexing_chunk_size,
-            "compression_batch_size": compression_batch_size,
-            "codec_sample_max_tokens": codec_sample_max_tokens,
-        }
-        self._validate_resume_configuration(build_configuration, resume=resume)
-        self._prepare_index_directory(index_path=self.index, resume=resume)
-        self._write_build_state("clustering", configuration=build_configuration)
-
-        try:
-            centroids_path = Path(self.index) / "centroids.npy"
-            if resume and centroids_path.is_file():
-                centroids = torch.from_numpy(np.load(centroids_path)).to(
-                    device=device, dtype=torch.float32
-                )
-                dim = int(centroids.shape[1])
-                if num_partitions is not None and len(centroids) != num_partitions:
-                    error = (
-                        f"Resume checkpoint has {len(centroids):,} centroids, "
-                        f"not the requested {num_partitions:,}"
+        self.free()
+        self.device = device
+        self._metadata = None
+        options = dict(
+            device=device,
+            nbits=nbits,
+            seed=seed,
+            num_partitions=num_partitions,
+            n_samples_kmeans=n_samples_kmeans,
+            kmeans_niters=kmeans_niters,
+            max_points_per_centroid=max_points_per_centroid,
+            kmeans_sample_max_bytes=(
+                kmeans_sample_max_bytes
+                if kmeans_sample_max_bytes is not None
+                else (1 << (np.dtype(np.uintp).itemsize * 8)) - 1
+            ),
+            kmeans_data_chunk_size=kmeans_data_chunk_size,
+            kmeans_centroid_chunk_size=kmeans_centroid_chunk_size,
+            codec_sample_max_tokens=codec_sample_max_tokens,
+            num_threads=sample_workers or 1,
+            indexing_chunk_size=indexing_chunk_size,
+            compression_batch_size=compression_batch_size,
+            cuda_kmeans=bool(use_triton_kmeans and device.startswith("cuda")),
+        )
+        with embedding_path(embeddings_source, indexing_chunk_size) as source:
+            if source is None:
+                raise ValueError("No embeddings provided")
+            config = {"source": source_signature, "options": options}
+            if metadata is not None and len(metadata) != xtr_warp_rs.embedding_count(
+                source
+            ):
+                raise ValueError("Expected one metadata row per document")
+            self._prepare_index_directory(self.index, resume=resume)
+            path = Path(self.index)
+            state_path = path / "build_state.json"
+            published = False
+            if resume and state_path.is_file():
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                if state["stage"] == "complete":
+                    raise ValueError(
+                        "This index finished building. Restart with resume=False."
                     )
-                    raise ValueError(error)
-                logger.warning(
-                    "Resuming with %s saved centroids from %s",
-                    f"{len(centroids):,}",
-                    centroids_path,
-                )
-            else:
-                centroids, dim = compute_kmeans(
-                    embeddings_source=embeddings_path or documents_embeddings,
-                    kmeans_niters=kmeans_niters,
-                    device=device,
-                    max_points_per_centroid=max_points_per_centroid,
-                    n_samples_kmeans=n_samples_kmeans,
-                    seed=seed,
-                    use_triton_kmeans=use_triton_kmeans,
-                    sample_workers=sample_workers,
-                    num_partitions_override=num_partitions,
-                    kmeans_sample_max_bytes=kmeans_sample_max_bytes,
-                    kmeans_data_chunk_size=kmeans_data_chunk_size,
-                    kmeans_centroid_chunk_size=kmeans_centroid_chunk_size,
-                )
+                if state.get("configuration") != config:
+                    raise ValueError(
+                        "Resume configuration differs from the checkpoint."
+                    )
+                published = (path / "metadata.json").is_file() and not (
+                    path / ".native-build"
+                ).exists()
 
-            self._write_build_state("encoding", configuration=build_configuration)
-            xtr_warp_rs.create(
-                index=self.index,
-                torch_path=torch_path,
-                device=device,
-                nbits=nbits,
-                centroids=centroids,
-                embeddings=documents_embeddings or str(embeddings_path),
-                embedding_dim=dim,
-                seed=seed,
-                indexing_chunk_size=indexing_chunk_size,
-                compression_batch_size=compression_batch_size,
-                codec_sample_max_tokens=codec_sample_max_tokens,
-                resume=resume,
-                show_progress=show_progress,
-            )
-
-            self._write_build_state("metadata", configuration=build_configuration)
-            if metadata is not None:
-                store = MetadataStore(self.index)
-                store.create(metadata, start_pid=0)
-                store.close()
-        except BaseException as error:
-            self._write_build_state(
-                "failed", configuration=build_configuration, error=repr(error)
-            )
-            raise
-
-        self._write_build_state("complete", configuration=build_configuration)
-
+            stage = "metadata" if published else "encoding"
+            self._write_build_state(stage, config)
+            try:
+                if published:
+                    xtr_warp_rs.estimate_index_memory(path)
+                else:
+                    xtr_warp_rs.build_index(source, path, resume=resume, **options)
+                    stage = "metadata"
+                    self._write_build_state(stage, config)
+                if metadata is not None:
+                    store = MetadataStore(self.index)
+                    try:
+                        store.create(metadata, start_pid=0)
+                    finally:
+                        store.close()
+            except BaseException as error:
+                self._write_build_state(stage, config, error=repr(error))
+                raise
+            self._write_build_state("complete", config)
         return self
 
+    def _build_source_signature(
+        self, embeddings_source, *, resume: bool
+    ) -> dict | None:
+        if not isinstance(embeddings_source, (str, os.PathLike)):
+            if resume:
+                message = "resume=True requires a durable disk embedding source"
+                raise ValueError(message)
+            return None
+
+        # A fresh build clears the index directory, including NPY payloads.
+        # Check both the source path and its target before touching the index.
+        source = Path(embeddings_source)
+        root = Path(self.index).resolve()
+        resolved = source.resolve()
+        if source.parent.resolve() == root or resolved.is_relative_to(root):
+            message = "Store embedding files outside the output index directory"
+            raise ValueError(message)
+        return self._disk_source_signature(source)
+
     @staticmethod
-    def _prepare_index_directory(index_path: str, *, resume: bool = False) -> None:
-        """Prepare the index directory by cleaning or creating it."""
-        if resume and os.path.isdir(index_path):
-            # Keep the chunk checkpoints, but drop anything that is rebuilt
-            # by finalization or that only a finished index can own.
-            for pattern in (
-                "*.compacted.npy",
-                "deleted_pids.npy",
-                "metadata.json",
-                ".compact-part-*.tmp",
-                "*.duckdb*",
-            ):
-                for stale in glob.glob(os.path.join(index_path, pattern)):
-                    try:
-                        os.remove(stale)
-                    except OSError:
-                        pass
+    def _prepare_index_directory(index_path: str, *, resume: bool) -> None:
+        path = Path(index_path)
+        path.mkdir(parents=True, exist_ok=True)
+        xtr_warp_rs.recover_compaction(path)
+        if resume:
             return
-        if os.path.exists(index_path) and os.path.isdir(index_path):
-            for pattern in ("*.json", "*.npy", "*.pt", "*.duckdb*"):
-                for stale in glob.glob(os.path.join(index_path, pattern)):
-                    try:
-                        os.remove(stale)
-                    except OSError:
-                        pass
-        elif not os.path.exists(index_path):
-            os.makedirs(index_path)
+        checkpoint = path / ".native-build"
+        if checkpoint.is_dir():
+            shutil.rmtree(checkpoint)
+        for pattern in ("*.json", "*.npy", "*.duckdb*"):
+            for stale in path.glob(pattern):
+                stale.unlink()
 
     def _write_build_state(
-        self,
-        stage: str,
-        *,
-        configuration: dict,
-        error: str | None = None,
+        self, stage: str, configuration: dict, *, error: str | None = None
     ) -> None:
-        """Atomically persist the latest durable index-build stage."""
-        state_path = Path(self.index) / "build_state.json"
-        temporary_path = state_path.with_suffix(".json.tmp")
+        path = Path(self.index, "build_state.json")
+        temporary = path.with_suffix(".json.tmp")
         state = {"stage": stage, "configuration": configuration}
         if error is not None:
             state["error"] = error
-        temporary_path.write_text(
-            json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        temporary_path.replace(state_path)
+        temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
 
     @staticmethod
     def _disk_source_signature(path: Path) -> dict:
@@ -440,35 +263,6 @@ class XTRWarp:
             "metadata_sha256": digest.hexdigest(),
         }
 
-    def _validate_resume_configuration(
-        self, configuration: dict, *, resume: bool
-    ) -> None:
-        if not resume:
-            return
-        state_path = Path(self.index) / "build_state.json"
-        if not state_path.is_file():
-            has_chunks = any(Path(self.index).glob("*.metadata.json"))
-            if has_chunks:
-                error = (
-                    "Cannot safely resume chunks created without build_state.json; "
-                    "restart with resume=False"
-                )
-                raise ValueError(error)
-            return
-        previous = json.loads(state_path.read_text(encoding="utf-8"))
-        if previous.get("stage") == "complete":
-            error = (
-                "This index finished building; resume=True would rebuild it on "
-                "top of a finished index. Restart with resume=False."
-            )
-            raise ValueError(error)
-        if previous.get("configuration") != configuration:
-            error = (
-                "Resume configuration differs from the checkpoint. Restart with "
-                "resume=False or use the original build parameters."
-            )
-            raise ValueError(error)
-
     def delete(
         self,
         passage_ids: list[int],
@@ -490,12 +284,18 @@ class XTRWarp:
             (default 0.2 = 20%). If set to None the compaction does not run
 
         """
-        xtr_warp_rs.delete(self.index, passage_ids)
+        xtr_warp_rs.delete_passages(self.index, passage_ids)
         if self._searcher is not None:
             self._searcher.update_tombstones(passage_ids)
 
         if self._metadata_store is not None:
             self._metadata_store.delete(passage_ids)
+        elif Path(self.index, "metadata.duckdb").is_file():
+            store = MetadataStore(self.index)
+            try:
+                store.delete(passage_ids)
+            finally:
+                store.close()
 
         if compact_threshold is not None:
             meta = self._load_metadata()
@@ -518,7 +318,7 @@ class XTRWarp:
 
     def add(
         self,
-        embeddings_source: list[torch.Tensor] | torch.Tensor | str | Path,
+        embeddings_source: list | np.ndarray | str | Path,
         reload: bool = True,
         min_outliers: int = 50,
         max_growth_rate: float = 0.1,
@@ -526,102 +326,54 @@ class XTRWarp:
         metadata: list[dict] | None = None,
         show_progress: bool = True,
     ) -> list[int]:
-        """Add new passages. Encodes new documents and recompacts the index.
+        """Append passages and return their newly allocated stable IDs.
 
-        Args:
-        ----
-        embeddings_source:
-            New document embeddings (same formats as ``create``).
-        reload:
-            If True (default) and the index was loaded, automatically
-            free and re-load so searches reflect the new data.
-            Set to False when batching several mutations before a
-            manual ``load()`` call.
-        min_outliers:
-            Minimum number of outliers to cause centroid expansion
-        max_growth_rate:
-            Ratio of the maximum number of centroids relative to the index
-            size that will be added
-        max_points_per_centroid:
-            The number of points per centroid to use
-
-        Returns:
-        -------
-        List of newly assigned passage IDs.
-
+        For in-memory inputs, sufficiently many outliers can grow the codebook
+        within the configured growth rate. Disk inputs use the existing codebook.
         """
-        device = self._resolve_device(None)
-        torch_path = self._ensure_torch_initialized(device)
-        embeddings = self._prepare_embeddings(embeddings_source)
-
-        with self._with_reload(reload=reload):
-            result = xtr_warp_rs.add(
-                index=self.index,
-                torch_path=torch_path,
-                device=device,
-                embeddings=embeddings,
-                show_progress=show_progress,
-            )
-            new_ids = result["new_passage_ids"]
-
-            # Centroid expansion: detect outliers and grow the codebook.
-            maybe_expand_centroids(
-                index=self.index,
-                residual_norms=result["residual_norms"],
-                embeddings_source=embeddings_source,
-                device=device,
-                metadata=self._load_metadata(),
-                min_outliers=min_outliers,
-                max_growth_rate=max_growth_rate,
-                max_points_per_centroid=max_points_per_centroid,
-            )
-
-            # Recalibrate the outlier threshold so it reflects the proper
-            # data distribution.
-            recalibrate_threshold(
-                index=self.index,
-                residual_norms=result["residual_norms"],
-                metadata=self._load_metadata(),
-            )
-
-            if metadata is not None:
-                store = MetadataStore(self.index)
-                store.add(metadata, start_pid=new_ids[0])
-                store.close()
-
+        with embedding_path(embeddings_source) as source:
+            if source is None:
+                return []
+            device = self._resolve_device(None)
+            if metadata is not None and len(metadata) != xtr_warp_rs.embedding_count(
+                source
+            ):
+                raise ValueError("Expected one metadata row per document")
+            with self._with_reload(reload=reload):
+                growth = (
+                    None
+                    if isinstance(embeddings_source, (str, os.PathLike))
+                    else (min_outliers, max_growth_rate, max_points_per_centroid)
+                )
+                new_ids = xtr_warp_rs.add_from_npy(
+                    source, self.index, device=device, growth=growth
+                )
+                if metadata is not None and new_ids:
+                    store = MetadataStore(self.index)
+                    try:
+                        store.add(metadata, start_pid=new_ids[0])
+                    finally:
+                        store.close()
         return new_ids
 
     def update(
         self,
         passage_ids: list[int],
-        embeddings_source: list[torch.Tensor] | torch.Tensor | str | Path,
+        embeddings_source: list | np.ndarray | str | Path,
         reload: bool = True,
         show_progress: bool = True,
     ) -> "XTRWarp":
-        """Update passages in-place: new embeddings, same IDs.
-
-        Args:
-        ----
-        passage_ids:
-            IDs of passages to update.
-        embeddings_source:
-            Replacement embeddings (one per passage ID).
-        reload:
-            If True (default), automatically re-load after mutation.
-
-        """
-        device = self._resolve_device(None)
-        torch_path = self._ensure_torch_initialized(device)
-        embeddings = self._prepare_embeddings(embeddings_source)
-        with self._with_reload(reload=reload):
-            xtr_warp_rs.update(
-                index=self.index,
-                torch_path=torch_path,
-                device=device,
-                passage_ids=passage_ids,
-                embeddings=embeddings,
-                show_progress=show_progress,
-            )
+        """Replace the embeddings for existing passage IDs."""
+        with embedding_path(embeddings_source) as source:
+            if source is None:
+                if passage_ids:
+                    raise ValueError("Expected one document per passage ID")
+                return self
+            device = self._resolve_device(None)
+            with self._with_reload(reload=reload):
+                xtr_warp_rs.update_from_npy(
+                    source, self.index, passage_ids, device=device
+                )
         return self
 
     def compact(self, reload: bool = True, show_progress: bool = True) -> "XTRWarp":
@@ -635,9 +387,6 @@ class XTRWarp:
             If True (default), automatically re-load after mutation.
 
         """
-        device = self._resolve_device(None)
-        torch_path = self._ensure_torch_initialized(device)
-
         with self._with_reload(reload=reload):
             # Read tombstones before compact (it clears the tombstone file).
             metadata_db = os.path.join(self.index, "metadata.duckdb")
@@ -646,12 +395,8 @@ class XTRWarp:
             if os.path.exists(metadata_db) and os.path.exists(deleted_path):
                 tombstones = np.load(deleted_path).tolist()
 
-            xtr_warp_rs.compact(
-                index=self.index,
-                torch_path=torch_path,
-                device=device,
-                show_progress=show_progress,
-            )
+            device = "cpu" if self.device is None else _device_name(self.device)
+            xtr_warp_rs.compact_index(self.index, device=device)
 
             # Delete metadata after successful compact.
             if tombstones:
@@ -664,23 +409,12 @@ class XTRWarp:
     def _resolve_device(self, device: str | None) -> str:
         """Return *device* if given, otherwise fall back to ``self.device``."""
         if device is not None:
-            return device
+            return _device_name(device)
         if self.device is not None:
-            return self.device
+            return _device_name(self.device)
         raise ValueError(
             "No device specified. Pass device= or set it via __init__/load()."
         )
-
-    def _prepare_embeddings(
-        self,
-        embeddings_source: list[torch.Tensor] | torch.Tensor | str | Path,
-    ) -> list[torch.Tensor] | str:
-        """Normalise embeddings_source into the format expected by Rust."""
-        if isinstance(embeddings_source, torch.Tensor):
-            return [embeddings_source[i] for i in range(embeddings_source.shape[0])]
-        if isinstance(embeddings_source, list):
-            return [e.squeeze(0) if e.dim() == 3 else e for e in embeddings_source]
-        return str(embeddings_source)
 
     def _load_metadata(self) -> dict | None:
         """Load index metadata from disk if available."""
@@ -689,7 +423,7 @@ class XTRWarp:
 
         metadata_path = os.path.join(self.index, "metadata.json")
         try:
-            with open(metadata_path, "r") as f:
+            with open(metadata_path) as f:
                 self._metadata = json.load(f)
         except FileNotFoundError:
             logger.warning(
@@ -704,17 +438,15 @@ class XTRWarp:
 
     def _prepare_subsets(
         self,
-        queries_embeddings: torch.Tensor,
+        n_queries: int,
         subset: list[list[int]] | list[int],
     ) -> list[list[int]]:
         """Validate and normalize subsets for search."""
-        n_queries = queries_embeddings.shape[0]
-
         if len(subset) == 0:
             return [[]]
 
         # Shared subset: list[int] → wrap for broadcast.
-        if isinstance(subset[0], int):
+        if isinstance(subset[0], Integral):
             return [list(subset)]  # type: ignore[arg-type]
 
         # Per-query subsets: list[list[int]].
@@ -729,29 +461,14 @@ class XTRWarp:
     def load(
         self,
         device: str | list[str] | dict[str, float] = "auto",
-        dtype: torch.dtype = torch.float32,
+        dtype=np.float32,
         mmap: bool = True,
     ) -> "XTRWarp":
-        """Load an index to a specific device with the specified precision.
+        """Load a snapshot on a device or place whole posting lists across devices.
 
-        Args:
-        ----
-        device:
-            'auto', 'cpu', 'cuda', 'mps', or a list of devices, or a dict
-            mapping device strings to ratios (e.g. ``{"cuda:0": 0.6, "cpu": 0.4}``).
-
-            - ``str``: single device, same behavior as before.
-            - ``list[str]``: auto-compute ratios (fill accelerator VRAM first,
-              remainder on CPU). Enables index sharding.
-            - ``dict[str, float]``: explicit ratios for each device. Enables
-              index sharding across devices.
-        dtype:
-            valid torch dtype
-        mmap:
-            If True, memory-map the large index tensors (codes and residuals)
-            instead of loading them into memory. Applied to CPU shards only
-            when sharding is enabled.
-
+        A list of devices uses their available memory to choose a placement.
+        A dictionary specifies relative placement weights. CPU postings can
+        be memory-mapped with ``mmap=True``.
         """
         if self._searcher is not None:
             logger.warning(
@@ -759,111 +476,74 @@ class XTRWarp:
             )
             return self
 
-        if (
-            (isinstance(device, str) and device == "mps")
-            or (isinstance(device, list) and "mps" in device)
-            or (isinstance(device, dict) and "mps" in device)
-        ):
-            raise ValueError("MPS is not supported")
-
-        self._device_arg = device
-        self.dtype = dtype
-        self._mmap = mmap
-
-        _ = self._load_metadata()
-
-        # Explicit ratios.
         if isinstance(device, dict):
-            return self._load_sharded(device, mmap=True)
-
-        # Auto-compute ratios.
-        if isinstance(device, list):
-            ratios = compute_device_ratios(device, self.index)
-            return self._load_sharded(ratios, mmap=True)
-
-        # Single device.
-        if device == "auto":
-            device = (
-                "cuda"
-                if torch.cuda.is_available()
-                else "mps"
-                if torch.backends.mps.is_available()
-                else "cpu"
-            )
-
-        if mmap and device != "cpu":
-            logger.warning(
-                "mmap=True is only supported when device='cpu', disabling it"
-            )
-            mmap = False
-            self._mmap = mmap
-
-        return self._load_sharded({device: 1.0}, mmap=mmap)
-
-    def _load_sharded(
-        self,
-        ratios: dict[str, float],
-        mmap: bool = True,
-    ) -> "XTRWarp":
-        """Load the index, optionally sharded across multiple devices."""
+            ratios = {
+                _device_name(name): float(ratio) for name, ratio in device.items()
+            }
+            if len(ratios) != len(device):
+                raise ValueError("Duplicate physical devices in shard map")
+        elif isinstance(device, list):
+            ratios = self.recommend_device_map(device)
+        else:
+            ratios = {_device_name(device): 1.0}
+        if any(not math.isfinite(ratio) or ratio < 0 for ratio in ratios.values()):
+            raise ValueError("Device ratios must be finite and nonnegative")
         total = sum(ratios.values())
-        if total <= 0:
-            raise ValueError("Device ratios must sum to a positive number")
-        ratios = {d: r / total for d, r in ratios.items()}
-
-        warn_on_vram_overflow(ratios, self.index)
-
-        for dev in ratios:
-            _ = self._ensure_torch_initialized(dev)
-
-        device_ratios_list = list(ratios.items())
-        searcher = xtr_warp_rs.ShardedSearcher(self.index, device_ratios_list, mmap)
-        searcher.load()
-
+        if not math.isfinite(total) or total <= 0:
+            raise ValueError("Device ratios must sum to a finite positive number")
+        cuda_devices = [name for name in ratios if name.startswith("cuda:")]
+        precision = str(dtype).split(".")[-1]
+        if precision not in {"float32", "float16", "bfloat16", "float64"}:
+            precision = np.dtype(dtype).name
+        if precision not in {"float32", "float16", "bfloat16", "float64"}:
+            raise ValueError(f"Unsupported search dtype {dtype!r}")
+        if not cuda_devices:
+            searcher = xtr_warp_rs.CpuSearcher(self.index, mmap=mmap)
+            name = "cpu"
+        else:
+            if not hasattr(xtr_warp_rs, "CudaSearcher"):
+                raise RuntimeError("This build does not include CUDA support")
+            warn_on_vram_overflow(ratios, self.index)
+            if len(ratios) == 1:
+                searcher = xtr_warp_rs.CudaSearcher(
+                    self.index, int(cuda_devices[0][5:])
+                )
+            else:
+                searcher = xtr_warp_rs.CudaSearcher.sharded(
+                    self.index, list(ratios.items()), mmap=mmap
+                )
+            name = searcher.scoring_device
+        self._metadata = json.loads(searcher.metadata_json())
         self._searcher = searcher
-        self.devices = list(ratios.keys())
-        self.device = self.devices[0]
+        self._device_arg = device
+        self._mmap = mmap
+        self.dtype = dtype
+        self._precision = precision
+        self.devices = list(ratios)
+        self.device = name
 
-        metadata_db = os.path.join(self.index, "metadata.duckdb")
-        if os.path.exists(metadata_db):
+        if Path(self.index, "metadata.duckdb").is_file():
             self._metadata_store = MetadataStore(self.index)
-
         return self
 
     def estimate_index_memory(self) -> dict[str, int]:
-        """Estimate memory in bytes for each index component.
-
-        Returns a dict with keys: 'centroids', 'bucket_weights', 'pids',
-        'residuals', 'sizes_and_offsets', 'total'.
-        """
+        """Estimate resident memory per index component from the NPY headers."""
         return xtr_warp_rs.estimate_index_memory(self.index)
 
-    def recommend_device_map(
-        self,
-        devices: list[str],
-    ) -> dict[str, float]:
-        """Suggest a device map based on available memory.
-
-        Args:
-        ----
-        devices:
-            List of devices to consider (e.g. ``["cuda:0", "cpu"]``).
-
-        Returns:
-        -------
-        Dict mapping device → ratio.
-
-        """
-        return compute_device_ratios(devices, self.index)
+    def recommend_device_map(self, devices: list[str]) -> dict[str, float]:
+        """Suggest a device map for loading this index."""
+        return compute_device_ratios(
+            [_device_name(name) for name in devices], self.index
+        )
 
     def optimize_hyperparams(
-        self, top_k: int, queries_embeddings: torch.Tensor
+        self, top_k: int, queries_embeddings: np.ndarray
     ) -> tuple[int, int, float, int, int] | None:
-        """Optimize the search hyperparams based on search config and index density."""
+        """Choose search hyperparameters using index density and query length."""
         return _optimize_hyperparams(
-            metadata=self._metadata,
+            metadata=self._load_metadata(),
             top_k=top_k,
-            num_query_tokens=queries_embeddings.size(1),
+            num_query_tokens=queries_embeddings.shape[-2],
         )
 
     def filter(
@@ -898,7 +578,7 @@ class XTRWarp:
 
     def search(
         self,
-        queries_embeddings: torch.Tensor | list[torch.Tensor],
+        queries_embeddings: np.ndarray | list,
         top_k: int,
         num_threads: int | None = 1,
         bound: int | None = None,
@@ -910,141 +590,79 @@ class XTRWarp:
         subset: list[list[int]] | list[int] | None = None,
         cuda_streams: int | None = None,
         show_progress: bool = True,
+        *,
+        cuda_workspace_bytes: int | None = None,
     ) -> list[list[tuple[int, float]]]:
-        """Search the index for the given query embeddings.
+        """Search with a padded array or a list of variable-length queries.
 
-        Args:
-        ----
-        queries_embeddings:
-            Embeddings of the queries to search for.
-        top_k:
-            Number of top results to return.
-        num_threads:
-            Upper bound of threads to use for the search.
-            Used only if index is loaded in cpu. Defaults to 1.
-        bound:
-            The number of centroids to consider per query. Defaults to None.
-        nprobe:
-            Number of inverted file probes to use. Defaults to None.
-        t_prime:
-            Value to use for the t_prime policy. Defaults to None.
-        max_candidates:
-            Maximum number of candidates to consider before the final sort.
-        centroid_score_threshold:
-            Threshold for centroid scores, from 0 to 1. Defaults to None.
-        batch_size:
-            Batch size for the query matmul against the centroids. Defaults to 8192.
-        subset:
-            Passage IDs to restrict the search to. Can be:
-            - ``None``: no filtering (default).
-            - ``list[int]``: a single subset applied to every query.
-            - ``list[list[int]]``: per-query subsets whose length must equal
-              the number of queries.
-        cuda_streams:
-            Size of the per-device CUDA stream pool used by both the Pass
-            A3 merger fan-out and the Phase-2 decompress fan-out. ``None``
-            uses the built-in default (8). Set to 0 or 1 to disable
-            fan-out and run on the default stream. Ignored on CPU.
+        Native search accepts ``cuda_streams`` and ``show_progress`` for
+        compatibility and ignores both arguments.
 
+        CUDA search sizes its scratch against the currently available VRAM.
+        Set `cuda_workspace_bytes` to an optional per-device cap for
+        retrieval scratch. Smaller budgets may require rescanning postings
+        for separate passage ID ranges. Rankings and search parameters stay
+        the same. The loaded index and prepared query tensors are separate
+        from the scratch budget.
         """
-        if self._searcher is None or self.devices is None:
-            error = "Index not loaded, call load() first"
-            raise RuntimeError(error)
-
-        # Single-device CUDA uses rayon threads to fan per-query merger
-        # launches across a CUDA stream pool, so num_threads > 1 lifts
-        # throughput substantially. For single-query workloads it adds a
-        # small per-call overhead (thread-pool dispatch + BLAS guard).
-        if (
-            not getattr(self, "_warned_cuda_threads_latency", False)
-            and len(self.devices) == 1
-            and num_threads is not None
-            and num_threads > 1
-            and self.devices[0].startswith("cuda")
+        if self._searcher is None:
+            raise RuntimeError("Index not loaded, call load() first")
+        if cuda_workspace_bytes is not None and (
+            self.device == "cpu" or cuda_workspace_bytes <= 0
         ):
-            logger.warning(
-                f"num_threads={num_threads} on single-device cuda maximizes batch "
-                "throughput but adds ~0.3-0.4 ms overhead per search vs "
-                "num_threads=1; use num_threads=1 if you are optimizing for "
-                "latency serving"
-            )
-            self._warned_cuda_threads_latency = True
-
-        if isinstance(queries_embeddings, list):
-            queries_embeddings = torch.nn.utils.rnn.pad_sequence(
-                sequences=[
-                    embedding[0] if embedding.dim() == 3 else embedding
-                    for embedding in queries_embeddings
-                ],
-                batch_first=True,
-                padding_value=0.0,
-            )
-
-        if queries_embeddings.dim() == 2:
-            queries_embeddings = queries_embeddings.unsqueeze(0)
-        elif queries_embeddings.dim() != 3:
-            error = f"Expected 2D or 3D tensor, got {queries_embeddings.dim()}D tensor"
-            raise ValueError(error)
-
-        device = self.devices[0].split(":")[0]
-
-        if device != queries_embeddings.device.type:
-            queries_embeddings = queries_embeddings.to(device)
-
-        if self.dtype != queries_embeddings.dtype:
-            queries_embeddings = queries_embeddings.to(self.dtype)
-
-        if subset is not None:
-            subset = self._prepare_subsets(queries_embeddings, subset)
-
-        optimized = self.optimize_hyperparams(top_k, queries_embeddings)
-
-        if optimized is None:
-            err = "Index metadata could not be accessed"
-            raise RuntimeError(err)
-
-        if bound is None:
-            bound = optimized[0]
-        if nprobe is None:
-            nprobe = optimized[1]
-        if centroid_score_threshold is None:
-            centroid_score_threshold = optimized[2]
-        if max_candidates is None:
-            max_candidates = optimized[3]
-        if t_prime is None:
-            t_prime = optimized[4]
-
-        logger.debug(
-            "Search hyperparams - bound=%s nprobe=%s centroid_score_threshold=%s max_candidates=%s t_prime=%s",
-            bound,
-            nprobe,
-            centroid_score_threshold,
-            max_candidates,
-            t_prime,
+            message = "cuda_workspace_bytes requires a positive CUDA search budget"
+            raise ValueError(message)
+        round_half = self._precision == "float16"
+        ragged = isinstance(queries_embeddings, (list, tuple))
+        use_cuda_input = self.device != "cpu" and (
+            any(is_cuda_dlpack(query) for query in queries_embeddings)
+            if ragged
+            else is_cuda_dlpack(queries_embeddings)
         )
-
-        search_config = xtr_warp_rs.SearchConfig(
-            k=top_k,
-            device=device,
+        if use_cuda_input:
+            values = (
+                [
+                    query if is_cuda_dlpack(query) else as_float_array(query)
+                    for query in queries_embeddings
+                ]
+                if ragged
+                else queries_embeddings
+            )
+            queries = self._searcher.prepare_queries(values, round_half)
+        else:
+            queries = query_batch(queries_embeddings, self._searcher.dim)
+            if round_half:
+                queries = queries.astype(np.float16).astype(np.float32)
+        subsets = (
+            None if subset is None else self._prepare_subsets(queries.shape[0], subset)
+        )
+        defaults = self.optimize_hyperparams(top_k, queries)
+        if defaults is None:
+            raise RuntimeError("Index metadata could not be accessed")
+        values = (bound, nprobe, centroid_score_threshold, max_candidates, t_prime)
+        bound, nprobe, threshold, max_candidates, t_prime = (
+            default if value is None else value
+            for value, default in zip(values, defaults, strict=True)
+        )
+        kwargs = dict(
+            top_k=top_k,
             nprobe=nprobe,
-            t_prime=t_prime,
             bound=bound,
-            batch_size=batch_size,
-            num_threads=num_threads,
-            centroid_score_threshold=centroid_score_threshold,
-            max_codes_per_centroid=None,
+            t_prime=t_prime,
+            centroid_score_threshold=threshold,
             max_candidates=max_candidates,
-            cuda_streams=cuda_streams,
+            subsets=subsets,
         )
-        torch_path = self._ensure_torch_initialized(device)
-
-        scores = search_on_device(
-            torch_path=torch_path,
-            queries_embeddings=queries_embeddings,
-            search_config=search_config,
-            loaded_index=self._searcher,
-            subsets=subset,
-            show_progress=show_progress,
+        if self.device == "cpu":
+            return self._searcher.search(
+                queries,
+                num_threads=1 if num_threads is None else num_threads,
+                int8=os.environ.get("XTR_WARP_INT8") != "0",
+                **kwargs,
+            )
+        return self._searcher.search(
+            queries,
+            batch_size=32 if batch_size is None else batch_size,
+            cuda_workspace_bytes=cuda_workspace_bytes,
+            **kwargs,
         )
-
-        return scores

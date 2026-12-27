@@ -1,15 +1,3 @@
-# /// script
-# dependencies = [
-#    "pylate>=1.3.3",
-#    "beir>=2.2.0",
-#    "fast_plaid",
-#    "ranx",
-#    "psutil",
-#    "pyyaml",
-#    "duckdb"
-# ]
-# ///
-
 import argparse
 import subprocess
 import sys
@@ -36,8 +24,7 @@ def get_yaml_files(experiments_dir):
 
 def run_benchmark(config_path, dataset, docs_per_file=None, stream=False):
     cmd = [
-        "uv",
-        "run",
+        sys.executable,
         "benchmark/benchmark.py",
         str(config_path),
         "--dataset",

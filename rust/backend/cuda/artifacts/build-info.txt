@@ -1,0 +1,27 @@
+cuda-rust revision 42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+  LLVM version 23.1.1-rust-1.99.1-stable
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Wed_Aug_20_01:58:59_PM_PDT_2025
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+.version 7.0
+.target sm_80
+.address_size 64
+39bc4f3a2f18abb2c9a9df9feaf7eafb03f78523a07d0f4edadca2a98c001bcd  cuda-kernels/Cargo.toml
+43046bba95a4c32c292a67e2526d2e4e9956b28c1cdff0a6b14b14416f666596  cuda-kernels/Cargo.lock
+889b407da24327ad1745d52a9a8ed7b721c02143021829b07140dd29cb8762c1  cuda-kernels/src/adaptive_selector.rs
+a81a41f41399cb4a36f75c0dcdf6ba976771fee27bb8a253d9e87c542144fc51  cuda-kernels/src/assignment.rs
+3c85b2f3b721b75437a78737e26a1bec1ea66fac51e043dc9cc64cc5115becfa  cuda-kernels/src/codec.rs
+0cfda24f8aed65250b7153bef5838a7653ff98b81909c839469526b9292b1ac4  cuda-kernels/src/dense.rs
+100963610fbec17acb3c330aa4a42cf0bbdcd1a7de7448a6b30293c19ac8efcd  cuda-kernels/src/encoding.rs
+aacda148cc26ca3757eeabdcf7b86babc9e9e08e2fb6a95a3abe488984310661  cuda-kernels/src/kmeans.rs
+b598aac7e367a22eb05e19901e89818e0c59b6ba99d1a60212bf3987c1a6cc94  cuda-kernels/src/main.rs
+bc629ff27e68583e39336247fb4e317239e2457feafc4b7986913a5c37b794ce  cuda-kernels/src/native_selector.rs
+2d7b02088febd59996f7d112109c47d83e846ea95532d02430b1ca8aa23b3be1  cuda-kernels/src/posting_ranges.rs
+1bd67a6cd4bbcbcfa361ba9d6b2f96880b0a3aff8c0429bc96e2afd53cba532c  cuda-kernels/src/query.rs
+8bf174de8bb3f700f5e68d74dcd03f8c2f2f180a53d84b61043a429667a6481d  cuda-kernels/src/rerank.rs
+169e18afa860f56e40a234a2534352306effc2678d373e6e32286f1c8242653c  cuda-kernels/src/residual.rs
+3cd2a04b4db09f64a9a3338c3caa57e432d66fb28e5f5712851a7b6603196ab6  cuda-kernels/src/search.rs
+f03e50a615d778a45761ed618d6026afe1df759857021da47edb83c7fe684c70  rust/backend/cuda/artifacts/packed.ptx

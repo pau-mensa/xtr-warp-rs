@@ -5,8 +5,22 @@ from __future__ import annotations
 import os
 import shutil
 
-import torch
+import numpy as np
+import pytest
 from xtr_warp import XTRWarp
+from xtr_warp import xtr_warp_rs
+
+
+def randn(*shape):
+    return np.random.standard_normal(shape).astype(np.float32)
+
+
+def cuda_available():
+    try:
+        return xtr_warp_rs.cuda_device_count() > 0
+    except RuntimeError:
+        return False
+
 
 INDEX_DIR = ".indices/test_filtering"
 NUM_DOCS = 100
@@ -31,9 +45,9 @@ def _fresh_index(
     metadata=None,
 ):
     """Create a fresh index and return (index, docs, queries)."""
-    torch.manual_seed(SEED)
-    docs = [torch.randn(DOC_LEN, DIM) for _ in range(num_docs)]
-    queries = torch.randn(5, 30, DIM)
+    np.random.seed(SEED)
+    docs = [randn(DOC_LEN, DIM) for _ in range(num_docs)]
+    queries = randn(5, 30, DIM)
 
     idx = XTRWarp(index=index_name)
     idx.create(embeddings_source=docs, metadata=metadata, **CREATE_KWARGS)
@@ -50,6 +64,54 @@ def _result_pids(results):
 def _cleanup(index_name=INDEX_DIR):
     if os.path.exists(index_name):
         shutil.rmtree(index_name)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda", {"cuda:0": 0.5, "cpu": 0.5}])
+def test_search_masked_tokens_and_real_zero_scores(tmp_path, device):
+    """Invalid tokens emit no candidates; a valid zero centroid score does."""
+    if device != "cpu" and not cuda_available():
+        pytest.skip("CUDA not available")
+    np.random.seed(SEED)
+    index_name = tmp_path / "index"
+    idx = XTRWarp(index=str(index_name))
+    idx.create(
+        embeddings_source=[randn(16, DIM) for _ in range(32)],
+        num_partitions=8,
+        **CREATE_KWARGS,
+    )
+    # Force exact zero centroid scores for an active, nonzero query token.
+    centroids_path = index_name / "centroids.npy"
+    np.save(centroids_path, np.zeros_like(np.load(centroids_path)))
+    assert np.all(np.load(index_name / "sizes.compacted.npy") > 0)
+    idx.load(device)
+
+    queries = np.zeros((2, 3, DIM), dtype=np.float32)
+    queries[1, 0, 0] = 1
+    options = dict(top_k=40, nprobe=8, centroid_score_threshold=0, show_progress=False)
+    results = idx.search(queries, **options)
+    assert results[0] == []
+    assert {pid for pid, _ in results[1]} == set(range(32))
+    assert len(results[1]) == 32
+    unpadded = idx.search(queries[1:2, :1], **options)[0]
+    assert dict(results[1]) == pytest.approx(dict(unpadded), abs=1e-5)
+
+    # CUDA pads a result smaller than k; hybrid assembly also has to handle
+    # selected cells whose entire posting list is filtered out.
+    results = idx.search(queries, subset=[[0], [0]], **options)
+    assert results[0] == []
+    assert [pid for pid, _ in results[1]] == [0]
+    assert np.isfinite(results[1][0][1])
+    assert idx.search(queries, subset=[32], **options) == [[], []]
+    idx.free()
+
+
+def test_cpu_tombstones_respect_sorted_candidate_budget(tmp_path):
+    idx, _, queries = _fresh_index(str(tmp_path / "index"))
+    options = dict(top_k=1, max_candidates=1, show_progress=False)
+    [[(pid, _)]] = idx.search(queries[:1], **options)
+    idx.delete([pid], compact_threshold=None)
+    assert idx.search(queries[:1], **options) == [[]]
+    idx.free()
 
 
 # ---------------------------------------------------------------------------
@@ -71,6 +133,8 @@ def test_search_with_subset():
             f"Returned PIDs {all_pids - set(subset)} not in subset"
         )
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -85,6 +149,8 @@ def test_search_with_empty_subset():
         for query_res in results:
             assert len(query_res) == 0
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -103,6 +169,8 @@ def test_search_with_full_subset():
         pids_filtered = _result_pids(results_filtered)
         assert pids_unfiltered == pids_filtered
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -130,6 +198,8 @@ def test_search_with_per_query_subsets():
                 f"Returned PIDs {pids - set(query_subset)} not in query subset"
             )
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -158,6 +228,8 @@ def test_per_query_subsets_with_empty():
             pids = {pid for pid, _ in results[i]}
             assert pids.issubset(set(subsets[i]))
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -174,6 +246,8 @@ def test_per_query_subsets_length_mismatch():
         except ValueError:
             pass
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -195,6 +269,8 @@ def test_per_query_subsets_match_shared():
             pq_pids = {pid for pid, _ in pq_res}
             assert shared_pids == pq_pids
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -231,6 +307,8 @@ def test_metadata_create_and_filter():
         expected = [i for i in range(NUM_DOCS) if i >= 50]
         assert sorted(subset) == expected
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -244,6 +322,8 @@ def test_metadata_filter_combined_conditions():
         expected = [i for i in range(NUM_DOCS) if i % 3 == 0 and i % 5 == 0]
         assert sorted(subset) == expected
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -253,7 +333,7 @@ def test_metadata_add_and_filter():
         metadata = _make_metadata()
         idx, _docs, _ = _fresh_index(metadata=metadata)
 
-        new_docs = [torch.randn(DOC_LEN, DIM) for _ in range(10)]
+        new_docs = [randn(DOC_LEN, DIM) for _ in range(10)]
         new_metadata = [
             {"category": "new_cat", "score": 999.0, "is_featured": True}
         ] * 10
@@ -262,6 +342,8 @@ def test_metadata_add_and_filter():
         subset = idx.filter("category = ?", ["new_cat"])
         assert sorted(subset) == sorted(new_ids)
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -277,6 +359,8 @@ def test_metadata_delete_removes_from_store():
         # PIDs 0, 1, 2 had scores 0.0, 1.0, 2.0 but are now deleted
         assert subset == []
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -293,16 +377,18 @@ def test_search_with_filtered_subset():
         all_pids = _result_pids(results)
         assert all_pids.issubset(set(subset))
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
 def test_nested_metadata_with_native_duckdb_functions():
     """Index with deeply nested metadata, filter using DuckDB native functions."""
     try:
-        torch.manual_seed(SEED)
+        np.random.seed(SEED)
         num_docs = 20
-        docs = [torch.randn(DOC_LEN, DIM) for _ in range(num_docs)]
-        queries = torch.randn(3, 30, DIM)
+        docs = [randn(DOC_LEN, DIM) for _ in range(num_docs)]
+        queries = randn(3, 30, DIM)
 
         # Nested metadata: lists, structs (dicts), list-of-structs
         metadata = [
@@ -393,7 +479,9 @@ def test_nested_metadata_with_native_duckdb_functions():
         assert sorted(subset) == expected
 
         # --- lambda on nested list-of-structs: any section with word_count > 400 ---
-        subset = idx.filter("len(list_filter(sections, x -> x.word_count > 400)) > 0")
+        subset = idx.filter(
+            "len(list_filter(sections, lambda x: x.word_count > 400)) > 0"
+        )
         expected = [
             i
             for i in range(num_docs)
@@ -413,15 +501,17 @@ def test_nested_metadata_with_native_duckdb_functions():
         all_pids = _result_pids(results)
         assert all_pids.issubset(set(subset))
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
 def test_inconsistent_schemas_create():
     """Documents with different attribute sets should coexist (NULLs for missing)."""
     try:
-        torch.manual_seed(SEED)
+        np.random.seed(SEED)
         num_docs = 30
-        docs = [torch.randn(DOC_LEN, DIM) for _ in range(num_docs)]
+        docs = [randn(DOC_LEN, DIM) for _ in range(num_docs)]
 
         metadata = []
         for i in range(num_docs):
@@ -458,6 +548,8 @@ def test_inconsistent_schemas_create():
         expected = [i for i in range(num_docs) if i % 3 == 0 and i % 2 == 0]
         assert sorted(subset) == expected
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -468,11 +560,21 @@ def test_inconsistent_schemas_add():
         idx, _docs, _ = _fresh_index(metadata=metadata)
 
         # Add docs with a brand-new "language" field not in original metadata
-        new_docs = [torch.randn(DOC_LEN, DIM) for _ in range(10)]
+        new_docs = [randn(DOC_LEN, DIM) for _ in range(10)]
         new_metadata = [
-            {"category": "science", "score": 500.0, "is_featured": False, "language": "en"}
+            {
+                "category": "science",
+                "score": 500.0,
+                "is_featured": False,
+                "language": "en",
+            }
             if i % 2 == 0
-            else {"category": "art", "score": 600.0, "is_featured": True, "language": "fr"}
+            else {
+                "category": "art",
+                "score": 600.0,
+                "is_featured": True,
+                "language": "fr",
+            }
             for i in range(10)
         ]
         new_ids = idx.add(embeddings_source=new_docs, metadata=new_metadata)
@@ -493,6 +595,8 @@ def test_inconsistent_schemas_add():
         new_science = [pid for i, pid in enumerate(new_ids) if i % 2 == 0]
         assert sorted(subset) == sorted(original_science + new_science)
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()
 
 
@@ -512,4 +616,6 @@ def test_metadata_survives_compact():
         for pid in to_delete:
             assert pid not in subset
     finally:
+        if "idx" in locals():
+            idx.free()
         _cleanup()

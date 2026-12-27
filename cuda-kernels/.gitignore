@@ -1,0 +1,7 @@
+/target/
+/.oxide-artifacts/
+/.*.oxide-pipeline.lock
+/xtr_warp_cuda_kernels.ll
+/xtr_warp_cuda_kernels.opt.ll
+/xtr_warp_cuda_kernels.ptx
+/xtr_warp_cuda_kernels.target

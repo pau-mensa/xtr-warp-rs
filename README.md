@@ -11,7 +11,6 @@
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License">
   <a href="https://github.com/rust-lang/rust"><img src="https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white" alt="rust"></a>
   <a href="https://github.com/pyo3"><img src="https://img.shields.io/badge/PyO₃-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white" alt="PyO₃"></a>
-  <a href="https://github.com/LaurentMazare/tch-rs"><img src="https://img.shields.io/badge/tch--rs-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white" alt="tch-rs"></a>
 </p>
 <div align="center">
     Decompression-free multi-vector retrieval
@@ -21,15 +20,16 @@
 
 ## ⭐️ Overview
 
-xtr-warp-rs is a high-performance implementation of the **WARP** engine for multi-vector retrieval, as described in the [WARP paper (SIGIR 2025)](https://arxiv.org/abs/2501.17788). Originally built with [XTR models (NeurIPS 2023)](https://arxiv.org/abs/2304.01982) in mind, as it turns out, it significantly outperforms all other multi-vector search engines while keeping retrieval metrics competitive.
+xtr-warp-rs implements [WARP](https://arxiv.org/abs/2501.17788) for multi-vector
+retrieval. It selects centroid posting lists per query token and scores packed
+residuals directly before merging document scores.
 
-Compared to the current SOTA (FastPlaid), xtr-warp-rs focuses on doing less work per query while staying close in quality: it prunes the centroid/posting-list space per token, uses an error-aware merge that keeps ranking stable with fewer examined candidates, and keeps the hot path (selection → decompression → merge) highly optimized and parallel friendly.
+The native Rust search engine runs on CPU or CUDA. Indexes can be memory-mapped
+on CPU, loaded on one GPU, or sharded across GPUs and RAM. The wheels run with
+NumPy and support CUDA tensor input through DLPack.
 
-**Speed**: Achieves **10-40x** speedup on CUDA and **7-147x** on CPU (depending on dataset and thread count) vs FastPlaid.
-
-**Memory**: During search WARP reduces peak CPU memory by **60%** on average vs FastPlaid, reaching **82%** on individual datasets. The sharded execution mode treats RAM+VRAM as a unified pool and cuts peak GPU memory by another **38%** on average over pure CUDA. During index creation the VRAM usage is around **10%** less, with an optional streaming mode that reduces it further by **66%** at a **20-25%** speed cost.
-
-Check the [benchmark section](#benchmarks) for detailed comparisons.
+The latest [search benchmarks](#benchmarks) cover nine datasets, including
+LoTTE Lifestyle with 42.6 million embeddings.
 
 &nbsp;
 
@@ -39,17 +39,14 @@ Check the [benchmark section](#benchmarks) for detailed comparisons.
 uv pip install xtr-warp-rs
 ```
 
-## PyTorch Compatibility
+The CPU wheel runs on systems without a CUDA driver. The Linux CUDA wheel is
+distributed as `xtr-warp-rs-cuda` and exposes the same `xtr_warp` Python module.
+Use one of these distributions per environment. CUDA search requires an NVIDIA
+driver compatible with CUDA 13 and a GPU with compute capability 8.0 or newer.
 
-xtr-warp-rs supports three torch versions:
-
-| xtr-warp-rs Version | PyTorch Version | Installation Command                |
-| ------------------- | --------------- | ----------------------------------- |
-| 2.1.0.2110        | 2.11.0          | `uv pip install xtr-warp-rs==2.1.0.2110` |
-| 2.1.0.2100        | 2.10.0          | `uv pip install xtr-warp-rs==2.1.0.2100` |
-| 2.1.0.290         | 2.9.0           | `uv pip install xtr-warp-rs==2.1.0.290` |
-| 2.1.0.280         | 2.8.0           | `uv pip install xtr-warp-rs==2.1.0.280` |
-| 2.1.0.270         | 2.7.0           | `uv pip install xtr-warp-rs==2.1.0.270` |
+Linux and Windows wheels ship together. The release workflow's optional
+`macos` target builds and tests the macOS ARM64 CPU wheels for Python
+3.10–3.14 on one runner, with its own publishing step.
 
 ### Build from Source
 
@@ -72,18 +69,30 @@ pip install uv
 ```bash
 git clone git@github.com:pau-mensa/xtr-warp-rs.git
 cd xtr-warp-rs
-make install # or make install-gpu if you have a GPU available
-make build
+make install
 ```
+
+To build the CUDA extension, install the CUDA 13 development components and
+Clang, set `CUDA_TOOLKIT_PATH` to the toolkit location, and run `make install-gpu`.
+The extension ships with embedded PTX. See `scripts/build_cuda_kernels.sh` for
+rebuilding it with the pinned Rust CUDA toolchain.
+On a CUDA host, run `XTR_WARP_TEST_CUDA=1 make test` to include the live
+DLPack, scorer, and decoder checks.
 
 ## ⚡️ Quick Start
 
 ```python
-import torch
+import numpy as np
 from xtr_warp import XTRWarp
 
 idx = XTRWarp(index="my_index")
 embedding_dim = 128
+rng = np.random.default_rng(42)
+
+
+def embeddings(*shape):
+    return rng.standard_normal(shape, dtype=np.float32)
+
 
 # 1. Create the index with document metadata
 metadata = [
@@ -92,148 +101,123 @@ metadata = [
     # ... one dict per document
 ]
 idx.create(
-    embeddings_source=[torch.randn(300, embedding_dim) for _ in range(100)],
+    embeddings_source=[embeddings(300, embedding_dim) for _ in metadata],
     device="cpu",
     metadata=metadata,
 )
-idx.load(device="cpu", dtype=torch.float32)
+idx.load(device="cpu", dtype=np.float32)
 
 # 2. Search (returns list of lists of (passage_id, score) tuples)
-results = idx.search(queries_embeddings=torch.randn(2, 50, embedding_dim), top_k=10)
+results = idx.search(queries_embeddings=embeddings(2, 50, embedding_dim), top_k=10)
 
 # 3. Filter by metadata, then search only matching documents
 subset = idx.filter("category = ? AND year >= ?", ["science", 2024])
-results = idx.search(queries_embeddings=torch.randn(2, 50, embedding_dim), top_k=10, subset=subset)
+results = idx.search(queries_embeddings=embeddings(2, 50, embedding_dim), top_k=10, subset=subset)
 
 # 4. Incremental mutations (metadata can be attached to new documents too)
-new_ids = idx.add(new_docs, metadata=[{"category": "art", "year": 2025}])
-idx.update(passage_ids=[5], embeddings_source=[torch.randn(200, embedding_dim)])
-idx.delete(passage_ids=[2, 8])
+new_ids = idx.add([embeddings(200, embedding_dim)], metadata=[{"category": "art", "year": 2025}])
+idx.update(passage_ids=[1], embeddings_source=[embeddings(200, embedding_dim)])
+idx.delete(passage_ids=[0])
 
 # 5. Searches immediately reflect all changes
-results = idx.search(queries_embeddings=torch.randn(2, 50, embedding_dim), top_k=10)
+results = idx.search(queries_embeddings=embeddings(2, 50, embedding_dim), top_k=10)
 
 # 6. Compact when convenient
 idx.compact()
 ```
 
+### CUDA search workspace
+
+CUDA search checks free memory on every participating GPU before allocating
+retrieval scratch. It can shrink query batches, score fewer tokens at a time,
+and rescan postings in disjoint passage ID ranges. Each range sees every query
+token and shard before CUDA merges the results. This preserves the requested
+probes, ranking, and top-k. Rescans can increase latency.
+
+Automatic sizing is the default. Pass `cuda_workspace_bytes=64 * 1024**2` to
+`idx.search()` to cap retrieval scratch at 64 MiB per device. The index and
+any prepared CUDA query tensors occupy separate memory. When even the smallest
+partition cannot fit, search reports the required bytes and available budget
+for the limiting device.
+
 &nbsp;
 
 ## Benchmarks
 
-- `qps` stands for **Queries Per Second** (higher is better)
-- `indexing` stands for the time it took the engine to build the index (lower is better)
+Measured on a Ryzen 9 9950X and an RTX 5090 using saved 4-bit indexes, the same
+FP32 query embeddings for both engines, and top-k of 10. Throughput is the
+median of warmed runs. Peak RSS and VRAM are sampled per process during a
+separate search pass and include resident index memory.
 
-### CUDA
+### CPU search
 
-| Dataset (Size) | Metric | fast-plaid | xtr-warp-rs |
-|----------------|--------|------------|-------------|
-| arguana (8,674) | qps | 78.27 | 2706.59 (+3358.4%) |
-|  | indexing | 3.01s | 0.94s |
-|  | ndcg@10 | 0.47 | 0.50 |
-|  | recall@10 | 0.73 | 0.76 |
-| fiqa (57,638) | qps | 60.81 | 2423.17 (+3884.8%) |
-|  | indexing | 6.02s | 3.92s |
-|  | ndcg@10 | 0.41 | 0.36 |
-|  | recall@10 | 0.48 | 0.42 |
-| nfcorpus (3,633) | qps | 81.20 | 3208.68 (+3851.0%) |
-|  | indexing | 2.28s | 0.61s |
-|  | ndcg@10 | 0.37 | 0.37 |
-|  | recall@10 | 0.18 | 0.17 |
-| quora (522,931) | qps | 131.38 | 2404.28 (+1730.0%) |
-|  | indexing | 6.57s | 9.78s |
-|  | ndcg@10 | 0.88 | 0.86 |
-|  | recall@10 | 0.95 | 0.94 |
-| scidocs (25,657) | qps | 76.79 | 1830.73 (+2284.4%) |
-|  | indexing | 5.29s | 3.01s |
-|  | ndcg@10 | 0.19 | 0.18 |
-|  | recall@10 | 0.19 | 0.19 |
-| scifact (5,183) | qps | 72.38 | 3063.71 (+4133.0%) |
-|  | indexing | 3.03s | 0.84s |
-|  | ndcg@10 | 0.74 | 0.73 |
-|  | recall@10 | 0.86 | 0.85 |
-| trec-covid (171,332) | qps | 32.68 | 340.14 (+940.7%) |
-|  | indexing | 17.28s | 21.79s |
-|  | ndcg@10 | 0.84 | 0.80 |
-|  | recall@10 | 0.02 | 0.02 |
-| webis-touche2020 (382,545) | qps | 36.41 | 741.70 (+1937.1%) |
-|  | indexing | 29.25s | 38.71s |
-|  | ndcg@10 | 0.25 | 0.24 |
-|  | recall@10 | 0.16 | 0.16 |
+Both engines used four CPU workers on the same 32 evenly spaced queries per
+dataset. XTR-WARP used memory mapping and its default int8 residual scorer.
+The median per-dataset reduction in peak RSS was **92%** relative to FastPlaid.
 
-### CPU
+| Dataset (passages) | FastPlaid QPS | XTR-WARP QPS | FastPlaid peak RSS (GiB) | XTR-WARP peak RSS (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| ArguAna (8,674) | 5.7 | 706.2 | 2.88 | 0.18 |
+| FiQA (57,638) | 6.4 | 825.4 | 3.04 | 0.33 |
+| NFCorpus (3,633) | 11.2 | 2,090.1 | 1.75 | 0.14 |
+| Quora (522,931) | 24.3 | 695.0 | 1.89 | 0.34 |
+| SciDocs (25,657) | 6.5 | 545.0 | 3.17 | 0.28 |
+| SciFact (5,183) | 7.9 | 1,038.1 | 1.96 | 0.16 |
+| TREC-COVID (171,332) | 2.9 | 121.6 | 8.77 | 0.82 |
+| Webis-Touché 2020 (382,545) | 3.4 | 355.9 | 7.89 | 0.44 |
+| LoTTE Lifestyle dev (268,893) | 1.0 | 39.7 | 15.70 | 0.61 |
 
-#### Search Speed
+### CUDA and hybrid search
 
-| Dataset (Size) | QPS fast-plaid | QPS xtr-warp-rs (Single) | QPS xtr-warp-rs (Multi) |
-|----------------|----------------|--------------------------|-------------------------|
-| arguana (8,674) | 7.84 | 277.80 (+3443.4%) | 748.12 (+9442.3%) |
-| fiqa (57,638) | 6.67 | 167.49 (+2411.1%) | 600.11 (+8897.2%) |
-| nfcorpus (3,633) | 15.34 | 503.21 (+3180.4%) | 2252.32 (+14582.7%) |
-| quora (522,931) | 22.27 | 170.44 (+665.3%) | 614.35 (+2658.6%) |
-| scidocs (25,657) | 8.58 | 140.68 (+1539.6%) | 389.29 (+4437.2%) |
-| scifact (5,183) | 11.27 | 414.32 (+3576.3%) | 1007.34 (+8838.2%) |
-| trec-covid (171,332) | 2.73 | 47.81 (+1651.3%) | 183.31 (+6614.7%) |
-| webis-touche2020 (382,545) | 3.58 | 72.95 (+1937.7%) | 258.83 (+7129.9%) |
+Hybrid places approximately 10% of the postings on CUDA and the rest in RAM.
+It reduced peak VRAM by a median of **52%** and retained a median of **7%**
+of pure-CUDA throughput across the nine datasets. Ordered passage IDs
+matched pure CUDA on every dataset.
 
-#### Search Memory
+| Dataset (passages) | Queries | FastPlaid CUDA QPS | XTR-WARP CUDA QPS | XTR-WARP hybrid QPS | FastPlaid CUDA GiB | XTR-WARP CUDA GiB | XTR-WARP hybrid GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ArguAna (8,674) | 512 | 259 | 14,488 | 1,171 | 2.60 | 0.90 | 0.53 |
+| FiQA (57,638) | 512 | 176 | 14,971 | 999 | 3.33 | 1.22 | 0.56 |
+| NFCorpus (3,633) | 323 | 443 | 32,856 | 1,719 | 1.10 | 0.87 | 0.53 |
+| Quora (522,931) | 512 | 389 | 9,421 | 792 | 1.71 | 1.31 | 0.63 |
+| SciDocs (25,657) | 512 | 242 | 11,732 | 693 | 2.63 | 1.10 | 0.56 |
+| SciFact (5,183) | 300 | 328 | 19,951 | 1,753 | 1.48 | 0.87 | 0.53 |
+| TREC-COVID (171,332) | 50 | 82 | 2,389 | 129 | 11.07 | 2.39 | 0.73 |
+| Webis-Touché 2020 (382,545) | 49 | 96 | 6,306 | 292 | 7.62 | 3.83 | 0.89 |
+| LoTTE Lifestyle dev (268,893) | 417 | 17 | 2,100 | 472 | 13.04 | 3.74 | 0.87 |
 
-| Dataset (Size) | Peak fast-plaid (GB) | Peak xtr-warp-rs (GB) |
-|----------------|----------------------|-----------------------|
-| arguana (8,674) | 8.43 | 2.79 (-66.91%) |
-| fiqa (57,638) | 9.08 | 3.54 (-61.07%) |
-| nfcorpus (3,633) | 10.05 | 1.83 (-81.78%) |
-| quora (522,931) | 7.76 | 6.52 (-15.99%) |
-| scidocs (25,657) | 9.70 | 3.70 (-61.85%) |
-| scifact (5,183) | 9.91 | 2.48 (-74.99%) |
-| trec-covid (171,332) | 14.57 | 6.95 (-52.27%) |
-| webis-touche2020 (382,545) | 25.34 | 8.78 (-65.36%) |
+These comparisons use each engine's search settings and independently built
+indexes. Retrieval quality varies by workload. For example, on LoTTE
+Lifestyle the XTR-WARP CUDA run scored 0.463 nDCG@10 and FastPlaid scored
+0.516. The report includes all quality metrics, the bounded single-thread
+sample, tail latency, and forced low-VRAM results.
+[Benchmark report](benchmark/baselines/pre-release-ee01b1e.md)
 
-### Sharded Index (RAM + VRAM as unified memory)
+### Streaming index creation
 
-When the index is too large for the available VRAM — or when you want to free up GPU memory for other workloads — xtr-warp-rs can shard it between RAM and GPU memory, treating both as a single unified pool. The split is configured at load time via the `device` argument to `load()`, which accepts three forms:
+When embeddings are already on disk, pass their path to `create()`. WARP
+reads and compresses the rows in batches, avoids making a temporary copy of
+the embeddings, and can resume from completed chunks. If your encoder
+returns arrays, using this option requires writing paired embedding and
+document-length files first.
 
-- `str` — a single device (e.g. `"cuda"`, `"cpu"`, or `"auto"`). No sharding.
-- `list[str]` — a list of devices (e.g. `["cuda:0", "cpu"]`). Ratios are auto-computed to fill accelerator VRAM first and place the remainder on CPU.
-- `dict[str, float]` — explicit ratios per device (e.g. `{"cuda": 0.1, "cpu": 0.9}` keeps 10% of the work on GPU and 90% on CPU).
+On Webis-Touché 2020 (382,545 documents, 56.1 million token embeddings),
+passing a disk path used about **90% less peak host RAM** than either
+NumPy input mode. Peak VRAM was **3.64 GiB** in all runs because all three
+modes share the same GPU training and compression batches.
 
-You can also call `recommend_device_map(devices)` to get a suggested ratio dict based on available memory, or `estimate_index_memory()` to inspect per-component byte sizes before deciding on a split.
+| Embedding input | `create()` (s) | From cached files (s) | Peak RSS (GiB) | Peak VRAM (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Disk path | 77.5 | 77.5 | 2.36 | 3.64 |
+| Memory-mapped NumPy arrays | 70.7 | 71.7 | 22.59 | 3.64 |
+| In-memory NumPy arrays | 74.2 | 81.0 | 22.42 | 3.64 |
 
-The table below compares pure CUDA against a 10/90 GPU/CPU shard. Sharded mode trades roughly **40% of CUDA's QPS** for a substantial cut in peak GPU memory — and is still **8-23× faster than fast-plaid CUDA** on every dataset.
-
-| Dataset (Size) | Peak GPU CUDA (GB) | Peak GPU Sharded (GB) | QPS CUDA | QPS Sharded |
-|----------------|--------------------|-----------------------|----------|-------------|
-| arguana (8,674) | 6.28 | 5.68 (-10%) | 2706.59 | 1341.49 |
-| fiqa (57,638) | 3.72 | 2.73 (-27%) | 2423.17 | 1334.50 |
-| nfcorpus (3,633) | 0.85 | 0.46 (-46%) | 3208.68 | 1732.16 |
-| quora (522,931) | 18.54 | 16.38 (-12%) | 2404.28 | 1155.82 |
-| scidocs (25,657) | 7.13 | 6.06 (-15%) | 1830.73 | 1117.98 |
-| scifact (5,183) | 1.42 | 1.04 (-27%) | 3063.71 | 1666.75 |
-| trec-covid (171,332) | 6.74 | 1.38 (-80%) | 340.14 | 254.14 |
-| webis-touche2020 (382,545) | 5.78 | 0.86 (-85%) | 741.70 | 615.12 |
-
-### Streamed Indexing
-
-To showcase the benefits and tradeoffs of the stream mode during index creation I ran a benchmark using the `webis-touche2020` dataset (~380K documents). The objective was to split the dataset embeddings into multiple files, achieving a fixed number of documents per file, with a hard cap on 25k documents per file:
-- 128k documents per file, 2 splits
-- 64k documents per file, 4 splits
-- 32k documents per file, 8 splits
-- 25k documents per file, 16 splits
-
-<p align="center">
-  <img src="assets/memory_benchmark.png" alt="Memory Benchmark" width="1200">
-</p>
-
-The experiment results demonstrate a **20-25%** speed decrease that stays constant across all split sizes, but a memory usage that decreases the more splits we have, ranging from **38%** savings on the least aggresive split (only 2) to **66%** on the most aggressive one (16 splits).
-
-&nbsp;
-
-> [!NOTE]  
-> These benchmarks were run on an NVIDIA 5090 with an AMD Ryzen 9950 CPU and using `float32` memory mapped tensors
-
-### Reproducibility
-
-Check the [docs](benchmark/README.md) on how to run the benchmark scripts in order to reproduce the results.
+The disk build took a few seconds longer than passing arrays that were
+already loaded or mapped. Starting from the cached files, its total time
+fell between the two NumPy workflows. Build time will vary with storage
+speed and caching. The NumPy modes stage a temporary copy and their peak RSS
+includes any resident input pages.
+[Benchmark method and raw results](benchmark/baselines/pre-release-ee01b1e.md#streamed-index-creation)
 
 ## Usage
 
@@ -257,17 +241,22 @@ bound                       None        Centroids considered before selecting to
 t_prime                     None        Missing-token penalty (larger = harsher, smaller = more forgiving) (e.g 5000)
 centroid_score_threshold    None        Per-token filter to skip weak tokens, from 0 to 1 (e.g 0.5)
 max_candidates              None        Cap on document candidates before final selection (e.g 64000)
-batch_size                  8192        Batch size for centroid scoring (watch out for VRAM spike in large indices)
+batch_size                  8192        Upper bound on queries per CUDA centroid scoring batch
 num_threads                 1           Upper bound for CPU parallelism during search (not used on CUDA)
 subset                      None        List of passage IDs to restrict search to (from filter())
-cuda_streams                None        Per-device CUDA stream pool size for merger + decompress fan-out (default 8; 0 or 1 disables fan-out; ignored on CPU)
+cuda_streams                None        Accepted for compatibility and ignored by native search
+cuda_workspace_bytes        None        Optional per-device limit on CUDA retrieval scratch, in bytes
 ```
+
+CPU search uses int8 residual lookup tables by default. Set
+`XTR_WARP_INT8=0` for FP32 residual scoring when comparing precision or
+investigating close rankings. This setting does not affect CUDA search.
 
 ### Indexing
 
 The `create()` method accepts embeddings from multiple sources:
 
-- **In-memory**: `list[torch.Tensor]` or `torch.Tensor` - embeddings already loaded in memory
+- **In-memory**: `list[np.ndarray]` or `np.ndarray` - embeddings already loaded in memory
 - **Path-based**: `str` or `Path` - path to a directory or file containing `.npy` embeddings (enables streaming)
 
 ```python
@@ -279,8 +268,12 @@ max_points_per_centroid    256         Maximum points per centroid during K-mean
 nbits                      4           Product quantization bits for compression
 n_samples_kmeans           None        Samples for K-means clustering
 seed                       42          Random seed for reproducibility
-use_triton_kmeans          None        Whether to use Triton-based K-means
+use_triton_kmeans          None        Accepted for compatibility. The device selects the native K-means backend
 metadata                   None        List of dicts (one per document) for metadata filtering
+indexing_chunk_size        256         Documents per index chunk and restart checkpoint
+compression_batch_size     32768       Maximum embedding rows per compression batch
+kmeans_sample_max_bytes    2 GiB       Maximum size of the FP32 K-means sample
+codec_sample_max_tokens    1000000     Maximum sampled embedding rows for residual quantization
 resume                     False       Resume an interrupted disk-backed build from completed chunk checkpoints
 ```
 
@@ -292,35 +285,33 @@ resume                     False       Resume an interrupted disk-backed build f
 
 #### Streaming from Disk
 
-For large datasets, you can stream embeddings directly from disk instead of loading everything into memory when creating the index. The memory savings can be controlled by the number of documents per file, with the max possible saving being 25k documents, because that's the chunk size used during index creation. What this effectively means is that splitting files by less than 25k documents will **not** result in more memory savings.
+Pass a directory or a single `.npy` file to read embeddings from disk in bounded
+batches. You can write batches as your encoder produces them, then release them
+from RAM. The build reopens the source for training and compression, so it needs
+read access to the files throughout. Keep them available if you want to resume
+an interrupted build.
+
+`indexing_chunk_size` controls checkpoint granularity. Tune
+`compression_batch_size` and the training sample limits to adjust working
+memory. A source file can span many indexing chunks.
 
 ```python
 from xtr_warp import XTRWarp
 
-xtr_warp = XTRWarp(index="index")
-
-# Stream embeddings from a directory containing .npy files
-xtr_warp.create(
+index = XTRWarp(index="index").create(
     embeddings_source="/path/to/embeddings",
     device="cuda",
 )
-
-# Load the index
-xtr_warp.load(device="cpu", dtype=torch.float32)
-
-# Search for 2 queries, each with 50 tokens, each token is a 128-dim vector
-scores = xtr_warp.search(
-    queries_embeddings=torch.randn(2, 50, embedding_dim),
-    top_k=10,
-)
-
-print(scores)
+index.load(device="cpu")
 ```
 
-**Required format for path-based inputs:**
-- Embeddings must be stored as `.npy` files (2D tensors with shape `[total_tokens, embedding_dim]`)
-- Each embeddings file must have a corresponding `.doclens.npy` sidecar file containing a 1D array of document lengths. This pattern is adopted to avoid forcing the padding of documents
-- The order of the streaming is controlled by the filenames, it is recommended that they end in `..._idx.npy` or `..._idx.doclens.npy`
+Use a dedicated output directory for the index. A fresh build removes existing
+NPY, JSON and DuckDB files there. Keep source embeddings outside that directory.
+
+Each `.npy` file must contain a two-dimensional array of token embeddings.
+Its matching `.doclens.npy` file holds the document lengths as integers.
+The lengths must sum to the number of embedding rows. Use a numeric suffix
+on each pair to preserve document order.
 
 Example structure:
 ```
@@ -371,9 +362,25 @@ To help with memory management the API also exposes the `load` and `free` method
 ```python
 Parameter                 Default        Description
 device                    "auto"         Where to load the index. Accepts a single device str ("cpu", "cuda", "cuda:0", "auto"), a list[str] (auto-computed shard ratios filling accelerator VRAM first), or a dict[str, float] mapping each device to an explicit ratio
-dtype                     torch.float32  Dtype to use for the centroids and bucket weights. Lowers the memory footprint but can cause alterations in retrieval metrics
+dtype                     np.float32  Query precision. The native search engines store centroid scores in FP32.
 mmap                      True           Whether or not to load the large tensors ("codes" and "residuals") using memory mapping. Applied to CPU shards only when sharding is enabled
 ```
+
+### Device placement
+
+Pass a single device to `load()` for CPU or single-GPU search. Pass a list of
+devices for automatic sharding based on available memory, or give each device
+a share explicitly.
+
+```python
+idx.load({"cuda:0": 0.1, "cpu": 0.9})
+```
+
+The shares apply to posting rows and are rounded to whole posting lists.
+Use `recommend_device_map(devices)` to propose a placement and
+`estimate_index_memory()` to inspect estimated resident memory.
+[CUDA workspace sizing](#cuda-search-workspace) describes how search uses
+the free VRAM after loading.
 
 ### Index Mutability
 
@@ -409,7 +416,7 @@ When the ratio of tombstoned passages exceeds `compact_threshold`, compaction ru
 
 ```python
 new_ids = xtr_warp.add(
-    embeddings_source=[torch.randn(200, 128) for _ in range(10)],
+    embeddings_source=[embeddings(200, 128) for _ in range(10)],
 )
 ```
 
@@ -425,12 +432,15 @@ metadata                    None        List of dicts (one per new document) for
 
 Returns the list of newly assigned passage IDs.
 
+Both CPU and CUDA builds use the native encoder and staged publication for
+`add` and `update` with NPY disk sources.
+
 #### Update
 
 ```python
 xtr_warp.update(
     passage_ids=[0, 1],
-    embeddings_source=[torch.randn(200, 128), torch.randn(150, 128)],
+    embeddings_source=[embeddings(200, 128), embeddings(150, 128)],
 )
 ```
 

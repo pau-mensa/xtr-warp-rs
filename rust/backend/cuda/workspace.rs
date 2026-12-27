@@ -1,0 +1,314 @@
+//! Size CUDA retrieval scratch against the free memory of each device.
+
+use super::{
+    selector::{selection_scratch_per_token, ScoreRanker},
+    CudaIndex, CudaRuntime, CudaSearchOptions, SelectionOptions,
+};
+use anyhow::{bail, Context, Result};
+use cuda_core::{sys, DriverError};
+
+const DENSE_TILE_BYTES: usize = 128 * 1024 * 1024;
+const MAXIMA_TILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HEADROOM: usize = 32 * 1024 * 1024;
+pub(super) const UPLOAD_CHUNK: usize = 16_384;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SearchPlan {
+    pub(super) batch: usize,
+    pub(super) tokens: usize,
+    pub(super) documents: u32,
+    pub(super) batch_selection: bool,
+}
+
+pub(super) struct WorkspaceBudget<'a> {
+    devices: Vec<(&'a CudaRuntime, usize)>,
+    selection_per_token: usize,
+    lut_per_token: usize,
+    documents: u32,
+    k: usize,
+    candidates: u32,
+    deleted: usize,
+    filter_ids: Option<usize>,
+    hybrid: bool,
+    centroids: usize,
+}
+
+impl<'a> WorkspaceBudget<'a> {
+    pub(super) fn new(
+        primary: &'a CudaIndex,
+        secondary: &'a [CudaIndex],
+        search: &CudaSearchOptions,
+        selection: SelectionOptions,
+        subsets: Option<&[Vec<i64>]>,
+        hybrid: bool,
+    ) -> Result<Self> {
+        let devices = std::iter::once(primary)
+            .chain(secondary)
+            .map(|index| {
+                let available = available_bytes(&index.runtime)?;
+                Ok((
+                    &index.runtime,
+                    available.min(search.cuda_workspace_bytes.unwrap_or(usize::MAX)),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let documents = primary.documents.count;
+        let deleted = primary.deleted.len();
+        let (k, candidates) = rank_limits(search, documents, deleted);
+        let centroids = primary.metadata.num_centroids;
+        let dim = primary.metadata.dim;
+        Ok(Self {
+            devices,
+            // Posting descriptors, including their two per-query i64 scalars
+            // (accounted for separately), and one possible FP32 query upload.
+            selection_per_token: selection_scratch_per_token(u32::try_from(centroids)?, selection)?
+                + selection.nprobe * 32
+                + dim * size_of::<f32>(),
+            lut_per_token: dim * primary.weights.len() * size_of::<f32>(),
+            documents,
+            k,
+            candidates,
+            deleted,
+            filter_ids: subsets.map(|sets| sets.iter().map(Vec::len).max().unwrap_or(0)),
+            hybrid,
+            centroids,
+        })
+    }
+
+    pub(super) fn run<T>(
+        mut self,
+        batch: usize,
+        tokens: usize,
+        execute: impl Fn(SearchPlan) -> Result<T>,
+    ) -> Result<T> {
+        let plan = self.plan(batch, tokens)?;
+        match execute(plan) {
+            Err(error)
+                if error
+                    .downcast_ref::<DriverError>()
+                    .is_some_and(|e| e.0 == sys::cudaError_enum_CUDA_ERROR_OUT_OF_MEMORY) =>
+            {
+                // Other GPU users can change availability between sizing and
+                // allocation. Retry from an empty result with smaller scratch.
+                for (runtime, _) in &self.devices {
+                    runtime.compute_stream.synchronize()?;
+                }
+                let (primary, secondary) = self.bytes(plan, tokens)?;
+                let minimum = SearchPlan {
+                    batch: 1,
+                    tokens: 1,
+                    documents: 1,
+                    batch_selection: false,
+                };
+                let (min_primary, min_secondary) = self.bytes(minimum, tokens)?;
+                for (index, (runtime, limit)) in self.devices.iter_mut().enumerate() {
+                    let (attempted, floor) = if index == 0 {
+                        (primary, min_primary)
+                    } else {
+                        (secondary, min_secondary)
+                    };
+                    *limit = (*limit)
+                        .min(available_bytes(runtime)?)
+                        .min((attempted / 2).max(floor));
+                }
+                let retry = self.plan(batch, tokens)?;
+                execute(retry).context("CUDA search could not allocate its reduced workspace")
+            },
+            result => result,
+        }
+    }
+
+    pub(super) fn plan(&self, batch: usize, tokens: usize) -> Result<SearchPlan> {
+        let docs = self.documents;
+        let max_tile = self.max_tile(tokens, docs);
+        let mut plan = SearchPlan {
+            batch: 1,
+            tokens: 1,
+            documents: docs,
+            batch_selection: false,
+        };
+        if self.devices.len() == 1 && !self.hybrid {
+            let dense = tokens
+                .saturating_mul(self.centroids)
+                .saturating_mul(4)
+                .max(1);
+            let max_batch = batch.min((DENSE_TILE_BYTES / dense).max(1));
+            let fast = SearchPlan {
+                batch_selection: true,
+                ..plan
+            };
+            if self.fits(fast, tokens)? {
+                plan = fast;
+                plan.batch = largest(max_batch, |batch| {
+                    self.fits(SearchPlan { batch, ..plan }, tokens)
+                })?;
+                plan.tokens = largest(max_tile, |tile| {
+                    self.fits(
+                        SearchPlan {
+                            tokens: tile,
+                            ..plan
+                        },
+                        tokens,
+                    )
+                })?;
+                return Ok(plan);
+            }
+        }
+        let dense_per_token = self.centroids.saturating_mul(4).max(1);
+        let max_selection_tile = (DENSE_TILE_BYTES / dense_per_token).max(1);
+        if self.fits(plan, tokens)? {
+            plan.batch = largest(batch, |batch| {
+                self.fits(SearchPlan { batch, ..plan }, tokens)
+            })?;
+            let max_tile = max_tile.min(max_selection_tile);
+            plan.tokens = largest(max_tile, |tile| {
+                self.fits(
+                    SearchPlan {
+                        tokens: tile,
+                        ..plan
+                    },
+                    tokens,
+                )
+            })?;
+            return Ok(plan);
+        }
+
+        plan.documents = 1;
+        self.check_minimum(plan, tokens)?;
+        let max_documents = largest(docs as usize - 1, |documents| {
+            self.fits(
+                SearchPlan {
+                    documents: documents as u32,
+                    ..plan
+                },
+                tokens,
+            )
+        })? as u32;
+        // Balance the ranges without adding a scan, then use any spare
+        // capacity for more tokens per tile.
+        plan.documents = docs.div_ceil(docs.div_ceil(max_documents));
+        let max_tile = self
+            .max_tile(tokens, plan.documents)
+            .min(max_selection_tile);
+        plan.tokens = largest(max_tile, |tile| {
+            self.fits(
+                SearchPlan {
+                    tokens: tile,
+                    ..plan
+                },
+                tokens,
+            )
+        })?;
+        Ok(plan)
+    }
+
+    fn max_tile(&self, tokens: usize, documents: u32) -> usize {
+        tokens.min((MAXIMA_TILE_BYTES / (documents as usize * size_of::<u32>())).max(1))
+    }
+
+    fn bytes(&self, plan: SearchPlan, query_tokens: usize) -> Result<(usize, usize)> {
+        let docs = plan.documents as usize;
+        let (query_rows, selection_batch, lut_tokens) = if plan.batch_selection {
+            (
+                query_tokens.saturating_mul(plan.batch),
+                plan.batch,
+                query_tokens,
+            )
+        } else {
+            (plan.tokens, 1, plan.tokens)
+        };
+        let maxima = docs.saturating_mul(plan.tokens).saturating_mul(4);
+        let token_scratch = [
+            maxima,
+            lut_tokens.saturating_mul(self.lut_per_token),
+            query_rows.saturating_mul(self.selection_per_token),
+            selection_batch.saturating_mul(16),
+            self.filter_ids
+                .map_or(0, |ids| docs + ids.min(docs).min(UPLOAD_CHUNK) * 8),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add);
+
+        let [first, second] =
+            ScoreRanker::capacity(plan.documents, self.candidates.min(plan.documents))?;
+        let primary = [
+            token_scratch,
+            (docs + 1) * 4,
+            (first + second) * 8,
+            self.deleted.saturating_mul(8),
+            self.k.saturating_mul(plan.batch).saturating_mul(16),
+            if self.devices.len() > 1 { maxima } else { 0 },
+            if plan.documents < self.documents {
+                self.candidates as usize * 16
+            } else {
+                0
+            },
+            if self.hybrid {
+                docs.min(UPLOAD_CHUNK) * 16
+            } else {
+                0
+            },
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add);
+        Ok((primary, token_scratch))
+    }
+
+    fn fits(&self, plan: SearchPlan, query_tokens: usize) -> Result<bool> {
+        let (primary, secondary) = self.bytes(plan, query_tokens)?;
+        Ok(primary <= self.devices[0].1
+            && self.devices[1..]
+                .iter()
+                .all(|&(_, budget)| secondary <= budget))
+    }
+
+    fn check_minimum(&self, plan: SearchPlan, query_tokens: usize) -> Result<()> {
+        let (primary, secondary) = self.bytes(plan, query_tokens)?;
+        for (i, &(runtime, budget)) in self.devices.iter().enumerate() {
+            let required = if i == 0 { primary } else { secondary };
+            if required > budget {
+                let device = runtime.ordinal();
+                bail!(
+                    "CUDA search workspace on cuda:{device} needs at least {required} bytes for one query token and one document slot, but the available budget is {budget} bytes"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn rank_limits(
+    options: &CudaSearchOptions,
+    documents: u32,
+    deleted: usize,
+) -> (usize, u32) {
+    let k = options.k.min(documents as usize);
+    let candidates = k
+        .max(options.max_candidates)
+        .min(k.saturating_add(deleted))
+        .min(documents as usize) as u32;
+    (k, candidates)
+}
+
+fn available_bytes(runtime: &CudaRuntime) -> Result<usize> {
+    let free = runtime
+        .free_bytes()
+        .with_context(|| format!("Querying free VRAM on CUDA device {}", runtime.ordinal()))?;
+    Ok(free - (free / 16).min(MAX_HEADROOM))
+}
+
+// The caller establishes that one fits. Scratch is monotone in each size
+// within a search mode and partitioned plans include their merge buffers.
+fn largest(max: usize, fits: impl Fn(usize) -> Result<bool>) -> Result<usize> {
+    let mut low = 1;
+    let mut high = max;
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if fits(middle)? {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    Ok(low)
+}

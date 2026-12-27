@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. "0.0.1.280")'
+        description: 'Package version (e.g. "2.1.0")'
         required: true
         type: string
+      distribution:
+        description: Wheel package to test
+        type: choice
+        options: [xtr-warp-rs, xtr-warp-rs-cuda]
+        default: xtr-warp-rs
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(inputs.distribution == 'xtr-warp-rs-cuda' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
     runs-on: ${{ matrix.os }}
@@ -34,13 +39,16 @@ jobs:
 
       - name: Run tests
         shell: bash
+        env:
+          DISTRIBUTION: ${{ inputs.distribution }}
+          RELEASE_VERSION: ${{ inputs.release_tag }}
         run: |
           set -euxo pipefail
           # --refresh bypasses uv's HTTP cache so we don't hit a stale simple
           # index from before the new wheels were uploaded. Retry a few times
           # in case PyPI's CDN edge hasn't propagated the new release yet.
           for attempt in 1 2 3 4 5; do
-            if uv pip install -v --refresh "xtr-warp-rs==${{ inputs.release_tag }}"; then
+            if uv pip install -v --refresh "$DISTRIBUTION==$RELEASE_VERSION"; then
               break
             fi
             if [ "$attempt" = "5" ]; then
@@ -51,4 +59,4 @@ jobs:
             sleep 30
           done
           uv pip install pytest pytest-cov
-          pytest tests/test.py tests/test_index_management.py tests/test_filtering.py
+          pytest tests/

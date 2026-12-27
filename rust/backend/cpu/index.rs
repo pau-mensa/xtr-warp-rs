@@ -1,0 +1,302 @@
+//! Owned compacted posting buffers for the native CPU engine.
+
+use super::dense::{CentroidLayout, CentroidTable};
+use crate::storage::{
+    compacted::CompactedLayout,
+    metadata::IndexMetadata,
+    npy::{read_floats, Dtype, NpyHeader},
+    tombstones::load_tombstones,
+};
+use anyhow::{ensure, Result};
+use memmap2::{Mmap, MmapOptions};
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::ops::{Deref, Range};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+pub struct CpuIndex {
+    pub(super) metadata: IndexMetadata,
+    pub(super) offsets: Vec<usize>,
+    pub(super) packed_dim: usize,
+    pub(super) centroids: CentroidTable,
+    pub(super) weights: Vec<f32>,
+    pub(super) pids: PidRows,
+    pub(super) residuals: PostingBytes,
+    pub(super) deleted: HashSet<i64>,
+    pools: Mutex<HashMap<usize, Arc<ThreadPool>>>,
+}
+
+pub(super) enum PostingBytes {
+    Owned(Vec<u8>),
+    Mapped(Mmap),
+}
+
+impl Deref for PostingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Mapped(bytes) => bytes,
+        }
+    }
+}
+
+impl PostingBytes {
+    fn load(file: &mut File, header: &NpyHeader, rows: Range<i64>, mmap: bool) -> Result<Self> {
+        if mmap && !rows.is_empty() {
+            let bytes = header.row_range(rows.start, rows.end - rows.start)?;
+            // SAFETY: the publication guard protects opening the generation.
+            // Writers publish replacements by renaming complete files and
+            // never mutate a loaded generation in place.
+            let map = unsafe {
+                MmapOptions::new()
+                    .offset(bytes.start)
+                    .len(usize::try_from(bytes.end - bytes.start)?)
+                    .map(&*file)?
+            };
+            Ok(Self::Mapped(map))
+        } else {
+            Ok(Self::Owned(header.read_rows(
+                file,
+                rows.start,
+                rows.end - rows.start,
+            )?))
+        }
+    }
+}
+
+pub(super) enum PidRows {
+    I32(PostingBytes),
+    I64(PostingBytes),
+}
+
+impl PidRows {
+    pub(super) fn get(&self, row: usize) -> i64 {
+        match self {
+            Self::I32(bytes) => {
+                i32::from_ne_bytes(bytes[row * 4..(row + 1) * 4].try_into().unwrap()) as i64
+            },
+            Self::I64(bytes) => {
+                i64::from_ne_bytes(bytes[row * 8..(row + 1) * 8].try_into().unwrap())
+            },
+        }
+    }
+}
+
+impl CpuIndex {
+    /// Load a snapshot of the existing compacted index without tensor allocation.
+    /// The caller must reload after modifying index files.
+    pub fn load(index_path: &Path) -> Result<Self> {
+        Self::load_with_centroid_layout(index_path, CentroidLayout::Rows)
+    }
+
+    pub fn load_with_centroid_layout(
+        index_path: &Path,
+        centroid_layout: CentroidLayout,
+    ) -> Result<Self> {
+        Self::load_snapshot(index_path, centroid_layout, false)
+    }
+
+    pub fn load_snapshot(
+        index_path: &Path,
+        centroid_layout: CentroidLayout,
+        mmap: bool,
+    ) -> Result<Self> {
+        let _publication = crate::storage::posting_publish::read_guard(index_path)?;
+        let layout = CompactedLayout::open_locked(index_path)?;
+        Self::load_partition(
+            index_path,
+            &layout,
+            0..layout.sizes.len(),
+            centroid_layout,
+            mmap,
+        )
+    }
+
+    pub(crate) fn load_partition(
+        index_path: &Path,
+        layout: &CompactedLayout,
+        cells: Range<usize>,
+        centroid_layout: CentroidLayout,
+        mmap: bool,
+    ) -> Result<Self> {
+        let metadata = layout.metadata.clone();
+        let rows = layout.offsets[cells.start]..layout.offsets[cells.end];
+        let offsets = layout
+            .offsets
+            .iter()
+            .map(|&offset| usize::try_from(offset.clamp(rows.start, rows.end) - rows.start))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut pid_file = File::open(&layout.codes_path)?;
+        let header = NpyHeader::read(&mut pid_file)?;
+        ensure!(
+            header.shape == [metadata.num_embeddings],
+            "Compacted PID layout changed during load"
+        );
+        let bytes = PostingBytes::load(&mut pid_file, &header, rows.clone(), mmap)?;
+        let pids = match header.dtype {
+            Dtype::I32 => PidRows::I32(bytes),
+            Dtype::I64 => PidRows::I64(bytes),
+            _ => anyhow::bail!("Invalid compacted PID dtype"),
+        };
+        let mut residual_file = File::open(&layout.residuals_path)?;
+        let header = NpyHeader::read(&mut residual_file)?;
+        ensure!(
+            header.dtype == Dtype::U8
+                && header.shape == [metadata.num_embeddings, layout.packed_dim],
+            "Compacted residual layout changed during load"
+        );
+        let residuals = PostingBytes::load(&mut residual_file, &header, rows, mmap)?;
+        let centroids = read_floats(
+            &index_path.join("centroids.npy"),
+            &[metadata.num_centroids as i64, metadata.dim as i64],
+        )?;
+        let centroids = CentroidTable::new(centroids, metadata.dim, centroid_layout)?;
+        let weights = read_floats(
+            &index_path.join("bucket_weights.npy"),
+            &[1 << metadata.nbits],
+        )?;
+        let deleted = load_tombstones(index_path)?;
+
+        Ok(Self {
+            metadata,
+            offsets,
+            packed_dim: usize::try_from(layout.packed_dim)?,
+            centroids,
+            weights,
+            pids,
+            residuals,
+            deleted,
+            pools: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn metadata(&self) -> &IndexMetadata {
+        &self.metadata
+    }
+
+    /// Update the loaded search snapshot after persistent deletion.
+    pub fn update_tombstones(&mut self, pids: &[i64]) {
+        self.deleted.extend(pids);
+    }
+
+    pub(super) fn worker_pool(&self, threads: usize) -> Result<Arc<ThreadPool>> {
+        let mut pools = self
+            .pools
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CPU worker pool lock poisoned"))?;
+        if let Some(pool) = pools.get(&threads) {
+            return Ok(Arc::clone(pool));
+        }
+        let pool = Arc::new(ThreadPoolBuilder::new().num_threads(threads).build()?);
+        pools.insert(threads, Arc::clone(&pool));
+        Ok(pool)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{backend::cpu::search::CpuSearchOptions, storage::npy::write_header};
+    use std::fs::File;
+    use std::io::Write;
+
+    #[test]
+    fn loaded_index_preserves_signed_scores_missing_tokens_and_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let big_pid = 1i64 << 40;
+        IndexMetadata {
+            num_chunks: 1,
+            nbits: 2,
+            num_partitions: 2,
+            num_embeddings: 4,
+            avg_doclen: 1.0,
+            num_passages: 3,
+            next_passage_id: big_pid + 1,
+            num_centroids: 2,
+            dim: 4,
+            created_at: String::new(),
+        }
+        .save(path)?;
+        let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
+            let mut file = File::create(path.join(name))?;
+            write_header(&mut file, dtype, shape)?;
+            file.write_all(bytes)?;
+            Ok(())
+        };
+        let ints = |values: &[i64]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let floats = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        write("sizes.compacted.npy", Dtype::I64, &[2], &ints(&[2, 2]))?;
+        write(
+            "codes.compacted.npy",
+            Dtype::I64,
+            &[4],
+            &ints(&[big_pid, 2, 2, 3]),
+        )?;
+        write(
+            "residuals.compacted.npy",
+            Dtype::U8,
+            &[4, 1],
+            &[128, 0, 0, 0],
+        )?;
+        write(
+            "centroids.npy",
+            Dtype::F32,
+            &[2, 4],
+            &floats(&[1., 0., 0., 0., 0.5, 1., 0., 0.]),
+        )?;
+        write(
+            "bucket_weights.npy",
+            Dtype::F32,
+            &[4],
+            &floats(&[0., -0.5, 0., 0.]),
+        )?;
+        write("deleted_pids.npy", Dtype::I64, &[1], &ints(&[2]))?;
+
+        let index = CpuIndex::load(path)?;
+        let query = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0.];
+        let mut options = CpuSearchOptions {
+            k: 3,
+            nprobe: 1,
+            bound: 2,
+            t_prime: Some(1),
+            max_candidates: 3,
+            ..Default::default()
+        };
+        for int8 in [false, true] {
+            options.int8 = int8;
+            let result = index.search(&query, 1, 3, &options, None)?;
+            assert_eq!(result[0].passage_ids, [3, big_pid]);
+            assert_eq!(result[0].scores, [2.0, 1.5]);
+        }
+        options.k = 1;
+        options.max_candidates = 1;
+        assert!(index.search(&query, 1, 3, &options, None)?[0]
+            .passage_ids
+            .is_empty());
+        options.max_candidates = 2;
+        assert_eq!(
+            index.search(&query, 1, 3, &options, None)?[0].passage_ids,
+            [3]
+        );
+        // The global MSE is independent of the requested subset.
+        let filtered = index.search(&query, 1, 3, &options, Some(&[vec![big_pid]]))?;
+        assert_eq!(filtered[0].passage_ids, [big_pid]);
+        assert_eq!(filtered[0].scores, [1.5]);
+        Ok(())
+    }
+}
