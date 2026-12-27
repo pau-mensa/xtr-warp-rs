@@ -151,6 +151,27 @@ A separate run terminated each encoder after the first committed chunk and
 resumed the build. Both backends reused that payload byte for byte. Resume
 took 0.23 seconds on CPU and 0.41 seconds on CUDA.
 
+### Streamed index creation
+
+The installed CUDA wheel from `62e0238` built Webis-Touché 2020 from six
+paired NPY files with 382,545 documents and 56,058,010 FP32 token embeddings
+of dimension 96 (20.05 GiB). Each build ran in a fresh process against a
+fresh output directory, using the same source order, seed 42, four K-means
+iterations, 4-bit residuals, and the default chunk and batch sizes.
+
+- **Disk path** passes a directory containing only the six NPY pairs
+  directly to `create()`.
+- **Memory-mapped arrays** uses `np.load(..., mmap_mode="r")` for each matrix,
+  splits it into per-document views at the cumulative document lengths, and
+  passes that list to `create()`.
+- **In-memory arrays** uses the same split with eager `np.load()`.
+
+The README shows medians of two runs per input mode. The `create()` column
+starts after input preparation. The total starts before opening the input so
+it includes NumPy loading and splitting where applicable. Linux
+`getrusage()` records peak RSS, including resident mapped pages. NVML
+samples per-process VRAM every 5 ms. The runs used normal OS file caching.
+
 ## Release checks
 
 - Both Linux distributions imported without Torch and ran CPU search on all

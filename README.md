@@ -76,6 +76,8 @@ To build the CUDA extension, install the CUDA 13 development components and
 Clang, set `CUDA_TOOLKIT_PATH` to the toolkit location, and run `make install-gpu`.
 The extension ships with embedded PTX. See `scripts/build_cuda_kernels.sh` for
 rebuilding it with the pinned Rust CUDA toolchain.
+On a CUDA host, run `XTR_WARP_TEST_CUDA=1 make test` to include the live
+DLPack, scorer, and decoder checks.
 
 ## ⚡️ Quick Start
 
@@ -191,6 +193,32 @@ Lifestyle the XTR-WARP CUDA run scored 0.463 nDCG@10 and FastPlaid scored
 sample, tail latency, and forced low-VRAM results.
 [Benchmark report](benchmark/baselines/pre-release-ee01b1e.md)
 
+### Streaming index creation
+
+When embeddings are already on disk, pass their path to `create()`. WARP
+reads and compresses the rows in batches, avoids making a temporary copy of
+the embeddings, and can resume from completed chunks. If your encoder
+returns arrays, using this option requires writing paired embedding and
+document-length files first.
+
+On Webis-Touché 2020 (382,545 documents, 56.1 million token embeddings),
+passing a disk path used about **90% less peak host RAM** than either
+NumPy input mode. Peak VRAM was **3.64 GiB** in all runs because all three
+modes share the same GPU training and compression batches.
+
+| Embedding input | `create()` (s) | From cached files (s) | Peak RSS (GiB) | Peak VRAM (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Disk path | 77.5 | 77.5 | 2.36 | 3.64 |
+| Memory-mapped NumPy arrays | 70.7 | 71.7 | 22.59 | 3.64 |
+| In-memory NumPy arrays | 74.2 | 81.0 | 22.42 | 3.64 |
+
+The disk build took a few seconds longer than passing arrays that were
+already loaded or mapped. Starting from the cached files, its total time
+fell between the two NumPy workflows. Build time will vary with storage
+speed and caching. The NumPy modes stage a temporary copy and their peak RSS
+includes any resident input pages.
+[Benchmark method and raw results](benchmark/baselines/pre-release-ee01b1e.md#streamed-index-creation)
+
 ## Usage
 
 ### Automatic Hyperparameter Optimization
@@ -242,6 +270,10 @@ n_samples_kmeans           None        Samples for K-means clustering
 seed                       42          Random seed for reproducibility
 use_triton_kmeans          None        Accepted for compatibility. The device selects the native K-means backend
 metadata                   None        List of dicts (one per document) for metadata filtering
+indexing_chunk_size        256         Documents per index chunk and restart checkpoint
+compression_batch_size     32768       Maximum embedding rows per compression batch
+kmeans_sample_max_bytes    2 GiB       Maximum size of the FP32 K-means sample
+codec_sample_max_tokens    1000000     Maximum sampled embedding rows for residual quantization
 resume                     False       Resume an interrupted disk-backed build from completed chunk checkpoints
 ```
 
@@ -253,38 +285,33 @@ resume                     False       Resume an interrupted disk-backed build f
 
 #### Streaming from Disk
 
-For large datasets, you can stream embeddings directly from disk instead of loading everything into memory when creating the index. The memory savings can be controlled by the number of documents per file, with the max possible saving being 25k documents, because that's the chunk size used during index creation. What this effectively means is that splitting files by less than 25k documents will **not** result in more memory savings.
+Pass a directory or a single `.npy` file to read embeddings from disk in bounded
+batches. You can write batches as your encoder produces them, then release them
+from RAM. The build reopens the source for training and compression, so it needs
+read access to the files throughout. Keep them available if you want to resume
+an interrupted build.
+
+`indexing_chunk_size` controls checkpoint granularity. Tune
+`compression_batch_size` and the training sample limits to adjust working
+memory. A source file can span many indexing chunks.
 
 ```python
 from xtr_warp import XTRWarp
 
-xtr_warp = XTRWarp(index="index")
-
-# Stream embeddings from a directory containing .npy files
-xtr_warp.create(
+index = XTRWarp(index="index").create(
     embeddings_source="/path/to/embeddings",
     device="cuda",
 )
-
-# Load the index
-xtr_warp.load(device="cpu", dtype=np.float32)
-
-# Search for 2 queries, each with 50 tokens, each token is a 128-dim vector
-scores = xtr_warp.search(
-    queries_embeddings=embeddings(2, 50, embedding_dim),
-    top_k=10,
-)
-
-print(scores)
+index.load(device="cpu")
 ```
 
 Use a dedicated output directory for the index. A fresh build removes existing
 NPY, JSON and DuckDB files there. Keep source embeddings outside that directory.
 
-**Required format for path-based inputs:**
-- Embeddings must be stored as `.npy` files (2D tensors with shape `[total_tokens, embedding_dim]`)
-- Each embeddings file must have a corresponding `.doclens.npy` sidecar file containing a 1D array of document lengths. This pattern is adopted to avoid forcing the padding of documents
-- The order of the streaming is controlled by the filenames, it is recommended that they end in `..._idx.npy` or `..._idx.doclens.npy`
+Each `.npy` file must contain a two-dimensional array of token embeddings.
+Its matching `.doclens.npy` file holds the document lengths as integers.
+The lengths must sum to the number of embedding rows. Use a numeric suffix
+on each pair to preserve document order.
 
 Example structure:
 ```

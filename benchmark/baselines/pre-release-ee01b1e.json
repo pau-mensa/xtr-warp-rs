@@ -3823,5 +3823,77 @@
       1280
     ],
     "stream_synchronize_calls": 3
+  },
+  "streamed_index_creation": {
+    "candidate": "62e0238",
+    "dataset": "webis-touche2020",
+    "source_chunks": 6,
+    "embedding_dtype": "float32",
+    "device": "cuda:0",
+    "kmeans_niters": 4,
+    "seed": 42,
+    "indexing_chunk_size": 256,
+    "compression_batch_size": 32768,
+    "index_metadata": {
+      "num_chunks": 1495,
+      "nbits": 4,
+      "num_partitions": 65536,
+      "num_embeddings": 56058010,
+      "avg_doclen": 146.53964893019122,
+      "num_passages": 382545,
+      "next_passage_id": 382545,
+      "num_centroids": 65536,
+      "dim": 96
+    },
+    "runs": {
+      "path": [
+        {
+          "load_seconds": 1.1800002539530396e-06,
+          "create_seconds": 78.73402570100006,
+          "total_seconds": 78.73402688100032,
+          "peak_rss_bytes": 2529693696,
+          "peak_vram_bytes": 3913285632
+        },
+        {
+          "load_seconds": 6.199989002197981e-07,
+          "create_seconds": 76.17542441200203,
+          "total_seconds": 76.17542503200093,
+          "peak_rss_bytes": 2528079872,
+          "peak_vram_bytes": 3913285632
+        }
+      ],
+      "mmap": [
+        {
+          "load_seconds": 0.992073410001467,
+          "create_seconds": 71.9630028779975,
+          "total_seconds": 72.95507628799896,
+          "peak_rss_bytes": 24260616192,
+          "peak_vram_bytes": 3913285632
+        },
+        {
+          "load_seconds": 0.9874454989985679,
+          "create_seconds": 69.4968805080025,
+          "total_seconds": 70.48432600700107,
+          "peak_rss_bytes": 24259047424,
+          "peak_vram_bytes": 3913285632
+        }
+      ],
+      "memory": [
+        {
+          "load_seconds": 9.582596509000723,
+          "create_seconds": 76.04296550700019,
+          "total_seconds": 85.62556201600091,
+          "peak_rss_bytes": 24034025472,
+          "peak_vram_bytes": 3913285632
+        },
+        {
+          "load_seconds": 4.100774682003248,
+          "create_seconds": 72.27869030199872,
+          "total_seconds": 76.37946498400197,
+          "peak_rss_bytes": 24118624256,
+          "peak_vram_bytes": 3913285632
+        }
+      ]
+    }
   }
 }
