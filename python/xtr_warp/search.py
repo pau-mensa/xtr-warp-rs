@@ -102,6 +102,11 @@ class XTRWarp:
         compression_batch_size: int = 32_768,
         codec_sample_max_tokens: int = 1_000_000,
         resume: bool = False,
+        *,
+        angular_kmeans: str = "auto",
+        polar_prune: bool = False,
+        polar_alpha_thresh: float = 0.988,
+        polar_max_drop_frac: float = 0.25,
     ) -> "XTRWarp":
         """Train a codebook and encode a NumPy, DLPack, or NPY input.
 
@@ -111,6 +116,14 @@ class XTRWarp:
         ``use_triton_kmeans`` argument is accepted for compatibility.
         """
         device = _device_name(device)
+        if angular_kmeans not in {"auto", "always", "never"}:
+            raise ValueError(
+                f"angular_kmeans must be 'auto', 'always', or 'never', got {angular_kmeans!r}"
+            )
+        if not math.isfinite(polar_alpha_thresh) or not (-1.0 <= polar_alpha_thresh <= 1.0):
+            raise ValueError("polar_alpha_thresh must be finite and in [-1.0, 1.0]")
+        if not math.isfinite(polar_max_drop_frac) or not (0.0 <= polar_max_drop_frac < 1.0):
+            raise ValueError("polar_max_drop_frac must be finite and in [0.0, 1.0)")
         source_signature = self._build_source_signature(
             embeddings_source, resume=resume
         )
@@ -137,6 +150,10 @@ class XTRWarp:
             indexing_chunk_size=indexing_chunk_size,
             compression_batch_size=compression_batch_size,
             cuda_kmeans=bool(use_triton_kmeans and device.startswith("cuda")),
+            angular_kmeans=angular_kmeans,
+            polar_prune=bool(polar_prune),
+            polar_alpha_thresh=float(polar_alpha_thresh),
+            polar_max_drop_frac=float(polar_max_drop_frac),
         )
         with embedding_path(embeddings_source, indexing_chunk_size) as source:
             if source is None:

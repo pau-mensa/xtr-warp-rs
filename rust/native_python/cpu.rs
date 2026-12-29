@@ -1,9 +1,10 @@
 use super::runtime_error;
 use crate::backend::cpu::{index::CpuIndex, search::CpuSearchOptions, CentroidLayout};
 use crate::indexing::{
-    self, BuildDevice, CentroidGrowthOptions, CodecTrainingOptions, FrozenBuildOptions,
-    KMeansOptions,
+    self, anisotropy::validate_polar_prune_config, BuildDevice, CentroidGrowthOptions,
+    CodecTrainingOptions, FrozenBuildOptions, KMeansOptions,
 };
+use crate::storage::metadata::{AngularKMeansMode, PolarPruneConfig};
 use crate::storage::tombstones::delete_from_index;
 use crate::storage::{
     compacted::CompactedLayout, embedding_source::NpyEmbeddingSource, npy::NpyHeader,
@@ -173,7 +174,9 @@ pub(super) fn build_from_centroids(
     max_points_per_centroid=256, kmeans_sample_max_bytes=2147483648,
     kmeans_data_chunk_size=32768, kmeans_centroid_chunk_size=8192,
     codec_sample_max_tokens=1000000, num_threads=1, indexing_chunk_size=256,
-    compression_batch_size=32768, resume=false, cuda_kmeans=false))]
+    compression_batch_size=32768, resume=false, cuda_kmeans=false,
+    angular_kmeans="auto", polar_prune=false, polar_alpha_thresh=0.988,
+    polar_max_drop_frac=0.25))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_index(
     py: Python<'_>,
@@ -195,11 +198,30 @@ pub(super) fn build_index(
     compression_batch_size: usize,
     resume: bool,
     cuda_kmeans: bool,
+    angular_kmeans: &str,
+    polar_prune: bool,
+    polar_alpha_thresh: f32,
+    polar_max_drop_frac: f32,
 ) -> PyResult<()> {
+    let angular_kmeans = angular_kmeans
+        .parse::<AngularKMeansMode>()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let polar_prune = if polar_prune {
+        let cfg = PolarPruneConfig {
+            alpha_thresh: polar_alpha_thresh,
+            max_drop_frac: polar_max_drop_frac,
+        };
+        validate_polar_prune_config(cfg)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Some(cfg)
+    } else {
+        None
+    };
     let options = FrozenBuildOptions {
         device: build_device(device, num_threads)?,
         indexing_chunk_size,
         compression_batch_size,
+        polar_prune,
         ..FrozenBuildOptions::default()
     };
     let training = CodecTrainingOptions {
@@ -216,6 +238,7 @@ pub(super) fn build_index(
         kmeans_data_chunk_size,
         kmeans_centroid_chunk_size,
         cuda_kmeans,
+        angular_kmeans,
     };
     py.detach(move || {
         indexing::build_index(
