@@ -16,9 +16,10 @@ const ROWS_PER_BLOCK: u32 = BLOCK_THREADS / 32;
 
 pub(super) fn function_name(nbits: u8) -> Result<&'static str> {
     match nbits {
+        1 => Ok("xtr_encode_assigned_1bit"),
         2 => Ok("xtr_encode_assigned_2bit"),
         4 => Ok("xtr_encode_assigned_4bit"),
-        _ => anyhow::bail!("nbits must be 2 or 4"),
+        _ => anyhow::bail!("nbits must be 1, 2, or 4"),
     }
 }
 
@@ -207,6 +208,7 @@ impl CudaResidualEncoder {
                 EncodedResiduals {
                     packed: Vec::new(),
                     norms: collect_norms.then(Vec::new),
+                    cap_scales: None,
                 },
             ));
         }
@@ -247,7 +249,14 @@ impl CudaResidualEncoder {
             } else {
                 Vec::new()
             };
-            Ok((assignments, EncodedResiduals { packed, norms }))
+            Ok((
+                assignments,
+                EncodedResiduals {
+                    packed,
+                    norms,
+                    cap_scales: None,
+                },
+            ))
         })();
         if result.is_err() && self.compute.synchronize().is_err() {
             std::mem::forget((
@@ -274,7 +283,7 @@ mod tests {
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
     fn native_encoder_matches_cpu_bytes_with_warp_and_row_tails() -> Result<()> {
         for dim in [8, 128, 136] {
-            for nbits in [2, 4] {
+            for nbits in [1, 2, 4] {
                 let centroids: Vec<_> = (0..3 * dim)
                     .map(|i| f16::from_f32((i % 19) as f32 * 0.0004))
                     .collect();
@@ -308,7 +317,7 @@ mod tests {
             }
         }
         let packed: Vec<u8> = (0..=255).collect();
-        for nbits in [2, 4] {
+        for nbits in [1, 2, 4] {
             let buckets = crate::backend::cpu::residual::decode_packed_bytes(&packed, nbits)?;
             let embeddings: Vec<_> = buckets
                 .into_iter()

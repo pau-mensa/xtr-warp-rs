@@ -60,8 +60,10 @@ const _: () = assert!(std::mem::align_of::<ScoreTile>() == 8);
 unsafe impl DeviceCopy for ScoreTile {}
 
 pub(super) struct ScoringKernels {
+    thread_1bit_d128: Function,
     thread_2bit_d128: Function,
     thread_4bit_d128: Function,
+    thread_1bit_generic: Function,
     thread_2bit_generic: Function,
     thread_4bit_generic: Function,
     warp_2bit_d128: Function,
@@ -71,8 +73,10 @@ pub(super) struct ScoringKernels {
 impl ScoringKernels {
     pub(super) fn load(module: &Arc<Module>) -> Result<Self> {
         Ok(Self {
+            thread_1bit_d128: module.load_function("xtr_score_1bit_d128")?,
             thread_2bit_d128: module.load_function("xtr_score_2bit_d128")?,
             thread_4bit_d128: module.load_function("xtr_score_4bit_d128")?,
+            thread_1bit_generic: module.load_function("xtr_score_1bit_generic")?,
             thread_2bit_generic: module.load_function("xtr_score_2bit_generic")?,
             thread_4bit_generic: module.load_function("xtr_score_4bit_generic")?,
             warp_2bit_d128: module.load_function("xtr_score_2bit_d128_warp")?,
@@ -82,8 +86,10 @@ impl ScoringKernels {
 
     fn get(&self, nbits: u8, dim: usize, variant: ScoreKernel) -> Result<&Function> {
         match (nbits, dim, variant) {
+            (1, 128, ScoreKernel::Thread) => Ok(&self.thread_1bit_d128),
             (2, 128, ScoreKernel::Thread) => Ok(&self.thread_2bit_d128),
             (4, 128, ScoreKernel::Thread) => Ok(&self.thread_4bit_d128),
+            (1, _, ScoreKernel::Thread) => Ok(&self.thread_1bit_generic),
             (2, _, ScoreKernel::Thread) => Ok(&self.thread_2bit_generic),
             (4, _, ScoreKernel::Thread) => Ok(&self.thread_4bit_generic),
             (2, 128, ScoreKernel::Warp) => Ok(&self.warp_2bit_d128),
@@ -100,7 +106,7 @@ impl CudaRuntime {
         dim: usize,
         nbits: u8,
     ) -> Result<CudaPackedIndex> {
-        ensure!(matches!(nbits, 2 | 4), "nbits must be 2 or 4");
+        ensure!(matches!(nbits, 1 | 2 | 4), "nbits must be 1, 2, or 4");
         let values_per_byte = 8 / nbits as usize;
         ensure!(
             dim > 0 && dim % values_per_byte == 0,
@@ -270,8 +276,8 @@ mod tests {
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
     fn batched_tiles_match_reference() -> Result<()> {
         let mut runtime = CudaRuntime::new(0)?;
-        for dim in [128, 96, 12] {
-            for nbits in [2, 4] {
+        for dim in [128, 96, 16] {
+            for nbits in [1, 2, 4] {
                 let packed_dim = dim * nbits as usize / 8;
                 let packed: Vec<u8> = (0..300 * packed_dim)
                     .map(|i| (i * 37 + i / packed_dim) as u8)
@@ -325,7 +331,7 @@ mod tests {
                     }
                 }
                 for variant in [ScoreKernel::Thread, ScoreKernel::Warp] {
-                    if dim != 128 && variant == ScoreKernel::Warp {
+                    if (dim != 128 || nbits == 1) && variant == ScoreKernel::Warp {
                         continue;
                     }
                     let out = runtime.score_cells(&index, &queries, &weights, &cells, variant)?;

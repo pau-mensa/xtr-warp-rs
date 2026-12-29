@@ -213,7 +213,15 @@ impl ShardedIndex {
                 &secondary_adaptive,
                 subsets,
             )?;
-            return self.refine_shortlists(primary, others, queries, tokens, options.k, shortlists);
+            return self.refine_shortlists(
+                primary,
+                others,
+                queries,
+                tokens,
+                options.k,
+                primary.resolve_nibble_lut(options.nibble_lut),
+                shortlists,
+            );
         }
         self.search_stage1(
             primary,
@@ -276,24 +284,29 @@ impl ShardedIndex {
         if primary.has_posting_map() {
             return Ok(());
         }
-        let mut global_sample = primary.sample_inv_norms()?;
+        let shared_scale = if primary.metadata.cap_codec.is_some() {
+            None
+        } else {
+            let mut global_sample = primary.sample_inv_norms()?;
+            for shard in others {
+                global_sample.extend(shard.sample_inv_norms()?);
+            }
+            if let Some(cpu) = &self.cpu {
+                global_sample.extend(cpu.sample_inv_norms()?);
+            }
+            Some(compute_inv_norm_scale(&global_sample))
+        };
+        primary.posting_map_with_scale(shared_scale)?;
         for shard in others {
-            global_sample.extend(shard.sample_inv_norms()?);
+            shard.posting_map_with_scale(shared_scale)?;
         }
         if let Some(cpu) = &self.cpu {
-            global_sample.extend(cpu.sample_inv_norms()?);
-        }
-        let shared_scale = compute_inv_norm_scale(&global_sample);
-        primary.posting_map_with_scale(Some(shared_scale))?;
-        for shard in others {
-            shard.posting_map_with_scale(Some(shared_scale))?;
-        }
-        if let Some(cpu) = &self.cpu {
-            cpu.posting_map_with_scale(Some(shared_scale))?;
+            cpu.posting_map_with_scale(shared_scale)?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn refine_shortlists(
         &self,
         primary: &CudaIndex,
@@ -301,6 +314,7 @@ impl ShardedIndex {
         queries: QueryInput<'_>,
         tokens: usize,
         top_k: usize,
+        nibble_lut: bool,
         shortlists: Vec<CpuSearchResult>,
     ) -> Result<Vec<CpuSearchResult>> {
         self.ensure_sharded_posting_maps(primary, others)?;
@@ -343,8 +357,13 @@ impl ShardedIndex {
             let slots: Vec<u32> = pids.iter().map(|&pid| slot_of(pid)).collect();
             let span = i * width..(i + 1) * width;
 
-            let (primary_maxima, primary_mask) =
-                primary.refine_shard_token_maxima(queries, span.clone(), tokens, &slots)?;
+            let (primary_maxima, primary_mask) = primary.refine_shard_token_maxima(
+                queries,
+                span.clone(),
+                tokens,
+                nibble_lut,
+                &slots,
+            )?;
             let total_entries = num_cands * tokens;
             if !others.is_empty() {
                 // SAFETY: each transfer initializes all `total_entries` floats before combine.
@@ -355,8 +374,13 @@ impl ShardedIndex {
                     )?
                 };
                 for shard in others {
-                    let (shard_maxima, _) =
-                        shard.refine_shard_token_maxima(queries, span.clone(), tokens, &slots)?;
+                    let (shard_maxima, _) = shard.refine_shard_token_maxima(
+                        queries,
+                        span.clone(),
+                        tokens,
+                        nibble_lut,
+                        &slots,
+                    )?;
                     copy_device_prefix(
                         &shard_maxima,
                         &shard.runtime.compute_stream,
@@ -475,11 +499,13 @@ impl ShardedIndex {
                     let count = tile.min(tokens - start);
                     let offset = i * width + start * dim;
                     let span = offset..offset + count * dim;
+                    let nibble_lut = primary.resolve_nibble_lut(options.nibble_lut);
                     primary.with_scored_tile(
                         &workspace.token,
                         queries,
                         span.clone(),
                         selection,
+                        nibble_lut,
                         primary_adaptive.map(|a| (a, i, start, tokens)),
                         documents,
                         filter.is_some(),
@@ -495,6 +521,7 @@ impl ShardedIndex {
                                         queries,
                                         span.clone(),
                                         selection,
+                                        nibble_lut,
                                         shard_adaptive.as_ref().map(|a| (a, i, start, tokens)),
                                         documents,
                                         filter.is_some(),
@@ -657,6 +684,11 @@ mod tests {
                 pid_width: 4,
                 pids: DeviceBuffer::from_host(stream, &bytes)?,
                 residuals: DeviceBuffer::from_host(stream, &packed)?,
+                cap_scales: None,
+                cap_w_device: None,
+                cap_sign: 1.0,
+                centroid_alphas: None,
+                dim_scales: None,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
                 deleted: HashSet::new(),
                 pole_u1: vec![0.0; 2],
@@ -682,6 +714,8 @@ mod tests {
                     doc_mean_norm: None,
                     angular_kmeans: false,
                     polar_prune: None,
+                    cap_codec: None,
+                    residual_dim_scales: false,
                 },
                 runtime,
             })

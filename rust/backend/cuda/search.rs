@@ -45,6 +45,10 @@ pub struct CudaSearchOptions {
     /// Optional fraction of lowest-`r_q` query tokens skipped in Stage 1 when
     /// Stage-2 refinement is active (must be in `[0.0, 1.0)`).
     pub stage1_skip_frac: f32,
+    /// Optional override for 4-bit nibble-grouped LUTs on sub-4-bit (`nbits=1,2`)
+    /// GPU kernels. `None` (default) applies the benchmark-gated policy: always on
+    /// for 1-bit, and on for 2-bit when average posting list length >= 256 rows.
+    pub nibble_lut: Option<bool>,
 }
 
 impl Default for CudaSearchOptions {
@@ -64,12 +68,21 @@ impl Default for CudaSearchOptions {
             refine_candidates: None,
             probe_weighting: ProbeWeighting::Uniform,
             stage1_skip_frac: 0.0,
+            nibble_lut: None,
         }
     }
 }
 
 pub(super) struct SearchKernels {
-    scatter: [Function; 4],
+    scatter_1bit_shared: Function,
+    scatter_1bit_nib_shared: Function,
+    scatter_1bit_nib_shared_bytes: Function,
+    scatter_2bit_shared: Function,
+    scatter_2bit_nib_shared: Function,
+    scatter_4bit_shared: Function,
+    scatter_1bit_generic: Function,
+    scatter_2bit_generic: Function,
+    scatter_4bit_generic: Function,
     mark_allowed: Function,
     sum: Function,
     add_baseline: Function,
@@ -84,12 +97,16 @@ pub(super) struct SearchKernels {
 impl SearchKernels {
     pub(super) fn load(module: &Arc<Module>) -> Result<Self> {
         Ok(Self {
-            scatter: [
-                module.load_function("xtr_scatter_2bit_shared")?,
-                module.load_function("xtr_scatter_4bit_shared")?,
-                module.load_function("xtr_scatter_2bit_generic")?,
-                module.load_function("xtr_scatter_4bit_generic")?,
-            ],
+            scatter_1bit_shared: module.load_function("xtr_scatter_1bit_shared")?,
+            scatter_1bit_nib_shared: module.load_function("xtr_scatter_1bit_nib_shared")?,
+            scatter_1bit_nib_shared_bytes: module
+                .load_function("xtr_scatter_1bit_nib_shared_bytes")?,
+            scatter_2bit_shared: module.load_function("xtr_scatter_2bit_shared")?,
+            scatter_2bit_nib_shared: module.load_function("xtr_scatter_2bit_nib_shared")?,
+            scatter_4bit_shared: module.load_function("xtr_scatter_4bit_shared")?,
+            scatter_1bit_generic: module.load_function("xtr_scatter_1bit_generic")?,
+            scatter_2bit_generic: module.load_function("xtr_scatter_2bit_generic")?,
+            scatter_4bit_generic: module.load_function("xtr_scatter_4bit_generic")?,
             mark_allowed: module.load_function("xtr_mark_allowed_documents")?,
             sum: module.load_function("xtr_sum_token_maxima")?,
             add_baseline: module.load_function("xtr_add_missing_similarity")?,
@@ -100,6 +117,35 @@ impl SearchKernels {
             #[cfg(feature = "native-python")]
             scatter_cpu: module.load_function("xtr_scatter_cpu_postings")?,
         })
+    }
+
+    fn scatter_fn(
+        &self,
+        nbits: u8,
+        dim: usize,
+        packed_width: usize,
+        nibble_lut: bool,
+    ) -> &Function {
+        let word_aligned = packed_width.is_multiple_of(size_of::<u64>());
+        let fits_shared = dim <= 128;
+        if nibble_lut && nbits < 4 {
+            match (nbits, fits_shared, word_aligned) {
+                (1, true, true) => &self.scatter_1bit_nib_shared,
+                (1, true, false) => &self.scatter_1bit_nib_shared_bytes,
+                (2, true, true) => &self.scatter_2bit_nib_shared,
+                _ => &self.scatter_4bit_generic,
+            }
+        } else {
+            match (nbits, fits_shared && word_aligned) {
+                (1, true) => &self.scatter_1bit_shared,
+                (2, true) => &self.scatter_2bit_shared,
+                (4, true) => &self.scatter_4bit_shared,
+                (1, false) => &self.scatter_1bit_generic,
+                (2, false) => &self.scatter_2bit_generic,
+                (4, false) => &self.scatter_4bit_generic,
+                _ => unreachable!("Validated residual width"),
+            }
+        }
     }
 }
 
@@ -198,6 +244,7 @@ impl CudaIndex {
             subsets,
             false,
         )?;
+        let nibble_lut = self.resolve_nibble_lut(options.nibble_lut);
         budget.run(batch.min(options.batch_size), tokens, |plan| {
             let workspace = SearchWorkspace::new(
                 self,
@@ -214,6 +261,7 @@ impl CudaIndex {
                     batch,
                     tokens,
                     selection,
+                    nibble_lut,
                     adaptive.as_ref(),
                     &workspace,
                     posting_map.as_deref(),
@@ -225,6 +273,7 @@ impl CudaIndex {
                     batch,
                     tokens,
                     selection,
+                    nibble_lut,
                     adaptive.as_ref(),
                     &workspace,
                     posting_map.as_deref(),
@@ -306,6 +355,7 @@ impl CudaIndex {
         batch: usize,
         tokens: usize,
         selection: SelectionOptions,
+        nibble_lut: bool,
         adaptive: Option<&DeviceAdaptiveProbes>,
         workspace: &SearchWorkspace,
         posting_map: Option<&CudaPostingMap>,
@@ -352,7 +402,14 @@ impl CudaIndex {
                         if let Some(filters) = subsets.filter(|filters| filters.len() > 1) {
                             self.upload_subset(&workspace.token, documents, &filters[first + i])?;
                         }
-                        self.enqueue_query_lut(queries, &workspace.token.lut, i * width, width)?;
+                        self.enqueue_query_lut(
+                            queries,
+                            &workspace.token.lut,
+                            i * width,
+                            width,
+                            nibble_lut,
+                            workspace.token.cap_scratch(),
+                        )?;
                         let view = QueryRanges::new(
                             selected,
                             ranges,
@@ -371,6 +428,7 @@ impl CudaIndex {
                                 scatter_args,
                                 documents,
                                 subsets.is_some(),
+                                nibble_lut,
                                 start,
                                 count,
                             )?;
@@ -405,8 +463,10 @@ impl CudaIndex {
                                     workspace.candidates,
                                     dense_ptr,
                                     workspace.token.lut.cu_deviceptr(),
+                                    workspace.token.cap_alpha_ptr(),
                                     mask_ptr,
                                     tokens,
+                                    nibble_lut,
                                     result.cu_deviceptr(),
                                 )?;
                             }
@@ -429,6 +489,7 @@ impl CudaIndex {
         batch: usize,
         tokens: usize,
         selection: SelectionOptions,
+        nibble_lut: bool,
         adaptive: Option<&DeviceAdaptiveProbes>,
         workspace: &SearchWorkspace,
         posting_map: Option<&CudaPostingMap>,
@@ -451,6 +512,7 @@ impl CudaIndex {
                         queries,
                         offset..offset + count * dim,
                         selection,
+                        nibble_lut,
                         adaptive.map(|a| (a, i, start, tokens)),
                         documents,
                         filter.is_some(),
@@ -477,6 +539,7 @@ impl CudaIndex {
                             queries,
                             i,
                             tokens,
+                            nibble_lut,
                             ranked,
                             &workspace.deleted,
                             workspace.candidates,
@@ -501,6 +564,7 @@ impl CudaIndex {
         query: QueryInput<'_>,
         span: Range<usize>,
         options: SelectionOptions,
+        nibble_lut: bool,
         adaptive_tile: Option<(&DeviceAdaptiveProbes, usize, usize, usize)>,
         documents: DocumentRange,
         filtered: bool,
@@ -544,13 +608,21 @@ impl CudaIndex {
                         tile_tokens,
                         options.nprobe,
                     )?;
-                    self.enqueue_query_lut(queries, &workspace.lut, 0, len)?;
+                    self.enqueue_query_lut(
+                        queries,
+                        &workspace.lut,
+                        0,
+                        len,
+                        nibble_lut,
+                        workspace.cap_scratch(),
+                    )?;
                     self.scatter_maxima(
                         workspace,
                         &ranges,
                         scatter_args,
                         documents,
                         filtered,
+                        nibble_lut,
                         0,
                         tile_tokens,
                     )?;
@@ -647,6 +719,7 @@ impl CudaIndex {
         adaptive: Option<AdaptiveScatterArgs>,
         documents: DocumentRange,
         filtered: bool,
+        nibble_lut: bool,
         start: usize,
         count: usize,
     ) -> Result<()> {
@@ -655,6 +728,20 @@ impl CudaIndex {
             &workspace.maxima,
             count * documents.count as usize,
         )?;
+        let cap_cfg = self.metadata.cap_codec;
+        let (cap_scales_ptr, selected_ids_ptr, centroid_alphas_ptr, query_alphas_ptr) =
+            if cap_cfg.is_some() {
+                (
+                    self.cap_scales.as_ref().map_or(0, DeviceBuffer::cu_deviceptr),
+                    ranges.ids,
+                    self.centroid_alphas
+                        .as_ref()
+                        .map_or(0, DeviceBuffer::cu_deviceptr),
+                    workspace.cap_alpha_ptr(),
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
         let mut ptrs = [
             self.residuals.cu_deviceptr(),
             self.pids.cu_deviceptr(),
@@ -673,6 +760,10 @@ impl CudaIndex {
             workspace.maxima.cu_deviceptr(),
             adaptive.map_or(0, |a| a.token_cell_offsets),
             adaptive.map_or(0, |a| a.cell_tokens),
+            cap_scales_ptr,
+            selected_ids_ptr,
+            centroid_alphas_ptr,
+            query_alphas_ptr,
         ];
         let packed_width = self.metadata.dim / (8 / usize::from(self.metadata.nbits));
         let mut values = [
@@ -686,21 +777,33 @@ impl CudaIndex {
             adaptive.map_or(0, |a| a.cell_offset_base),
             adaptive.map_or(0, |a| a.token_base),
         ];
+        let mut floats = match cap_cfg {
+            Some(cfg) => [
+                cfg.alpha_min,
+                cfg.alpha_step(),
+                cfg.scale_min,
+                cfg.scale_step(),
+            ],
+            None => [0.0f32; 4],
+        };
         let mut args = ptrs
             .iter_mut()
             .map(arg)
             .chain(values.iter_mut().map(arg))
+            .chain(floats.iter_mut().map(arg))
             .collect::<Vec<_>>();
-        // Shared LUTs fit up to 128 components. Whole-word strides
-        // keep every packed row aligned for the kernel's u64 loads.
-        let shared = self.metadata.dim <= 128 && packed_width.is_multiple_of(size_of::<u64>());
-        let variant = usize::from(!shared) * 2 + usize::from(self.metadata.nbits == 4);
+        let func = self.runtime.search.scatter_fn(
+            self.metadata.nbits,
+            self.metadata.dim,
+            packed_width,
+            nibble_lut,
+        );
         // SAFETY: the ranges and LUT were initialized on this stream. Every
         // posting maps to its token's distinct row of atomic document maxima.
         unsafe {
             launch(
                 &self.runtime,
-                &self.runtime.search.scatter[variant],
+                func,
                 workspace.score_grid,
                 LANES,
                 &mut args,
@@ -1067,6 +1170,8 @@ pub(super) fn read_ranked_results(
 pub(super) struct TokenWorkspace {
     pub(super) maxima: DeviceBuffer<u32>,
     pub(super) lut: DeviceBuffer<f32>,
+    pub(super) cap_q_tan: Option<DeviceBuffer<f32>>,
+    pub(super) cap_q_alpha: Option<DeviceBuffer<f32>>,
     allowed: DeviceBuffer<u8>,
     filter_upload: DeviceBuffer<i64>,
     pub(super) ranges: SearchRangeScratch,
@@ -1075,6 +1180,16 @@ pub(super) struct TokenWorkspace {
 }
 
 impl TokenWorkspace {
+    pub(super) fn cap_scratch(&self) -> Option<(&DeviceBuffer<f32>, &DeviceBuffer<f32>)> {
+        self.cap_q_tan.as_ref().zip(self.cap_q_alpha.as_ref())
+    }
+
+    pub(super) fn cap_alpha_ptr(&self) -> u64 {
+        self.cap_q_alpha
+            .as_ref()
+            .map_or(0, DeviceBuffer::cu_deviceptr)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         index: &CudaIndex,
@@ -1088,9 +1203,9 @@ impl TokenWorkspace {
         let docs = plan.documents as usize;
         let tile = plan.tokens;
         let lut_tokens = if plan.batch_selection { tokens } else { tile };
+        let nibble_lut = index.resolve_nibble_lut(options.nibble_lut);
         let lut_len = lut_tokens
-            .checked_mul(index.metadata.dim)
-            .and_then(|n| n.checked_mul(index.weights.len()))
+            .checked_mul(index.lut_floats_per_token(nibble_lut))
             .context("Query LUT size overflow")?;
         let score_grid = options
             .max_rows_per_query
@@ -1103,9 +1218,22 @@ impl TokenWorkspace {
         // SAFETY: the scatter and LUT kernels use only initialized regions
         // and all work uses the allocation stream.
         unsafe {
+            let (cap_q_tan, cap_q_alpha) = if index.metadata.cap_codec.is_some() {
+                (
+                    Some(DeviceBuffer::uninitialized_async(
+                        stream,
+                        lut_tokens * index.metadata.dim,
+                    )?),
+                    Some(DeviceBuffer::uninitialized_async(stream, lut_tokens)?),
+                )
+            } else {
+                (None, None)
+            };
             Ok(Self {
                 maxima: DeviceBuffer::uninitialized_async(stream, tile * docs)?,
                 lut: DeviceBuffer::uninitialized_async(stream, lut_len)?,
+                cap_q_tan,
+                cap_q_alpha,
                 allowed: DeviceBuffer::uninitialized_async(
                     stream,
                     if subsets.is_some() { docs } else { 0 },
@@ -1269,6 +1397,7 @@ pub(super) struct QueryRanges {
     begins: u64,
     counts: u64,
     tile_ends: u64,
+    ids: u64,
     scores: u64,
     mse: u64,
     nprobe: u32,
@@ -1293,6 +1422,7 @@ impl QueryRanges {
             begins: postings.begins.slice(range.clone())?.cu_deviceptr(),
             counts: postings.counts.slice(range.clone())?.cu_deviceptr(),
             tile_ends: postings.tile_ends.slice(range.clone())?.cu_deviceptr(),
+            ids: selected.ids.slice(range.clone())?.cu_deviceptr(),
             scores: selected.scores.slice(range)?.cu_deviceptr(),
             mse: selected
                 .mse

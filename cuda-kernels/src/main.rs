@@ -28,6 +28,29 @@ fn reverse_4bit(code: u8) -> u8 {
     ((swapped & 0x3) << 2) | ((swapped & 0xc) >> 2)
 }
 
+/// Expand each byte to eight 1-bit bucket IDs in index dimension order (MSB-first).
+///
+/// Safety: `packed` covers `count` bytes, `decoded` covers `8 * count`
+/// writable bytes, and the two allocations are disjoint.
+#[kernel]
+pub unsafe fn xtr_decode_1bit(packed: *const u8, decoded: *mut u8, count: u32) {
+    let i = thread::index_1d().get();
+    if i < count as usize {
+        unsafe {
+            let byte = *packed.add(i);
+            let out = decoded.add(8 * i);
+            *out = (byte >> 7) & 1;
+            *out.add(1) = (byte >> 6) & 1;
+            *out.add(2) = (byte >> 5) & 1;
+            *out.add(3) = (byte >> 4) & 1;
+            *out.add(4) = (byte >> 3) & 1;
+            *out.add(5) = (byte >> 2) & 1;
+            *out.add(6) = (byte >> 1) & 1;
+            *out.add(7) = byte & 1;
+        }
+    }
+}
+
 /// Expand each byte to four 2-bit bucket IDs in index dimension order.
 ///
 /// Safety: `packed` covers `count` bytes, `decoded` covers `4 * count`

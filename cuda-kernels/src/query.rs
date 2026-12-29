@@ -98,3 +98,47 @@ pub unsafe fn xtr_query_pole_stats(
         }
     }
 }
+
+/// Apply the Householder pole-alignment reflection `H q = sign * (q - 2 (w^T q) w)`
+/// to every query token, storing `out_alpha[token] = (H q)[0]` and the tangent
+/// query `out_tan[token, 0] = 0.0`, `out_tan[token, 1..dim] = (H q)[1..dim]`.
+#[kernel]
+pub unsafe fn xtr_householder_query(
+    input: *const f32,
+    w: *const f32,
+    out_tan: *mut f32,
+    out_alpha: *mut f32,
+    dim: u32,
+    sign: f32,
+) {
+    let token = thread::blockIdx_x() as usize;
+    let lane = thread::threadIdx_x() as usize;
+    let d = dim as usize;
+    let src = unsafe { input.add(token * d) };
+    let dst = unsafe { out_tan.add(token * d) };
+    let mut dot = 0.0f32;
+    let mut i = lane;
+    while i < d {
+        dot += unsafe { *src.add(i) * *w.add(i) };
+        i += 32;
+    }
+    dot += f32::from_bits(warp::shuffle_xor(dot.to_bits(), 16));
+    dot += f32::from_bits(warp::shuffle_xor(dot.to_bits(), 8));
+    dot += f32::from_bits(warp::shuffle_xor(dot.to_bits(), 4));
+    dot += f32::from_bits(warp::shuffle_xor(dot.to_bits(), 2));
+    dot += f32::from_bits(warp::shuffle_xor(dot.to_bits(), 1));
+    let two_dot = 2.0f32 * dot;
+    let mut i = lane;
+    while i < d {
+        let val = sign * (unsafe { *src.add(i) - two_dot * *w.add(i) });
+        if i == 0 {
+            unsafe {
+                *out_alpha.add(token) = val;
+                *dst = 0.0f32;
+            }
+        } else {
+            unsafe { *dst.add(i) = val };
+        }
+        i += 32;
+    }
+}

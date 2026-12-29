@@ -61,7 +61,9 @@ unsafe fn encode<const NBITS: u8>(
             let center = unsafe { f16::from_bits(*centroid.add(start + offset)) };
             let residual = (input - center) as f32;
             let code = unsafe { bucket::<NBITS>(residual, cutoffs) };
-            let reversed = if NBITS == 2 {
+            let reversed = if NBITS == 1 {
+                code
+            } else if NBITS == 2 {
                 reverse_2bit(code)
             } else {
                 reverse_4bit(code)
@@ -83,6 +85,33 @@ unsafe fn encode<const NBITS: u8>(
         if lane == 0 {
             unsafe { *norms.add(row) = sqrt_rn_f32(sum) };
         }
+    }
+}
+
+#[kernel]
+pub unsafe fn xtr_encode_assigned_1bit(
+    embeddings: *const u16,
+    centroids: *const u16,
+    assignments: *const i64,
+    cutoffs: *const f32,
+    packed: *mut u8,
+    norms: *mut f32,
+    rows: u32,
+    dim: u32,
+    centroid_count: u32,
+) {
+    unsafe {
+        encode::<1>(
+            embeddings,
+            centroids,
+            assignments,
+            cutoffs,
+            packed,
+            norms,
+            rows,
+            dim,
+            centroid_count,
+        )
     }
 }
 
