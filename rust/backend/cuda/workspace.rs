@@ -1,9 +1,11 @@
 //! Size CUDA retrieval scratch against the free memory of each device.
 
 use super::{
+    refine::RefineWorkspace,
     selector::{selection_scratch_per_token, ScoreRanker},
     CudaIndex, CudaRuntime, CudaSearchOptions, SelectionOptions,
 };
+use crate::storage::posting_map::effective_refine_depth;
 use anyhow::{bail, Context, Result};
 use cuda_core::{sys, DriverError};
 
@@ -26,6 +28,7 @@ pub(super) struct WorkspaceBudget<'a> {
     lut_per_token: usize,
     documents: u32,
     k: usize,
+    refine_depth: usize,
     candidates: u32,
     deleted: usize,
     filter_ids: Option<usize>,
@@ -55,6 +58,8 @@ impl<'a> WorkspaceBudget<'a> {
         let documents = primary.documents.count;
         let deleted = primary.deleted.len();
         let (k, candidates) = rank_limits(search, documents, deleted);
+        let refine_depth =
+            effective_refine_depth(search.refine_candidates, k).min(documents as usize);
         let centroids = primary.metadata.num_centroids;
         let dim = primary.metadata.dim;
         Ok(Self {
@@ -67,6 +72,7 @@ impl<'a> WorkspaceBudget<'a> {
             lut_per_token: dim * primary.weights.len() * size_of::<f32>(),
             documents,
             k,
+            refine_depth,
             candidates,
             deleted,
             filter_ids: subsets.map(|sets| sets.iter().map(Vec::len).max().unwrap_or(0)),
@@ -231,12 +237,28 @@ impl<'a> WorkspaceBudget<'a> {
 
         let [first, second] =
             ScoreRanker::capacity(plan.documents, self.candidates.min(plan.documents))?;
+        let refine_bytes = if self.refine_depth > 0 {
+            let maxima_tokens = if plan.batch_selection {
+                query_tokens
+            } else {
+                plan.tokens
+            };
+            RefineWorkspace::required_bytes(
+                self.refine_depth,
+                self.k,
+                maxima_tokens,
+                !plan.batch_selection,
+            )?
+        } else {
+            0
+        };
         let primary = [
             token_scratch,
             (docs + 1) * 4,
             (first + second) * 8,
             self.deleted.saturating_mul(8),
             self.k.saturating_mul(plan.batch).saturating_mul(16),
+            refine_bytes,
             if self.devices.len() > 1 { maxima } else { 0 },
             if plan.documents < self.documents {
                 self.candidates as usize * 16
@@ -282,11 +304,14 @@ pub(super) fn rank_limits(
     documents: u32,
     deleted: usize,
 ) -> (usize, u32) {
-    let k = options.k.min(documents as usize);
-    let candidates = k
+    let docs = documents as usize;
+    let k = options.k.min(docs);
+    let refine_depth = effective_refine_depth(options.refine_candidates, k).min(docs);
+    let target = k.max(refine_depth);
+    let candidates = target
         .max(options.max_candidates)
-        .min(k.saturating_add(deleted))
-        .min(documents as usize) as u32;
+        .min(target.saturating_add(deleted))
+        .min(docs) as u32;
     (k, candidates)
 }
 

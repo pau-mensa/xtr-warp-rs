@@ -1,8 +1,8 @@
 //! CUDA-owned snapshots of the existing compacted index format.
 
 use super::{
-    CudaCentroidIndex, CudaPostingSizes, CudaRuntime, DenseKernel, PreparedPostingRanges,
-    SelectionOptions,
+    refine::CudaPostingMap, CudaCentroidIndex, CudaPostingSizes, CudaRuntime, DenseKernel,
+    PreparedPostingRanges, SelectionOptions,
 };
 use crate::storage::{
     compacted::{open_compacted_pids, CompactedLayout},
@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 const UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 
@@ -27,16 +28,20 @@ pub struct CudaIndex {
     pub(super) centroids: CudaCentroidIndex,
     pub(super) sizes: CudaPostingSizes,
     pub(super) local_sizes: Option<CudaPostingSizes>,
+    pub(super) local_cell_sizes: Vec<i64>,
     pub(super) pids: DeviceBuffer<u8>,
     pub(super) pid_width: u32,
     pub(super) residuals: DeviceBuffer<u8>,
     pub(super) weights: DeviceBuffer<f32>,
     pub(super) deleted: HashSet<i64>,
+    pub(super) document_ids: DocumentIds,
     pub(super) documents: DeviceDocumentIds,
+    pub(super) posting_map: Mutex<Option<Arc<CudaPostingMap>>>,
 }
 
 /// Slot order follows unsigned-free, nonnegative passage ID order. Dense
 /// indexes can address slots directly, while sparse IDs use a sorted table.
+#[derive(Clone)]
 pub(super) enum DocumentIds {
     Dense(u32),
     Sparse(Vec<i64>),
@@ -131,12 +136,12 @@ impl CudaIndex {
         )?;
         let centroids = runtime.upload_centroids(&centroids, metadata.dim)?;
         let sizes = runtime.upload_posting_sizes(&layout.sizes)?;
-        let local_sizes = if cells == (0..layout.sizes.len()) {
-            None
+        let (local_sizes, local_cell_sizes) = if cells == (0..layout.sizes.len()) {
+            (None, layout.sizes.clone())
         } else {
             let mut list_sizes = vec![0; layout.sizes.len()];
             list_sizes[cells.clone()].copy_from_slice(&layout.sizes[cells.clone()]);
-            Some(runtime.upload_posting_sizes(&list_sizes)?)
+            (Some(runtime.upload_posting_sizes(&list_sizes)?), list_sizes)
         };
         let weights = read_floats(
             &index_path.join("bucket_weights.npy"),
@@ -172,20 +177,64 @@ impl CudaIndex {
             .upload_payload(&mut residual_file, residual_bytes, staging)
             .context("Uploading packed residuals")?;
         let deleted = load_tombstones(index_path)?;
-        let documents = documents.upload(&runtime)?;
+        let device_documents = documents.upload(&runtime)?;
         Ok(Self {
             runtime,
             metadata,
             centroids,
             sizes,
             local_sizes,
+            local_cell_sizes,
             pids,
             pid_width: u32::try_from(pid_header.dtype.element_size())?,
             residuals,
             weights,
             deleted,
-            documents,
+            document_ids: documents.clone(),
+            documents: device_documents,
+            posting_map: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn posting_map(&self) -> Result<Arc<CudaPostingMap>> {
+        self.posting_map_with_scale(None)
+    }
+
+    pub(crate) fn posting_map_with_scale(
+        &self,
+        scale_override: Option<(f32, f32)>,
+    ) -> Result<Arc<CudaPostingMap>> {
+        let mut guard = self
+            .posting_map
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA posting map lock poisoned"))?;
+        if let Some(map) = guard.as_ref() {
+            return Ok(Arc::clone(map));
+        }
+        let built = Arc::new(CudaPostingMap::build(self, scale_override)?);
+        *guard = Some(Arc::clone(&built));
+        Ok(built)
+    }
+
+    #[cfg(feature = "native-python")]
+    pub(super) fn has_posting_map(&self) -> bool {
+        self.posting_map
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some())
+    }
+
+    #[cfg(feature = "native-python")]
+    pub(super) fn sample_inv_norms(&self) -> Result<Vec<f32>> {
+        CudaPostingMap::sample_inv_norms(self)
+    }
+
+    pub fn posting_map_bytes(&self) -> usize {
+        self.posting_map
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|map| map.resident_bytes()))
+            .unwrap_or(0)
     }
 
     pub fn metadata(&self) -> &IndexMetadata {
@@ -220,6 +269,7 @@ impl CudaIndex {
                 .sparse
                 .as_ref()
                 .map_or(0, DeviceBuffer::num_bytes)
+            + self.posting_map_bytes()
     }
 
     /// Prepare posting ranges from the saved centroid and offset tables.

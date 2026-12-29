@@ -20,7 +20,7 @@ unsafe fn lower_bound(ids: *const i64, len: usize, pid: i64) -> usize {
 }
 
 #[inline(always)]
-unsafe fn contains(ids: *const i64, len: usize, pid: i64) -> bool {
+pub(crate) unsafe fn contains(ids: *const i64, len: usize, pid: i64) -> bool {
     let pos = unsafe { lower_bound(ids, len, pid) };
     pos < len && unsafe { *ids.add(pos) == pid }
 }

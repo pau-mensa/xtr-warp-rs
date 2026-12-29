@@ -128,13 +128,13 @@ impl ScoreRanker {
 
 /// Shape for one level of token-local, sorted centroid runs.
 #[derive(Clone, Copy)]
-struct Runs {
-    count: u32,
-    width: u32,
+pub(super) struct Runs {
+    pub(super) count: u32,
+    pub(super) width: u32,
 }
 
 impl Runs {
-    fn next(self, prefix: u32) -> Self {
+    pub(super) fn next(self, prefix: u32) -> Self {
         Self {
             count: self.count.div_ceil(2),
             width: self.width.saturating_mul(2).min(prefix),
@@ -148,7 +148,7 @@ impl Runs {
             .context("Centroid prefix storage size overflow")
     }
 
-    fn capacity(mut self, prefix: u32, tokens: u32) -> Result<[usize; 2]> {
+    pub(super) fn capacity(mut self, prefix: u32, tokens: u32) -> Result<[usize; 2]> {
         let mut capacity = [0; 2];
         let mut slot = 0;
         loop {
@@ -231,8 +231,8 @@ impl DeviceSelection {
 }
 
 pub(super) struct SelectionScratch {
-    mask: DeviceBuffer<u8>,
-    dense: DeviceBuffer<f32>,
+    pub(super) mask: DeviceBuffer<u8>,
+    pub(super) dense: DeviceBuffer<f32>,
     keys: [DeviceBuffer<i64>; 2],
     output: DeviceSelection,
 }
@@ -498,7 +498,7 @@ impl SelectionKernels {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn merge_runs(
+    pub(super) fn merge_runs(
         &self,
         stream: &Stream,
         input: &DeviceBuffer<i64>,

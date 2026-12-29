@@ -300,6 +300,12 @@ mod tests {
             let sizes = runtime.upload_posting_sizes(&counts)?;
             let stream = &runtime.compute_stream;
             let mut index = CudaIndex {
+                document_ids: {
+                    let mut unique = pids.clone();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    super::super::index::DocumentIds::Sparse(unique)
+                },
                 documents: {
                     let mut unique = pids.clone();
                     unique.sort_unstable();
@@ -312,11 +318,13 @@ mod tests {
                 centroids,
                 sizes,
                 local_sizes: None,
+                local_cell_sizes: counts.to_vec(),
                 pids: DeviceBuffer::from_host(stream, &pid_bytes)?,
                 residuals: DeviceBuffer::from_host(stream, &packed)?,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
                 deleted: Default::default(),
                 pid_width: pid_width as u32,
+                posting_map: std::sync::Mutex::new(None),
                 runtime,
                 metadata: IndexMetadata {
                     num_chunks: 0,

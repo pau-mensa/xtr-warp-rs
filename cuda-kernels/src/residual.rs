@@ -65,7 +65,7 @@ unsafe fn byte_score<const NBITS: u8>(lut: *const f32, byte: u8, i: usize) -> f3
 }
 
 #[inline(always)]
-unsafe fn packed_score<const NBITS: u8>(
+pub(crate) unsafe fn packed_score<const NBITS: u8>(
     lut: *const f32,
     row: *const u8,
     packed_dim: usize,
@@ -99,7 +99,7 @@ unsafe fn score_thread<const NBITS: u8>(
 }
 
 #[inline(always)]
-unsafe fn stage_lut(global: *const f32, shared: *mut f32, token: u32, len: usize) {
+pub(crate) unsafe fn stage_lut(global: *const f32, shared: *mut f32, token: u32, len: usize) {
     let src = unsafe { global.add(token as usize * len) };
     let mut i = thread::threadIdx_x() as usize;
     while i < len {
@@ -406,7 +406,7 @@ range_kernel_generic!(xtr_score_ranges_4bit_generic, 4, 32);
 // CUDA allocations are aligned. For whole-word rows load eight packed
 // bytes at a time, retaining the exact FP32 addition order of packed_score.
 #[inline(always)]
-unsafe fn score_words<const NBITS: u8>(
+pub(crate) unsafe fn score_words<const NBITS: u8>(
     lut: *const f32,
     row: *const u8,
     packed_dim: usize,
