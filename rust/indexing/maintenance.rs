@@ -1,5 +1,6 @@
 //! Native full maintenance over the standard chunk files.
 
+use super::anisotropy::{project_tangent_rows_f32, ANGULAR_CENTROIDS_FILE};
 use super::codec::write_f32;
 use crate::backend::cpu::{codec_stats::nearest_rank_75, residual::decode_packed_bytes};
 use crate::storage::{
@@ -8,6 +9,7 @@ use crate::storage::{
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
     metadata::IndexMetadata,
     npy::{read_floats, read_integer_vector, write_header, Dtype, NpyHeader},
+    pole::POLE_FILE,
     posting_publish::{new_stage, publish, stage_file, IndexWriter, MaintenanceFiles, POSTINGS},
     tombstones::load_tombstones,
 };
@@ -62,6 +64,22 @@ pub fn append_centroids(index_path: &Path, values: &[f32], dim: usize) -> Result
         dim,
         metadata.num_centroids,
     )?;
+    let mut angular_centroids = false;
+    if index_path.join(ANGULAR_CENTROIDS_FILE).try_exists()?
+        && index_path.join(POLE_FILE).try_exists()?
+    {
+        let pole = read_floats(&index_path.join(POLE_FILE), &[i64::try_from(dim)?])?;
+        let tangent = project_tangent_rows_f32(values, dim, &pole);
+        stage_centroid_file(
+            index_path,
+            stage.path(),
+            ANGULAR_CENTROIDS_FILE,
+            &tangent,
+            dim,
+            metadata.num_centroids,
+        )?;
+        angular_centroids = true;
+    }
     write_integers(&stage.path().join(POSTINGS[2]), &sizes)?;
     write_integers(&stage.path().join(POSTINGS[3]), &offsets)?;
     publish(
@@ -73,6 +91,7 @@ pub fn append_centroids(index_path: &Path, values: &[f32], dim: usize) -> Result
         Some(&metadata),
         MaintenanceFiles {
             centroid_growth: true,
+            angular_centroids,
             ..MaintenanceFiles::default()
         },
     )
@@ -85,9 +104,20 @@ pub(super) fn stage_centroid_table(
     dim: usize,
     count: usize,
 ) -> Result<()> {
-    let mut existing = File::open(index.join("centroids.npy"))?;
+    stage_centroid_file(index, stage, "centroids.npy", values, dim, count)
+}
+
+pub(super) fn stage_centroid_file(
+    index: &Path,
+    stage: &Path,
+    name: &str,
+    values: &[f32],
+    dim: usize,
+    count: usize,
+) -> Result<()> {
+    let mut existing = File::open(index.join(name))?;
     let header = NpyHeader::read(&mut existing)?;
-    let mut out = BufWriter::new(File::create(stage.join("centroids.npy"))?);
+    let mut out = BufWriter::new(File::create(stage.join(name))?);
     write_header(&mut out, header.dtype, &[count, dim])?;
     ensure!(
         io::copy(&mut existing, &mut out)? == header.data_len,
@@ -147,7 +177,7 @@ fn compact_with_progress(
         &deleted,
         packed_dim,
     )?;
-    let pruned = prune_centroids(index_path, stage.path(), &metadata)?;
+    let (pruned, angular_pruned) = prune_centroids(index_path, stage.path(), &metadata)?;
     if let Some(count) = pruned {
         metadata.num_centroids = count;
     }
@@ -179,6 +209,7 @@ fn compact_with_progress(
         MaintenanceFiles {
             previous_chunks: Some(previous_chunks),
             centroids: pruned.is_some(),
+            angular_centroids: angular_pruned,
             codec_stats,
             clear_tombstones: deleted.into_iter().collect(),
             ..MaintenanceFiles::default()
@@ -290,6 +321,7 @@ fn filter_chunks(
                 num_embeddings: rows,
                 embedding_offset: row_offset,
                 embedding_sum: None,
+                unpruned_embeddings: None,
             },
         )?;
         doc_offset = doc_offset
@@ -335,7 +367,11 @@ fn write_integers(path: &Path, values: &[i64]) -> Result<()> {
     Ok(out.flush()?)
 }
 
-fn prune_centroids(root: &Path, stage: &Path, metadata: &IndexMetadata) -> Result<Option<usize>> {
+fn prune_centroids(
+    root: &Path,
+    stage: &Path,
+    metadata: &IndexMetadata,
+) -> Result<(Option<usize>, bool)> {
     let count = metadata.num_centroids;
     let source = root.join("centroids.npy");
     let header = NpyHeader::open(&source)?;
@@ -368,7 +404,7 @@ fn prune_centroids(root: &Path, stage: &Path, metadata: &IndexMetadata) -> Resul
         }
     }
     if kept == count {
-        return Ok(None);
+        return Ok((None, false));
     }
     copy_ranges(
         &source,
@@ -377,6 +413,23 @@ fn prune_centroids(root: &Path, stage: &Path, metadata: &IndexMetadata) -> Resul
         &[kept, metadata.dim],
         &keep,
     )?;
+    let ang_source = root.join(ANGULAR_CENTROIDS_FILE);
+    let mut angular_pruned = false;
+    if ang_source.try_exists()? {
+        let ang_header = NpyHeader::open(&ang_source)?;
+        if matches!(ang_header.dtype, Dtype::F16 | Dtype::F32 | Dtype::F64)
+            && ang_header.shape == [i64::try_from(count)?, i64::try_from(metadata.dim)?]
+        {
+            copy_ranges(
+                &ang_source,
+                &stage.join(ANGULAR_CENTROIDS_FILE),
+                &ang_header,
+                &[kept, metadata.dim],
+                &keep,
+            )?;
+            angular_pruned = true;
+        }
+    }
     for chunk in 0..metadata.num_chunks {
         let path = stage.join(format!("{chunk}.codes.npy"));
         let header = NpyHeader::open(&path)?;
@@ -397,7 +450,7 @@ fn prune_centroids(root: &Path, stage: &Path, metadata: &IndexMetadata) -> Resul
         }
         replacement.persist(path)?;
     }
-    Ok(Some(kept))
+    Ok((Some(kept), angular_pruned))
 }
 
 fn visit_codes(path: &Path, mut visit: impl FnMut(i64) -> Result<()>) -> Result<()> {

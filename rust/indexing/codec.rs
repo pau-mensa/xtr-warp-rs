@@ -1,5 +1,6 @@
 //! Train residual parameters from a bounded held-out sample of the NPY source.
 
+use super::anisotropy::{project_tangent_rows_f16, ANGULAR_CENTROIDS_FILE};
 use super::{decode_half_values, BuildDevice};
 use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,
@@ -55,6 +56,7 @@ pub(super) fn train(
     fit(
         source,
         read_floats(centroids_path, &[count, width])?,
+        None,
         snapshot,
         options,
         device,
@@ -64,6 +66,7 @@ pub(super) fn train(
 pub(super) fn fit(
     source: &NpyEmbeddingSource,
     centroids: Vec<f32>,
+    angular: Option<(&[f32], &[f32])>,
     snapshot: &Path,
     options: CodecTrainingOptions,
     device: BuildDevice,
@@ -81,12 +84,27 @@ pub(super) fn fit(
     );
     let count = centroids.len() / dim;
     let heldout = heldout_embeddings(source, options.codec_sample_max_tokens, options.seed)?;
-    let (buckets, average, threshold) = match device {
-        BuildDevice::Cpu { num_threads } => {
+    let angular_f16 = angular.map(|(ang, pole)| {
+        let ang_c: Vec<f16> = ang.iter().map(|&v| f16::from_f32(v)).collect();
+        let tan_h = project_tangent_rows_f16(&heldout, dim, pole);
+        (ang_c, tan_h)
+    });
+    let (buckets, average, threshold) = match (&angular_f16, device) {
+        (Some((ang_c, tan_h)), BuildDevice::Cpu { num_threads }) => {
+            let codes = CpuCentroidAssigner::new(dim, ang_c, num_threads)?.assign(tan_h)?;
+            cpu_statistics_with_codes(dim, &centroids, &heldout, &codes, options.nbits)?
+        },
+        (None, BuildDevice::Cpu { num_threads }) => {
             cpu_statistics(dim, &centroids, &heldout, options.nbits, num_threads)?
         },
         #[cfg(feature = "cuda")]
-        BuildDevice::Cuda { ordinal } => {
+        (Some((ang_c, tan_h)), BuildDevice::Cuda { ordinal }) => {
+            let codes =
+                crate::backend::cuda::CudaCentroidAssigner::new(ordinal, dim, ang_c)?.assign(tan_h)?;
+            cpu_statistics_with_codes(dim, &centroids, &heldout, &codes, options.nbits)?
+        },
+        #[cfg(feature = "cuda")]
+        (None, BuildDevice::Cuda { ordinal }) => {
             crate::backend::cuda::codec::fit(ordinal, dim, &centroids, &heldout, options.nbits)?
         },
     };
@@ -97,6 +115,14 @@ pub(super) fn fit(
         file.write_all(&value.to_bits().to_le_bytes())?;
     }
     file.flush()?;
+    if let Some((ang_c, _)) = &angular_f16 {
+        let mut ang_file = BufWriter::new(File::create(snapshot.join(ANGULAR_CENTROIDS_FILE))?);
+        write_header(&mut ang_file, Dtype::F16, &[count, dim])?;
+        for value in ang_c {
+            ang_file.write_all(&value.to_bits().to_le_bytes())?;
+        }
+        ang_file.flush()?;
+    }
     write_f32(
         snapshot,
         "bucket_cutoffs.npy",
@@ -123,6 +149,8 @@ pub(super) fn fit(
         dim,
         created_at: String::new(),
         doc_mean_norm: None,
+        angular_kmeans: angular_f16.is_some(),
+        polar_prune: None,
     })
 }
 
@@ -134,10 +162,20 @@ fn cpu_statistics(
     num_threads: usize,
 ) -> Result<(BucketParameters, Vec<f32>, f32)> {
     let codes = CpuCentroidAssigner::new(dim, centroids, num_threads)?.assign(heldout)?;
+    cpu_statistics_with_codes(dim, centroids, heldout, &codes, nbits)
+}
+
+fn cpu_statistics_with_codes(
+    dim: usize,
+    centroids: &[f16],
+    heldout: &[f16],
+    codes: &[i64],
+    nbits: u8,
+) -> Result<(BucketParameters, Vec<f32>, f32)> {
     let mut residuals = Vec::with_capacity(heldout.len());
     let mut norms = Vec::with_capacity(codes.len());
     let mut absolute_sums = vec![0.0f64; dim];
-    for (embedding, &code) in heldout.chunks_exact(dim).zip(&codes) {
+    for (embedding, &code) in heldout.chunks_exact(dim).zip(codes) {
         let start = usize::try_from(code)? * dim;
         let mut squared_norm = 0.0;
         for ((&value, &center), sum) in embedding

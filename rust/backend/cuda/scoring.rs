@@ -343,6 +343,8 @@ mod tests {
                     dim,
                     created_at: String::new(),
                     doc_mean_norm: None,
+                    angular_kmeans: false,
+                    polar_prune: None,
                 },
             };
             let mut queries = vec![0.0; 3 * tokens * dim];

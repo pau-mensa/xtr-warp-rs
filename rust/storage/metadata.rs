@@ -1,4 +1,54 @@
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+/// Mode for build-time Decoupled Angular Tangent K-Means.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AngularKMeansMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl FromStr for AngularKMeansMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            _ => bail!("angular_kmeans must be 'auto', 'always', or 'never', got {value:?}"),
+        }
+    }
+}
+
+/// Configuration for self-controlling Polar-Core Document Token Pruning.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct PolarPruneConfig {
+    pub alpha_thresh: f32,
+    pub max_drop_frac: f32,
+}
+
+impl Default for PolarPruneConfig {
+    fn default() -> Self {
+        Self {
+            alpha_thresh: 0.988,
+            max_drop_frac: 0.25,
+        }
+    }
+}
+
+impl PartialEq for PolarPruneConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.alpha_thresh.to_bits() == other.alpha_thresh.to_bits()
+            && self.max_drop_frac.to_bits() == other.max_drop_frac.to_bits()
+    }
+}
+
+impl Eq for PolarPruneConfig {}
 
 /// Canonical on-disk + in-memory representation of `metadata.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +68,13 @@ pub struct IndexMetadata {
     /// `pole_u1.npy`. Absent (`None`) on v3.0.0 and older indexes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_mean_norm: Option<f32>,
+    /// Whether Decoupled Angular Tangent K-Means was used to build this index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub angular_kmeans: bool,
+    /// Optional Polar-Core Document Token Pruning settings persisted so
+    /// incremental `add`/`update` matches initial build density.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polar_prune: Option<PolarPruneConfig>,
 }
 
 impl IndexMetadata {
