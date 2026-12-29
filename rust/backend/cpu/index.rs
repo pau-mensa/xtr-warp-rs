@@ -2,7 +2,7 @@
 
 use super::dense::{CentroidLayout, CentroidTable};
 use crate::storage::{
-    compacted::CompactedLayout,
+    compacted::{open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
     tombstones::load_tombstones,
@@ -130,12 +130,8 @@ impl CpuIndex {
             .iter()
             .map(|&offset| usize::try_from(offset.clamp(rows.start, rows.end) - rows.start))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut pid_file = File::open(&layout.codes_path)?;
-        let header = NpyHeader::read(&mut pid_file)?;
-        ensure!(
-            header.shape == [metadata.num_embeddings],
-            "Compacted PID layout changed during load"
-        );
+        let (mut pid_file, header) =
+            open_compacted_pids(&layout.codes_path, metadata.num_embeddings)?;
         let bytes = PostingBytes::load(&mut pid_file, &header, rows.clone(), mmap)?;
         let pids = match header.dtype {
             Dtype::I32 => PidRows::I32(bytes),
@@ -297,6 +293,89 @@ mod tests {
         let filtered = index.search(&query, 1, 3, &options, Some(&[vec![big_pid]]))?;
         assert_eq!(filtered[0].passage_ids, [big_pid]);
         assert_eq!(filtered[0].scores, [1.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn loads_i32_and_i64_boundary_pids_with_mmap_and_partitions() -> Result<()> {
+        let max_i32 = i64::from(i32::MAX);
+        let over_i32 = max_i32 + 1;
+        for (dtype, high_pid) in [(Dtype::I32, max_i32), (Dtype::I64, over_i32)] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path();
+            IndexMetadata {
+                num_chunks: 1,
+                nbits: 2,
+                num_partitions: 2,
+                num_embeddings: 4,
+                avg_doclen: 1.0,
+                num_passages: 3,
+                next_passage_id: high_pid + 1,
+                num_centroids: 2,
+                dim: 4,
+                created_at: String::new(),
+            }
+            .save(path)?;
+            let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
+                let mut file = File::create(path.join(name))?;
+                write_header(&mut file, dtype, shape)?;
+                file.write_all(bytes)?;
+                Ok(())
+            };
+            let ints = |values: &[i64]| {
+                values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>()
+            };
+            let pid_bytes = match dtype {
+                Dtype::I32 => [high_pid as i32, 2, 2, 3]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+                Dtype::I64 => ints(&[high_pid, 2, 2, 3]),
+                _ => unreachable!(),
+            };
+            let floats = |values: &[f32]| {
+                values
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>()
+            };
+            write("sizes.compacted.npy", Dtype::I64, &[2], &ints(&[2, 2]))?;
+            write("codes.compacted.npy", dtype, &[4], &pid_bytes)?;
+            write("residuals.compacted.npy", Dtype::U8, &[4, 1], &[0; 4])?;
+            write(
+                "centroids.npy",
+                Dtype::F32,
+                &[2, 4],
+                &floats(&[1., 0., 0., 0., 0., 1., 0., 0.]),
+            )?;
+            write("bucket_weights.npy", Dtype::F32, &[4], &floats(&[0.; 4]))?;
+            write("deleted_pids.npy", Dtype::I64, &[1], &ints(&[2]))?;
+
+            let query = [1., 0., 0., 0., 0., 1., 0., 0.];
+            let options = CpuSearchOptions {
+                k: 3,
+                nprobe: 1,
+                bound: 2,
+                t_prime: Some(1),
+                max_candidates: 3,
+                ..Default::default()
+            };
+            for mmap in [false, true] {
+                let index = CpuIndex::load_snapshot(path, CentroidLayout::Rows, mmap)?;
+                let result = index.search(&query, 1, 2, &options, None)?;
+                assert_eq!(result[0].passage_ids, [3, high_pid]);
+
+                // Partitioned reload (second shard only) reads aligned i32/i64 slices.
+                let layout = CompactedLayout::open(path)?;
+                let shard =
+                    CpuIndex::load_partition(path, &layout, 1..2, CentroidLayout::Rows, mmap)?;
+                assert_eq!(shard.pids.get(0), 2);
+                assert_eq!(shard.pids.get(1), 3);
+            }
+        }
         Ok(())
     }
 }

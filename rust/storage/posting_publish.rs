@@ -258,7 +258,7 @@ impl PendingPublication {
                 "Invalid existing posting payloads for centroid expansion"
             );
         } else {
-            check_npy(POSTINGS[0], &[Dtype::I64], &[self.rows])?;
+            check_npy(POSTINGS[0], &[Dtype::I32, Dtype::I64], &[self.rows])?;
             check_npy(POSTINGS[1], &[Dtype::U8], &[self.rows, self.packed_dim])?;
         }
         check_npy(POSTINGS[2], &[Dtype::I64], &[self.centroids])?;
@@ -647,6 +647,55 @@ mod tests {
         assert!(stage.join(POSTINGS[1]).exists());
         assert!(root.join("residuals.repacked.compacted.npy").exists());
         assert_eq!(IndexMetadata::load(root)?.num_centroids, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_and_replays_narrowed_i32_postings() -> Result<()> {
+        for renamed in 0..=5 {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            generation(root, 12, 31, 2)?;
+            array(root, "bucket_weights.npy", Dtype::F32, &[4], &[0; 16])?;
+
+            let stage = new_stage(root)?;
+            generation(stage.path(), i64::from(i32::MAX), 58, 2)?;
+            array(
+                stage.path(),
+                POSTINGS[0],
+                Dtype::I32,
+                &[1],
+                &i32::MAX.to_le_bytes(),
+            )?;
+            let pending = PendingPublication {
+                staging_dir: stage
+                    .path()
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                rows: 1,
+                centroids: 2,
+                packed_dim: 2,
+                metadata: true,
+                maintenance: MaintenanceFiles::default(),
+            };
+            let files = pending.validate(root, stage.path(), false)?;
+            serde_json::to_writer(File::create(root.join(JOURNAL))?, &pending)?;
+            let stage = stage.keep();
+            for name in files.into_iter().take(renamed) {
+                fs::rename(stage.join(&name), root.join(name))?;
+            }
+            let layout = CompactedLayout::open(root)?;
+            assert_eq!(layout.pid_dtype, Dtype::I32);
+            assert_eq!(
+                read_integer_vector(&layout.codes_path)?,
+                [i64::from(i32::MAX)]
+            );
+            assert!(!root.join(JOURNAL).exists());
+            assert!(!stage.exists());
+        }
         Ok(())
     }
 }

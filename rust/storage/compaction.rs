@@ -1,6 +1,7 @@
 //! Bounded compaction of encoded chunk rows into centroid posting lists.
 
 use super::{
+    compacted::{pid_dtype_for_range, pid_fits_i32},
     metadata::IndexMetadata,
     npy::{read_integer_vector, write_header, Dtype, NpyHeader},
     posting_publish::{self, IndexWriter, MaintenanceFiles, POSTINGS as FILES},
@@ -33,6 +34,7 @@ pub(crate) struct PreparedPostings {
     pub(super) stats: CompactStats,
     pub(super) centroids: i64,
     pub(super) packed_dim: i64,
+    pub(super) pid_dtype: Dtype,
 }
 
 impl PreparedPostings {
@@ -115,6 +117,7 @@ pub(crate) fn prepare_postings(
     let records_per_partition = (options.partition_bytes / record_size).max(1);
     let mut counts = vec![0usize; options.num_centroids];
     let mut active = HashSet::new();
+    let mut all_fit_i32 = true;
 
     for chunk in 0..options.num_chunks {
         visit_chunk(
@@ -126,7 +129,8 @@ pub(crate) fn prepare_postings(
             |pid| {
                 active.insert(pid);
             },
-            |_, cell, _| {
+            |pid, cell, _| {
+                all_fit_i32 &= pid_fits_i32(pid);
                 counts[cell] = counts[cell]
                     .checked_add(1)
                     .context("Posting count overflow")?;
@@ -181,14 +185,16 @@ pub(crate) fn prepare_postings(
     ensure!(next == offsets[1..], "Compaction count mismatch");
     partitions.flush()?;
 
+    let pid_dtype = pid_dtype_for_range(all_fit_i32);
     let mut pids = BufWriter::new(File::create(stage.path().join(FILES[0]))?);
     let mut residuals = BufWriter::new(File::create(stage.path().join(FILES[1]))?);
-    write_header(&mut pids, Dtype::I64, &[rows])?;
+    write_header(&mut pids, pid_dtype, &[rows])?;
     write_header(&mut residuals, Dtype::U8, &[rows, width])?;
     for (partition, first) in (0..rows).step_by(records_per_partition).enumerate() {
         let count = records_per_partition.min(rows - first);
         let path = partition_path(stage.path(), partition);
-        let (pid_bytes, residual_bytes) = scatter_partition(&path, first, count, record_size)?;
+        let (pid_bytes, residual_bytes) =
+            scatter_partition(&path, first, count, record_size, pid_dtype)?;
         pids.write_all(&pid_bytes)?;
         residuals.write_all(&residual_bytes)?;
         fs::remove_file(path)?;
@@ -206,6 +212,7 @@ pub(crate) fn prepare_postings(
         },
         centroids: i64::try_from(options.num_centroids)?,
         packed_dim: i64::try_from(width)?,
+        pid_dtype,
     })
 }
 
@@ -344,6 +351,7 @@ fn scatter_partition(
     first: usize,
     count: usize,
     record_size: usize,
+    pid_dtype: Dtype,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let file = File::open(path)?;
     let bytes = count
@@ -354,7 +362,8 @@ fn scatter_partition(
         "Compaction partition count mismatch"
     );
     let width = record_size - RECORD_HEADER_BYTES;
-    let mut pids = vec![0; count * size_of::<i64>()];
+    let pid_width = usize::try_from(pid_dtype.element_size())?;
+    let mut pids = vec![0; count * pid_width];
     let mut residuals = vec![0; count * width];
     let mut seen = vec![false; count];
     let mut reader = BufReader::new(file);
@@ -368,7 +377,20 @@ fn scatter_partition(
             .context("Compaction ordinal outside partition")?;
         ensure!(!seen[local], "Duplicate compaction ordinal {ordinal}");
         seen[local] = true;
-        pids[local * 8..(local + 1) * 8].copy_from_slice(&record[8..RECORD_HEADER_BYTES]);
+        let pid = i64::from_le_bytes(record[8..RECORD_HEADER_BYTES].try_into().unwrap());
+        match pid_dtype {
+            Dtype::I32 => {
+                ensure!(
+                    pid_fits_i32(pid),
+                    "Compacted passage ID {pid} does not fit in nonnegative i32"
+                );
+                pids[local * 4..(local + 1) * 4].copy_from_slice(&(pid as i32).to_le_bytes());
+            },
+            Dtype::I64 => {
+                pids[local * 8..(local + 1) * 8].copy_from_slice(&pid.to_le_bytes());
+            },
+            _ => anyhow::bail!("Unsupported compacted PID dtype"),
+        }
         residuals[local * width..(local + 1) * width]
             .copy_from_slice(&record[RECORD_HEADER_BYTES..]);
     }
@@ -514,10 +536,97 @@ mod tests {
                 file.write_all(&ordinal.to_le_bytes())?;
                 file.write_all(&[0; 10])?;
             }
-            assert!(scatter_partition(file.path(), 5, 2, 18).is_err());
+            assert!(scatter_partition(file.path(), 5, 2, 18, Dtype::I64).is_err());
         }
         file.as_file_mut().set_len(35)?;
-        assert!(scatter_partition(file.path(), 5, 2, 18).is_err());
+        assert!(scatter_partition(file.path(), 5, 2, 18, Dtype::I64).is_err());
+
+        // Out-of-range PIDs are rejected when scattering as i32.
+        file.as_file_mut().set_len(0)?;
+        file.rewind()?;
+        file.write_all(&5u64.to_le_bytes())?;
+        file.write_all(&(i64::from(i32::MAX) + 1).to_le_bytes())?;
+        file.write_all(&[0; 2])?;
+        assert!(scatter_partition(file.path(), 5, 1, 18, Dtype::I32).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn narrows_pids_to_i32_only_when_every_surviving_row_fits() -> Result<()> {
+        let max_i32 = i64::from(i32::MAX);
+        let over_i32 = max_i32 + 1;
+        let options = CompactionOptions {
+            num_chunks: 1,
+            num_centroids: 2,
+            dim: 8,
+            nbits: 2,
+            partition_bytes: 36,
+        };
+
+        // Zero rows -> narrowed to i32 with empty payload.
+        let dir = tempfile::tempdir()?;
+        chunk(dir.path(), 0, &[], &[], &[], &[])?;
+        let stats = compact_postings(dir.path(), &options, &HashSet::new(), || {})?;
+        assert_eq!(stats.total_embeddings, 0);
+        let header = NpyHeader::open(&dir.path().join(FILES[0]))?;
+        assert_eq!(header.dtype, Dtype::I32);
+        assert_eq!(header.shape, [0]);
+        assert_eq!(header.data_len, 0);
+
+        // Exact i32::MAX boundary fits in i32.
+        let dir = tempfile::tempdir()?;
+        chunk(
+            dir.path(),
+            0,
+            &[1, 0, 1],
+            &[0, max_i32],
+            &[1, 2],
+            &[1, 2, 3, 4, 5, 6],
+        )?;
+        compact_postings(dir.path(), &options, &HashSet::new(), || {})?;
+        let header = NpyHeader::open(&dir.path().join(FILES[0]))?;
+        assert_eq!(header.dtype, Dtype::I32);
+        assert_eq!(header.data_len, 3 * 4);
+        assert_eq!(
+            read_integer_vector(&dir.path().join(FILES[0]))?,
+            [max_i32, 0, max_i32]
+        );
+
+        // i32::MAX + 1 promotes to i64.
+        let dir = tempfile::tempdir()?;
+        chunk(
+            dir.path(),
+            0,
+            &[1, 0, 1],
+            &[0, over_i32],
+            &[1, 2],
+            &[1, 2, 3, 4, 5, 6],
+        )?;
+        compact_postings(dir.path(), &options, &HashSet::new(), || {})?;
+        let header = NpyHeader::open(&dir.path().join(FILES[0]))?;
+        assert_eq!(header.dtype, Dtype::I64);
+        assert_eq!(header.data_len, 3 * 8);
+        assert_eq!(
+            read_integer_vector(&dir.path().join(FILES[0]))?,
+            [over_i32, 0, over_i32]
+        );
+
+        // Deleting i32::MAX + 1 narrows surviving rows back to i32.
+        compact_postings(dir.path(), &options, &HashSet::from([over_i32]), || {})?;
+        let header = NpyHeader::open(&dir.path().join(FILES[0]))?;
+        assert_eq!(header.dtype, Dtype::I32);
+        assert_eq!(header.data_len, 4);
+        assert_eq!(read_integer_vector(&dir.path().join(FILES[0]))?, [0]);
+
+        // Negative PIDs stay i64.
+        let dir = tempfile::tempdir()?;
+        chunk(dir.path(), 0, &[0, 1], &[-1, 4], &[1, 1], &[1, 2, 3, 4])?;
+        compact_postings(dir.path(), &options, &HashSet::new(), || {})?;
+        assert_eq!(
+            NpyHeader::open(&dir.path().join(FILES[0]))?.dtype,
+            Dtype::I64
+        );
+        assert_eq!(read_integer_vector(&dir.path().join(FILES[0]))?, [-1, 4]);
         Ok(())
     }
 }
