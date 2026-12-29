@@ -203,6 +203,7 @@ mod tests {
             num_centroids: 2,
             dim: 128,
             created_at: String::new(),
+            doc_mean_norm: None,
         };
         metadata.save(path)?;
         let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {

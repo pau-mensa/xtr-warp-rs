@@ -114,6 +114,8 @@ pub(crate) struct MaintenanceFiles {
     pub(crate) threshold: bool,
     #[serde(default)]
     pub(crate) publish_codec: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pole: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) clear_tombstones: Vec<i64>,
 }
@@ -205,7 +207,8 @@ impl PendingPublication {
                     && !self.maintenance.centroid_growth
                     && !self.maintenance.codec_stats
                     && !self.maintenance.threshold
-                    && !self.maintenance.publish_codec),
+                    && !self.maintenance.publish_codec
+                    && !self.maintenance.pole),
             "Maintenance publication requires index metadata"
         );
         ensure!(
@@ -365,6 +368,14 @@ impl PendingPublication {
                     "bucket_weights.npy".to_owned(),
                 ]);
             }
+            if self.maintenance.pole {
+                check_npy(
+                    super::pole::POLE_FILE,
+                    &floats,
+                    &[i64::try_from(meta.dim)?],
+                )?;
+                files.push(super::pole::POLE_FILE.to_owned());
+            }
             files.push("metadata.json".to_owned());
         }
         Ok(files)
@@ -428,6 +439,7 @@ mod tests {
             num_centroids: centroids,
             dim: 8,
             created_at: String::new(),
+            doc_mean_norm: None,
         };
         metadata.save(root)?;
         array(root, POSTINGS[0], Dtype::I64, &[1], &pid.to_le_bytes())?;

@@ -22,6 +22,8 @@ pub(crate) struct ChunkMetadata {
     pub(crate) num_passages: usize,
     pub(crate) num_embeddings: usize,
     pub(crate) embedding_offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) embedding_sum: Option<Vec<f64>>,
 }
 
 impl ChunkMetadata {
