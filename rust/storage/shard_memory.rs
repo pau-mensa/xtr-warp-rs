@@ -2,8 +2,7 @@
 
 use super::sharding::SearchDevice;
 use crate::storage::{
-    compacted::CompactedLayout, npy::NpyHeader, posting_publish::read_guard,
-    sharding::shard_boundaries,
+    compacted::CompactedLayout, posting_publish::read_guard, sharding::shard_boundaries,
 };
 use anyhow::{ensure, Result};
 use std::collections::HashSet;
@@ -23,8 +22,7 @@ impl ShardMemory {
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let _publication = read_guard(root)?;
         let layout = CompactedLayout::open_locked(root)?;
-        let posting_row_bytes = NpyHeader::open(&layout.codes_path)?.dtype.element_size()
-            + u64::try_from(layout.packed_dim)?;
+        let posting_row_bytes = layout.pid_dtype.element_size() + u64::try_from(layout.packed_dim)?;
         Ok(Self {
             layout,
             posting_row_bytes,

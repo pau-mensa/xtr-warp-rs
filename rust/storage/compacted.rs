@@ -4,6 +4,8 @@ use super::metadata::IndexMetadata;
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
 use super::posting_publish::read_guard;
 use anyhow::{ensure, Context, Result};
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub struct CompactedLayout {
@@ -11,8 +13,61 @@ pub struct CompactedLayout {
     pub sizes: Vec<i64>,
     pub offsets: Vec<i64>,
     pub codes_path: PathBuf,
+    pub pid_dtype: Dtype,
     pub residuals_path: PathBuf,
     pub packed_dim: i64,
+}
+
+/// Compacted PIDs narrow to signed 32-bit storage only when every live PID
+/// fits in `0..=i32::MAX`.
+pub(crate) fn pid_fits_i32(pid: i64) -> bool {
+    (0..=i64::from(i32::MAX)).contains(&pid)
+}
+
+pub(crate) fn pid_dtype_for_range(all_fit_i32: bool) -> Dtype {
+    if all_fit_i32 {
+        Dtype::I32
+    } else {
+        Dtype::I64
+    }
+}
+
+pub(crate) fn decode_pid(bytes: &[u8]) -> i64 {
+    match bytes.len() {
+        4 => i64::from(i32::from_ne_bytes(bytes.try_into().unwrap())),
+        8 => i64::from_ne_bytes(bytes.try_into().unwrap()),
+        len => panic!("Unsupported compacted PID byte width: {len}"),
+    }
+}
+
+pub(crate) fn write_pid(writer: &mut impl Write, pid: i64, dtype: Dtype) -> Result<()> {
+    match dtype {
+        Dtype::I32 => {
+            ensure!(
+                pid_fits_i32(pid),
+                "Compacted passage ID {pid} does not fit in nonnegative i32"
+            );
+            writer.write_all(&(pid as i32).to_le_bytes())?;
+        },
+        Dtype::I64 => {
+            writer.write_all(&pid.to_le_bytes())?;
+        },
+        _ => anyhow::bail!("Unsupported compacted PID dtype"),
+    }
+    Ok(())
+}
+
+/// Open and validate a compacted PID array (`codes.compacted.npy`), accepting
+/// both narrowed `i32` and wide `i64` payloads.
+pub(crate) fn open_compacted_pids(path: &Path, expected_rows: i64) -> Result<(File, NpyHeader)> {
+    let mut file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
+    let header = NpyHeader::read(&mut file)
+        .with_context(|| format!("Reading compacted PID header {}", path.display()))?;
+    ensure!(
+        matches!(header.dtype, Dtype::I32 | Dtype::I64) && header.shape == [expected_rows],
+        "Invalid compacted PID layout"
+    );
+    Ok((file, header))
 }
 
 impl CompactedLayout {
@@ -88,11 +143,7 @@ impl CompactedLayout {
         );
 
         let codes_path = index_path.join("codes.compacted.npy");
-        let codes = NpyHeader::open(&codes_path)?;
-        ensure!(
-            matches!(codes.dtype, Dtype::I32 | Dtype::I64) && codes.shape == [rows],
-            "Invalid compacted PID layout"
-        );
+        let (_, codes) = open_compacted_pids(&codes_path, rows)?;
         let residuals = NpyHeader::open(&residuals_path)?;
         ensure!(
             residuals.dtype == Dtype::U8 && residuals.shape == [rows, packed_dim],
@@ -104,6 +155,7 @@ impl CompactedLayout {
             sizes,
             offsets,
             codes_path,
+            pid_dtype: codes.dtype,
             residuals_path,
             packed_dim,
         })

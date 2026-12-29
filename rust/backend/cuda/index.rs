@@ -5,7 +5,7 @@ use super::{
     SelectionOptions,
 };
 use crate::storage::{
-    compacted::CompactedLayout,
+    compacted::{open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
     posting_publish::read_guard,
@@ -50,9 +50,8 @@ pub(super) struct DeviceDocumentIds {
 impl DocumentIds {
     pub(super) fn load(layout: &CompactedLayout) -> Result<Self> {
         const READ_ROWS: i64 = 1 << 20;
-        let mut file = File::open(&layout.codes_path)?;
-        let header = NpyHeader::read(&mut file)?;
         let rows = layout.metadata.num_embeddings;
+        let (mut file, header) = open_compacted_pids(&layout.codes_path, rows)?;
         let dense_limit = layout
             .metadata
             .num_passages
@@ -145,15 +144,10 @@ impl CudaIndex {
         )?;
         let weights = DeviceBuffer::from_host(&runtime.compute_stream, &weights)?;
 
-        let mut pid_file = File::open(&layout.codes_path)?;
+        let (mut pid_file, pid_header) =
+            open_compacted_pids(&layout.codes_path, metadata.num_embeddings)?;
         let mut residual_file = File::open(&layout.residuals_path)?;
-        let pid_header = NpyHeader::read(&mut pid_file)?;
         let residual_header = NpyHeader::read(&mut residual_file)?;
-        ensure!(
-            matches!(pid_header.dtype, Dtype::I32 | Dtype::I64)
-                && pid_header.shape == [metadata.num_embeddings],
-            "Compacted PID layout changed during load"
-        );
         ensure!(
             residual_header.dtype == Dtype::U8
                 && residual_header.shape == [metadata.num_embeddings, layout.packed_dim],
