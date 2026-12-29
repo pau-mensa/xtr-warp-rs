@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 const TILE: u32 = 256;
-const FINISH_BLOCK: u32 = 128;
+const FINISH_BLOCK: u32 = 256;
 const INITIAL_PREFIX: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
@@ -726,6 +726,167 @@ mod tests {
         assert!(runtime.upload_posting_sizes(&[-1]).is_err());
         assert!(runtime.upload_posting_sizes(&[i64::MAX, 1]).is_err());
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
+    fn weighted_rank_fallback_matches_exact_sorted_reference_across_edge_cases() -> Result<()> {
+        let mut runtime = CudaRuntime::new(0)?;
+        let dim = 8;
+        // 6 query tokens covering distinct score distributions:
+        // 0: tight cosine-like cluster in [0.5, 0.99] (heavily collides in top byte 0xBF)
+        // 1: heavy ties across identical values with mixed zero/nonzero sizes
+        // 2: negative + -0.0 / +0.0 + subnormals + large values
+        // 3: all identical scores
+        // 4: below threshold (inactive)
+        // 5: zero-norm masked token (inactive)
+        let mut queries = vec![0.0f32; 6 * dim];
+        for tok in 0..5 {
+            queries[tok * dim + tok] = 1.0;
+        }
+
+        for count in [257usize, 513, 1025, 4099] {
+            let mut centroids = vec![0.0f32; count * dim];
+            let mut sizes = vec![0i64; count];
+            for i in 0..count {
+                // Token 0: tightly clustered in [0.5, 0.99] (single Pass-0 radix bin 0xBF)
+                centroids[i * dim] = 0.5 + 0.49 * ((i * 7919) % count) as f32 / count as f32;
+                // Token 1: 8 distinct tied levels
+                centroids[i * dim + 1] = ((i % 8) as f32 - 2.0) * 0.25;
+                // Token 2: signed zeros, negatives, subnormals, positives
+                centroids[i * dim + 2] = match i % 7 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => -((i as f32) * 1e-3),
+                    3 => f32::from_bits(1 + (i as u32 % 16)),
+                    4 => 1e6 + (i as f32),
+                    5 => -1e6 - (i as f32),
+                    _ => 0.125 + (i as f32) * 1e-6,
+                };
+                // Token 3: all identical
+                centroids[i * dim + 3] = 0.75;
+                // Token 4: below threshold (-10.0)
+                centroids[i * dim + 4] = -10.0;
+
+                // Mix of zero, small, and large sizes (total stays well under i64::MAX)
+                sizes[i] = match i % 11 {
+                    0 | 3 => 0,
+                    5 => 10_000,
+                    _ => (i % 23 + 1) as i64,
+                };
+            }
+
+            let index = runtime.upload_centroids(&centroids, dim)?;
+            let device_sizes = runtime.upload_posting_sizes(&sizes)?;
+            let total_size: i64 = sizes.iter().sum();
+
+            // Exercise bound > INITIAL_PREFIX (128) with targets that miss top-128.
+            // Token 4 (-10.0) stays below threshold = -5.0, token 5 is zero-norm masked.
+            for (bound, nprobe) in [(200, 4), (count.min(1024), 16), (count, 1)] {
+                for target in [
+                    0,
+                    1,
+                    total_size / 4,
+                    total_size / 2,
+                    total_size - 1,
+                    total_size,
+                    total_size + 1,
+                    i64::MAX,
+                ] {
+                    let threshold = -5.0f32;
+                    let actual = runtime.select_centroids(
+                        &index,
+                        &device_sizes,
+                        &queries,
+                        DenseKernel::Tile32x64,
+                        SelectionOptions {
+                            bound,
+                            nprobe,
+                            t_prime: target,
+                            threshold,
+                        },
+                    )?;
+                    let expected = reference_with_threshold(
+                        &centroids,
+                        &sizes,
+                        dim,
+                        6,
+                        bound,
+                        nprobe,
+                        target,
+                        threshold,
+                    );
+                    assert_eq!(
+                        actual.ids, expected.ids,
+                        "ids mismatch count={count} bound={bound} nprobe={nprobe} target={target}"
+                    );
+                    assert_eq!(
+                        actual.valid, expected.valid,
+                        "valid mismatch count={count} bound={bound} nprobe={nprobe} target={target}"
+                    );
+                    for tok in 0..6 {
+                        assert_eq!(
+                            actual.missing_similarity[tok].to_bits(),
+                            expected.missing_similarity[tok].to_bits(),
+                            "mse bits mismatch tok={tok} count={count} bound={bound} nprobe={nprobe} target={target}: got {} vs {}",
+                            actual.missing_similarity[tok],
+                            expected.missing_similarity[tok]
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference_with_threshold(
+        centroids: &[f32],
+        sizes: &[i64],
+        dim: usize,
+        tokens: usize,
+        bound: usize,
+        nprobe: usize,
+        target: i64,
+        threshold: f32,
+    ) -> CentroidSelection {
+        let mut result = CentroidSelection {
+            ids: vec![0; tokens * nprobe],
+            scores: vec![0.0; tokens * nprobe],
+            valid: vec![0; tokens * nprobe],
+            missing_similarity: vec![0.0; tokens],
+        };
+        if bound == 0 {
+            return result;
+        }
+        for token in 0..4 {
+            let score = |i: usize| centroids[i * dim + token];
+            let mut order: Vec<_> = (0..sizes.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                score(b).partial_cmp(&score(a)).unwrap().then(a.cmp(&b))
+            });
+            if score(order[0]) < threshold {
+                continue;
+            }
+            let mut cumulative = 0i64;
+            let missing = order[..bound]
+                .iter()
+                .copied()
+                .find(|&id| {
+                    cumulative += sizes[id];
+                    cumulative >= target
+                })
+                .unwrap_or(order[bound - 1]);
+            let mse = score(missing);
+            result.missing_similarity[token] = if mse == 0.0 { 0.0 } else { mse };
+            for (i, &id) in order[..nprobe].iter().enumerate() {
+                let pos = token * nprobe + i;
+                result.ids[pos] = id as i32;
+                result.scores[pos] = score(id);
+                result.valid[pos] = 1;
+            }
+        }
+        result
     }
 
     fn reference(

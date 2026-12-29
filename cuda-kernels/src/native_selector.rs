@@ -1,10 +1,10 @@
 //! Bounded, stable per-token centroid selection without a host top-k.
 
-use crate::adaptive_selector::{key_score, score_order, weighted_rank};
+use crate::adaptive_selector::{RADIX, key_score, score_order, weighted_rank};
 use cuda_device::{SharedArray, kernel, thread, warp};
 
 const TILE: usize = 256;
-const RANK_BLOCK: usize = 128;
+const RANK_BLOCK: usize = 256;
 
 #[inline(always)]
 fn compare(key: i64, other: i64, lane: usize, width: usize, stride: usize) -> i64 {
@@ -146,10 +146,14 @@ pub unsafe fn xtr_finish_native_selection(
     probe_offsets: *const u32,
     probe_offset_base: u32,
 ) {
-    static mut COUNTS: SharedArray<u32, RANK_BLOCK> = SharedArray::UNINIT;
-    static mut SIZES: SharedArray<i64, RANK_BLOCK> = SharedArray::UNINIT;
+    static mut COUNTS: SharedArray<u32, RADIX> = SharedArray::UNINIT;
+    static mut SIZES: SharedArray<u64, RADIX> = SharedArray::UNINIT;
+    static mut SAMPLE: SharedArray<u32, RADIX> = SharedArray::UNINIT;
+    static mut STATE: SharedArray<u32, 2> = SharedArray::UNINIT;
     let counts = unsafe { SharedArray::as_raw_mut_ptr(&raw mut COUNTS) };
     let weights = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SIZES) };
+    let sample = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SAMPLE) };
+    let state = unsafe { SharedArray::as_raw_mut_ptr(&raw mut STATE) };
     let token = thread::blockIdx_x() as usize;
     let lane = thread::threadIdx_x() as usize;
     let keys = unsafe { top_keys.add(token * prefix as usize) };
@@ -211,6 +215,8 @@ pub unsafe fn xtr_finish_native_selection(
         }
     } else {
         thread::sync_threads();
+        let ceiling_order =
+            ((unsafe { *keys.add((prefix - 1) as usize) } >> 32) as u32) ^ 0x8000_0000;
         let mse = unsafe {
             weighted_rank(
                 all_scores.add(token * centroids as usize),
@@ -218,8 +224,11 @@ pub unsafe fn xtr_finish_native_selection(
                 centroids as usize,
                 bound,
                 t_prime,
+                ceiling_order,
                 counts,
                 weights,
+                sample,
+                state,
             )
         };
         if lane == 0 {
