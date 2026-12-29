@@ -7,6 +7,7 @@ use crate::indexing::{
 use crate::storage::tombstones::delete_from_index;
 use crate::storage::{
     compacted::CompactedLayout, embedding_source::NpyEmbeddingSource, npy::NpyHeader,
+    pole::{validate_stage1_skip_frac, ProbeWeighting},
     posting_publish::read_guard, shard_memory::ShardMemory,
 };
 use numpy::{PyReadonlyArray2, PyReadonlyArrayDyn, PyUntypedArrayMethods};
@@ -386,7 +387,8 @@ impl CpuSearcher {
 
     #[pyo3(signature = (queries, top_k, nprobe=4, bound=128, t_prime=None,
         centroid_score_threshold=0.4, max_candidates=256, num_threads=1, int8=true,
-        subsets=None, refine_candidates=None))]
+        subsets=None, refine_candidates=None, probe_weighting="uniform",
+        stage1_skip_frac=0.0))]
     #[allow(clippy::too_many_arguments)]
     fn search(
         &mut self,
@@ -402,7 +404,14 @@ impl CpuSearcher {
         int8: bool,
         subsets: Option<Vec<Vec<i64>>>,
         refine_candidates: Option<usize>,
+        probe_weighting: &str,
+        stage1_skip_frac: f32,
     ) -> PyResult<Vec<Vec<(i64, f32)>>> {
+        let probe_weighting = probe_weighting
+            .parse::<ProbeWeighting>()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        validate_stage1_skip_frac(stage1_skip_frac)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let dlpack_array;
         let queries = match queries.extract::<PyReadonlyArrayDyn<'_, f32>>() {
             Ok(array) => array,
@@ -436,6 +445,8 @@ impl CpuSearcher {
             num_threads,
             int8,
             refine_candidates,
+            probe_weighting,
+            stage1_skip_frac,
         };
         // Own the query values before releasing the GIL, so a concurrent
         // Python writer cannot mutate the buffer during Rayon processing.
