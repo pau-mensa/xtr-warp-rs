@@ -8,6 +8,7 @@ use crate::storage::{
     compacted::{open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
+    pole::load_or_estimate_pole,
     posting_publish::read_guard,
     tombstones::load_tombstones,
 };
@@ -34,6 +35,10 @@ pub struct CudaIndex {
     pub(super) residuals: DeviceBuffer<u8>,
     pub(super) weights: DeviceBuffer<f32>,
     pub(super) deleted: HashSet<i64>,
+    pub(super) pole_u1: Vec<f32>,
+    #[cfg(feature = "native-python")]
+    pub(super) pole_device: DeviceBuffer<f32>,
+    pub(super) doc_mean_norm: f32,
     pub(super) document_ids: DocumentIds,
     pub(super) documents: DeviceDocumentIds,
     pub(super) posting_map: Mutex<Option<Arc<CudaPostingMap>>>,
@@ -134,6 +139,15 @@ impl CudaIndex {
                 i64::try_from(metadata.dim)?,
             ],
         )?;
+        let (pole_u1, doc_mean_norm) = load_or_estimate_pole(
+            index_path,
+            &centroids,
+            &layout.sizes,
+            metadata.dim,
+            metadata.doc_mean_norm,
+        )?;
+        #[cfg(feature = "native-python")]
+        let pole_device = DeviceBuffer::from_host(&runtime.compute_stream, &pole_u1)?;
         let centroids = runtime.upload_centroids(&centroids, metadata.dim)?;
         let sizes = runtime.upload_posting_sizes(&layout.sizes)?;
         let (local_sizes, local_cell_sizes) = if cells == (0..layout.sizes.len()) {
@@ -190,6 +204,10 @@ impl CudaIndex {
             residuals,
             weights,
             deleted,
+            pole_u1,
+            #[cfg(feature = "native-python")]
+            pole_device,
+            doc_mean_norm,
             document_ids: documents.clone(),
             documents: device_documents,
             posting_map: Mutex::new(None),
@@ -239,6 +257,14 @@ impl CudaIndex {
 
     pub fn metadata(&self) -> &IndexMetadata {
         &self.metadata
+    }
+
+    pub fn pole_u1(&self) -> &[f32] {
+        &self.pole_u1
+    }
+
+    pub fn doc_mean_norm(&self) -> f32 {
+        self.doc_mean_norm
     }
 
     pub fn ordinal(&self) -> usize {
@@ -347,6 +373,7 @@ mod tests {
                 num_centroids: 2,
                 dim: 8,
                 created_at: String::new(),
+                doc_mean_norm: None,
             };
             metadata.save(path)?;
             let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {

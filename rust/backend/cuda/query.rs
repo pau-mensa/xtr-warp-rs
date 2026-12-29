@@ -12,6 +12,8 @@ use std::sync::Arc;
 pub(super) struct QueryKernels {
     mask: Function,
     #[cfg(feature = "native-python")]
+    pole_stats: Function,
+    #[cfg(feature = "native-python")]
     convert: Function,
 }
 
@@ -20,8 +22,56 @@ impl QueryKernels {
         Ok(Self {
             mask: module.load_function("xtr_mask_query_tokens")?,
             #[cfg(feature = "native-python")]
+            pole_stats: module.load_function("xtr_query_pole_stats")?,
+            #[cfg(feature = "native-python")]
             convert: module.load_function("xtr_convert_query")?,
         })
+    }
+
+    #[cfg(feature = "native-python")]
+    pub(super) fn pole_stats(
+        &self,
+        stream: &Arc<Stream>,
+        queries: &DeviceBuffer<f32>,
+        pole: &DeviceBuffer<f32>,
+        tokens: u32,
+        mut dim: u32,
+    ) -> Result<(Vec<f32>, Vec<bool>)> {
+        let len = tokens as usize;
+        if len == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // SAFETY: the kernel writes every entry on this stream before readback.
+        let out_rq = unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, len)? };
+        let out_active = unsafe { DeviceBuffer::<u8>::uninitialized_async(stream, len)? };
+        let mut q_ptr = queries.cu_deviceptr();
+        let mut pole_ptr = pole.cu_deviceptr();
+        let mut rq_ptr = out_rq.cu_deviceptr();
+        let mut act_ptr = out_active.cu_deviceptr();
+        let mut args = [
+            arg(&mut q_ptr),
+            arg(&mut pole_ptr),
+            arg(&mut rq_ptr),
+            arg(&mut act_ptr),
+            arg(&mut dim),
+        ];
+        unsafe {
+            launch_kernel_on_stream(
+                &self.pole_stats,
+                (tokens, 1, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )?
+        };
+        let r_q = out_rq.to_host_vec(stream)?;
+        let active = out_active
+            .to_host_vec(stream)?
+            .into_iter()
+            .map(|v| v != 0)
+            .collect();
+        Ok((r_q, active))
     }
 
     pub(super) fn mask(

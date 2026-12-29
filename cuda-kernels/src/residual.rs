@@ -441,6 +441,8 @@ macro_rules! scatter_kernel {
             document_ids: *const i64,
             allowed: *const u8,
             maxima: *mut u32,
+            token_cell_offsets: *const u32,
+            cell_tokens: *const u32,
             first_token: u32,
             tokens: u32,
             nprobe: u32,
@@ -448,10 +450,24 @@ macro_rules! scatter_kernel {
             pid_width: u32,
             first_document: u32,
             documents: u32,
+            cell_offset_base: u32,
+            token_base: u32,
         ) {
             let documents = documents as usize;
-            let first = first_token as usize * nprobe as usize;
-            let end = first + tokens as usize * nprobe as usize;
+            let adaptive = !token_cell_offsets.is_null();
+            let (first, end) = if adaptive {
+                let f = (unsafe { *token_cell_offsets.add(first_token as usize) } - cell_offset_base)
+                    as usize;
+                let e = (unsafe { *token_cell_offsets.add((first_token + tokens) as usize) }
+                    - cell_offset_base) as usize;
+                (f, e)
+            } else {
+                let f = first_token as usize * nprobe as usize;
+                (f, f + tokens as usize * nprobe as usize)
+            };
+            if first >= end {
+                return;
+            }
             let start_tile = if first == 0 {
                 0
             } else {
@@ -470,7 +486,11 @@ macro_rules! scatter_kernel {
                     (unsafe { *tile_ends.add(cell - 1) }) as u64
                 };
                 let offset = (tile - begin) * 256 + lane as u64;
-                let token = cell / nprobe as usize;
+                let token = if adaptive {
+                    (unsafe { *cell_tokens.add(cell) } - token_base) as usize
+                } else {
+                    cell / nprobe as usize
+                };
                 let lut = if $shared_len != 0 {
                     static mut LUT: SharedArray<f32, $shared_len> = SharedArray::UNINIT;
                     let shared = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LUT) };

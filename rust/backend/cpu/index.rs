@@ -6,6 +6,7 @@ use crate::storage::{
     compacted::{open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
+    pole::load_or_estimate_pole,
     tombstones::load_tombstones,
 };
 use anyhow::{ensure, Result};
@@ -26,6 +27,8 @@ pub struct CpuIndex {
     pub(super) pids: PidRows,
     pub(super) residuals: PostingBytes,
     pub(super) deleted: HashSet<i64>,
+    pub(super) pole_u1: Vec<f32>,
+    pub(super) doc_mean_norm: f32,
     pools: Mutex<HashMap<usize, Arc<ThreadPool>>>,
     posting_map: Mutex<Option<Arc<CpuPostingMap>>>,
 }
@@ -152,6 +155,13 @@ impl CpuIndex {
             &index_path.join("centroids.npy"),
             &[metadata.num_centroids as i64, metadata.dim as i64],
         )?;
+        let (pole_u1, doc_mean_norm) = load_or_estimate_pole(
+            index_path,
+            &centroids,
+            &layout.sizes,
+            metadata.dim,
+            metadata.doc_mean_norm,
+        )?;
         let centroids = CentroidTable::new(centroids, metadata.dim, centroid_layout)?;
         let weights = read_floats(
             &index_path.join("bucket_weights.npy"),
@@ -168,6 +178,8 @@ impl CpuIndex {
             pids,
             residuals,
             deleted,
+            pole_u1,
+            doc_mean_norm,
             pools: Mutex::new(HashMap::new()),
             posting_map: Mutex::new(None),
         })
@@ -175,6 +187,14 @@ impl CpuIndex {
 
     pub fn metadata(&self) -> &IndexMetadata {
         &self.metadata
+    }
+
+    pub fn pole_u1(&self) -> &[f32] {
+        &self.pole_u1
+    }
+
+    pub fn doc_mean_norm(&self) -> f32 {
+        self.doc_mean_norm
     }
 
     /// Update the loaded search snapshot after persistent deletion.
@@ -244,6 +264,7 @@ mod tests {
             num_centroids: 2,
             dim: 4,
             created_at: String::new(),
+            doc_mean_norm: None,
         }
         .save(path)?;
         let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
@@ -342,6 +363,7 @@ mod tests {
                 num_centroids: 2,
                 dim: 4,
                 created_at: String::new(),
+                doc_mean_norm: None,
             }
             .save(path)?;
             let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {

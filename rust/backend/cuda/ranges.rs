@@ -2,7 +2,7 @@
 
 use super::{
     query::QueryInput,
-    selector::{DeviceSelection, SelectionScratch},
+    selector::{AdaptiveSelectionArgs, DeviceSelection, SelectionScratch},
     CudaCentroidIndex, CudaPostingSizes, CudaRuntime, DenseKernel, SelectionOptions,
 };
 use anyhow::{ensure, Context, Result};
@@ -51,12 +51,16 @@ impl RangeShape {
         let per_query = tokens_per_query
             .checked_mul(nprobe)
             .context("Posting cell count overflow")?;
+        Self::with_cells(queries, per_query)
+    }
+
+    pub(super) fn with_cells(queries: usize, cells_per_query: usize) -> Result<Self> {
         let cells = queries
-            .checked_mul(per_query)
+            .checked_mul(cells_per_query)
             .context("Posting batch size overflow")?;
         Ok(Self {
             queries: u32::try_from(queries)?,
-            cells_per_query: u32::try_from(per_query)?,
+            cells_per_query: u32::try_from(cells_per_query)?,
             cells,
             offsets: cells
                 .checked_add(queries)
@@ -128,6 +132,7 @@ pub(super) struct SearchRangeScratch {
 }
 
 impl SearchRangeScratch {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         runtime: &CudaRuntime,
         dim: usize,
@@ -135,18 +140,25 @@ impl SearchRangeScratch {
         tokens: usize,
         batch: usize,
         selection: SelectionOptions,
+        max_token_nprobe: usize,
+        cells_per_query: usize,
     ) -> Result<Self> {
         let stream = &runtime.compute_stream;
         let rows = tokens
             .checked_mul(batch)
             .context("CUDA query batch size overflow")?;
         let values = rows.checked_mul(dim).context("CUDA query size overflow")?;
+        let shape = RangeShape::with_cells(batch, cells_per_query)?;
         Ok(Self {
-            selection: SelectionScratch::new(stream, rows, centroids, selection)?,
-            ranges: DevicePostingRanges::new(
+            selection: SelectionScratch::new(
                 stream,
-                &RangeShape::new(batch, tokens, selection.nprobe)?,
+                rows,
+                centroids,
+                selection,
+                max_token_nprobe,
+                shape.cells,
             )?,
+            ranges: DevicePostingRanges::new(stream, &shape)?,
             query_upload: DeviceBuffer::zeroed(stream, values)?,
         })
     }
@@ -179,6 +191,7 @@ impl CudaRuntime {
             tokens_per_query,
             variant,
             options,
+            None,
             &shape,
             None,
             |runtime, _, _, ranges| ranges.read(&runtime.compute_stream),
@@ -197,6 +210,7 @@ impl CudaRuntime {
         tokens_per_query: usize,
         variant: DenseKernel,
         options: SelectionOptions,
+        adaptive: Option<AdaptiveSelectionArgs>,
         shape: &RangeShape,
         scratch: Option<&SearchRangeScratch>,
         consume: impl FnOnce(
@@ -223,6 +237,7 @@ impl CudaRuntime {
             &queries,
             variant,
             options,
+            adaptive,
             scratch.map(|s| &s.selection),
             |runtime, queries, selected| {
                 let stream = &runtime.compute_stream;

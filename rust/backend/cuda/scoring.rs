@@ -74,6 +74,7 @@ impl CudaIndex {
             tokens,
             DenseKernel::Tile32x64,
             options,
+            None,
             &shape,
             None,
             |_, queries, selected, ranges| {
@@ -323,6 +324,10 @@ mod tests {
                 residuals: DeviceBuffer::from_host(stream, &packed)?,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
                 deleted: Default::default(),
+                pole_u1: vec![0.0; dim],
+                #[cfg(feature = "native-python")]
+                pole_device: DeviceBuffer::from_host(stream, &vec![0.0f32; dim])?,
+                doc_mean_norm: 0.0,
                 pid_width: pid_width as u32,
                 posting_map: std::sync::Mutex::new(None),
                 runtime,
@@ -337,6 +342,7 @@ mod tests {
                     num_centroids: 3,
                     dim,
                     created_at: String::new(),
+                    doc_mean_norm: None,
                 },
             };
             let mut queries = vec![0.0; 3 * tokens * dim];

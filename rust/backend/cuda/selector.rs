@@ -4,7 +4,9 @@ use super::{
     dense::launch_dense, query::buffer_prefix, CudaCentroidIndex, CudaRuntime, DenseKernel,
 };
 use anyhow::{ensure, Context, Result};
-use cuda_core::{launch_kernel_on_stream, DeviceBuffer, Function, Module, Stream};
+use cuda_core::{
+    launch_kernel_on_stream, memory::memset_d8_async, DeviceBuffer, Function, Module, Stream,
+};
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -18,6 +20,15 @@ pub struct SelectionOptions {
     pub nprobe: usize,
     pub t_prime: i64,
     pub threshold: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdaptiveSelectionArgs {
+    pub(super) token_nprobes: u64,
+    pub(super) probe_offsets: u64,
+    pub(super) probe_offset_base: u32,
+    pub(super) max_token_nprobe: usize,
+    pub(super) total_cells: usize,
 }
 
 pub struct CudaPostingSizes {
@@ -162,8 +173,12 @@ impl Runs {
     }
 }
 
-fn selection_runs(centroids: u32, options: SelectionOptions) -> (Runs, u32) {
-    let prefix = options.bound.min(options.nprobe.max(INITIAL_PREFIX)) as u32;
+fn selection_runs(centroids: u32, options: SelectionOptions, max_token_nprobe: usize) -> (Runs, u32) {
+    let prefix = options
+        .bound
+        .min(max_token_nprobe.max(INITIAL_PREFIX))
+        .max(max_token_nprobe)
+        .min(centroids as usize) as u32;
     let runs = Runs {
         count: centroids.div_ceil(TILE),
         width: prefix.min(TILE),
@@ -171,15 +186,19 @@ fn selection_runs(centroids: u32, options: SelectionOptions) -> (Runs, u32) {
     (runs, prefix)
 }
 
-pub(super) fn selection_scratch_per_token(
+pub(super) fn selection_scratch_bytes(
     centroids: u32,
     options: SelectionOptions,
+    max_token_nprobe: usize,
+    rows: usize,
+    cells: usize,
 ) -> Result<usize> {
-    let (runs, prefix) = selection_runs(centroids, options);
+    let (runs, prefix) = selection_runs(centroids, options, max_token_nprobe);
     let [first, second] = runs.capacity(prefix, 1)?;
-    // Dense scores, both ranking buffers, selected IDs/scores/valid flags,
-    // missing similarity, and the query token mask.
-    Ok((centroids as usize) * 4 + (first + second) * 8 + options.nprobe * 9 + 5)
+    // Dense scores, both ranking buffers, missing similarity, query token mask
+    // per token row; plus selected IDs/scores/valid flags per cell.
+    let per_row = (centroids as usize) * 4 + (first + second) * 8 + 5;
+    Ok(rows.saturating_mul(per_row).saturating_add(cells.saturating_mul(9)))
 }
 
 pub(super) struct DeviceSelection {
@@ -190,11 +209,8 @@ pub(super) struct DeviceSelection {
 }
 
 impl DeviceSelection {
-    fn new(stream: &Arc<Stream>, tokens: u32, nprobe: u32) -> Result<Self> {
-        let probes = (tokens as usize)
-            .checked_mul(nprobe as usize)
-            .context("Probe count overflow")?;
-        // SAFETY: the finish kernel writes every element on this stream
+    fn new(stream: &Arc<Stream>, tokens: u32, probes: usize) -> Result<Self> {
+        // SAFETY: the finish kernel writes every active element on this stream
         // before any consumer or readback runs.
         unsafe {
             Ok(Self {
@@ -215,8 +231,7 @@ impl DeviceSelection {
         })
     }
 
-    fn prefix(&self, tokens: usize, nprobe: usize) -> Result<Self> {
-        let probes = tokens.checked_mul(nprobe).context("Probe count overflow")?;
+    fn prefix(&self, tokens: usize, probes: usize) -> Result<Self> {
         // SAFETY: the selector has enqueued writes to these prefixes on
         // this stream. The views share their allocation and access tracker.
         unsafe {
@@ -243,12 +258,14 @@ impl SelectionScratch {
         rows: usize,
         centroids: usize,
         options: SelectionOptions,
+        max_token_nprobe: usize,
+        total_cells: usize,
     ) -> Result<Self> {
         let dense_len = rows
             .checked_mul(centroids)
             .context("Dense score size overflow")?;
         let tokens = u32::try_from(rows)?;
-        let (initial, prefix) = selection_runs(u32::try_from(centroids)?, options);
+        let (initial, prefix) = selection_runs(u32::try_from(centroids)?, options, max_token_nprobe);
         let [first, second] = initial.capacity(prefix, tokens)?;
         // SAFETY: all buffers are filled by the selector before use and
         // subsequent batches reuse them in stream order.
@@ -260,7 +277,7 @@ impl SelectionScratch {
                     DeviceBuffer::uninitialized_async(stream, first)?,
                     DeviceBuffer::uninitialized_async(stream, second)?,
                 ],
-                output: DeviceSelection::new(stream, tokens, u32::try_from(options.nprobe)?)?,
+                output: DeviceSelection::new(stream, tokens, total_cells)?,
             })
         }
     }
@@ -339,7 +356,7 @@ impl CudaRuntime {
         consume: impl FnOnce(&Self, &DeviceBuffer<f32>, &DeviceSelection) -> Result<T>,
     ) -> Result<Option<T>> {
         let uploaded = DeviceBuffer::from_host(&self.compute_stream, queries)?;
-        self.with_device_selection(index, sizes, &uploaded, variant, options, None, consume)
+        self.with_device_selection(index, sizes, &uploaded, variant, options, None, None, consume)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -350,15 +367,17 @@ impl CudaRuntime {
         queries: &DeviceBuffer<f32>,
         variant: DenseKernel,
         options: SelectionOptions,
+        adaptive: Option<AdaptiveSelectionArgs>,
         scratch: Option<&SelectionScratch>,
         consume: impl FnOnce(&Self, &DeviceBuffer<f32>, &DeviceSelection) -> Result<T>,
     ) -> Result<Option<T>> {
+        let max_token_nprobe = adaptive.map_or(options.nprobe, |a| a.max_token_nprobe);
         ensure!(
             sizes.sizes.len() == index.count && queries.len() % index.dim == 0,
             "Centroid or query shape mismatch"
         );
         ensure!(
-            options.nprobe <= options.bound && options.bound <= index.count,
+            max_token_nprobe <= index.count && options.bound <= index.count,
             "Invalid centroid selection limits"
         );
         ensure!(
@@ -371,13 +390,19 @@ impl CudaRuntime {
         if rows == 0 || options.bound == 0 {
             return Ok(None);
         }
+        let total_cells = match adaptive {
+            Some(a) => a.total_cells,
+            None => rows
+                .checked_mul(options.nprobe)
+                .context("Probe count overflow")?,
+        };
 
         let tokens = u32::try_from(rows)?;
         let centroids = u32::try_from(index.count)?;
         let dim = u32::try_from(index.dim)?;
         let limits = self.context.launch_limits()?.max_grid_dim();
         let dense_grid = variant.grid(tokens, centroids, limits)?;
-        let (initial, prefix) = selection_runs(centroids, options);
+        let (initial, prefix) = selection_runs(centroids, options, max_token_nprobe);
         let tile_grid = initial
             .count
             .checked_mul(tokens)
@@ -392,7 +417,14 @@ impl CudaRuntime {
         let scratch = match scratch {
             Some(scratch) => scratch,
             None => {
-                owned = SelectionScratch::new(stream, rows, index.count, options)?;
+                owned = SelectionScratch::new(
+                    stream,
+                    rows,
+                    index.count,
+                    options,
+                    max_token_nprobe,
+                    total_cells,
+                )?;
                 &owned
             },
         };
@@ -403,7 +435,7 @@ impl CudaRuntime {
             output,
         } = scratch;
         ensure!(
-            rows <= mask.len(),
+            rows <= mask.len() && total_cells <= output.valid.len(),
             "CUDA selection exceeds reserved scratch"
         );
 
@@ -440,10 +472,34 @@ impl CudaRuntime {
             // One partial tile can contain fewer than 256 centroids. Its
             // retained run already has the requested prefix length.
             debug_assert_eq!(runs.width, prefix);
+            if let Some(a) = adaptive {
+                if a.total_cells > 0 {
+                    self.context.bind_to_thread()?;
+                    // SAFETY: output.valid covers total_cells bytes on this stream.
+                    unsafe {
+                        memset_d8_async(
+                            output.valid.cu_deviceptr(),
+                            0,
+                            a.total_cells,
+                            stream.cu_stream(),
+                        )?;
+                    }
+                }
+            }
             self.selection.finish(
-                stream, dense, active, sizes, mask, output, centroids, prefix, options,
+                stream,
+                tokens,
+                dense,
+                active,
+                sizes,
+                mask,
+                output,
+                centroids,
+                prefix,
+                options,
+                adaptive,
             )?;
-            consume(self, queries, &output.prefix(rows, options.nprobe)?)
+            consume(self, queries, &output.prefix(rows, total_cells)?)
         })();
         if result.is_err() && stream.synchronize().is_err() {
             scratch.retain_after_stream_failure();
@@ -549,6 +605,7 @@ impl SelectionKernels {
     fn finish(
         &self,
         stream: &Stream,
+        tokens: u32,
         dense: &DeviceBuffer<f32>,
         keys: &DeviceBuffer<i64>,
         sizes: &CudaPostingSizes,
@@ -557,8 +614,8 @@ impl SelectionKernels {
         mut centroids: u32,
         mut prefix: u32,
         options: SelectionOptions,
+        adaptive: Option<AdaptiveSelectionArgs>,
     ) -> Result<()> {
-        let tokens = u32::try_from(mask.len())?;
         let mut dense = dense.cu_deviceptr();
         let mut keys = keys.cu_deviceptr();
         let mut sizes = sizes.sizes.cu_deviceptr();
@@ -571,6 +628,9 @@ impl SelectionKernels {
         let mut nprobe = u32::try_from(options.nprobe)?;
         let mut target = options.t_prime;
         let mut threshold = options.threshold;
+        let mut token_nprobes = adaptive.map_or(0, |a| a.token_nprobes);
+        let mut probe_offsets = adaptive.map_or(0, |a| a.probe_offsets);
+        let mut probe_offset_base = adaptive.map_or(0, |a| a.probe_offset_base);
         let mut args = [
             arg(&mut dense),
             arg(&mut keys),
@@ -586,6 +646,9 @@ impl SelectionKernels {
             arg(&mut nprobe),
             arg(&mut target),
             arg(&mut threshold),
+            arg(&mut token_nprobes),
+            arg(&mut probe_offsets),
+            arg(&mut probe_offset_base),
         ];
         // SAFETY: every token has one complete prefix and accesses only its
         // score row and output segment. The size table covers all centroid IDs.

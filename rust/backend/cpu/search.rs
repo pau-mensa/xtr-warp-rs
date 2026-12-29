@@ -5,6 +5,9 @@ use super::{
     index::CpuIndex,
     residual::{PackedResidualScorer, QuantizedResidualScorer},
 };
+use crate::storage::pole::{
+    allocate_query_nprobes, uses_per_token_nprobes, validate_stage1_skip_frac, ProbeWeighting,
+};
 use crate::storage::posting_map::{effective_refine_depth, BLOCK_SHIFT, LANE_MASK};
 use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
@@ -24,6 +27,11 @@ pub struct CpuSearchOptions {
     /// Optional Stage-2 packed exact refinement shortlist depth.
     /// `None` or `Some(0)` disables refinement; positive values enforce `>= k`.
     pub refine_candidates: Option<usize>,
+    /// Per-token Stage-1 probe weighting (`Uniform` or `Rq2`).
+    pub probe_weighting: ProbeWeighting,
+    /// Optional fraction of lowest-`r_q` query tokens skipped in Stage 1 when
+    /// Stage-2 refinement is active (must be in `[0.0, 1.0)`).
+    pub stage1_skip_frac: f32,
 }
 
 impl Default for CpuSearchOptions {
@@ -38,6 +46,8 @@ impl Default for CpuSearchOptions {
             num_threads: 1,
             int8: true,
             refine_candidates: None,
+            probe_weighting: ProbeWeighting::Uniform,
+            stage1_skip_frac: 0.0,
         }
     }
 }
@@ -122,11 +132,17 @@ fn select_cells(
     ranks: &mut Vec<(usize, f32)>,
     offsets: &[usize],
     resolved: &ResolvedOptions,
+    nprobe: usize,
 ) -> f32 {
     let order = |a: &(usize, f32), b: &(usize, f32)| {
         b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0))
     };
-    let mut prefix = resolved.bound.min(resolved.nprobe.max(128));
+    let max_prefix = resolved.bound.max(nprobe).min(scores.len());
+    let mut prefix = resolved
+        .bound
+        .min(nprobe.max(128))
+        .max(nprobe)
+        .min(scores.len());
     loop {
         ranks.clear();
         let mut cutoff = f32::NEG_INFINITY;
@@ -146,16 +162,17 @@ fn select_cells(
         }
         ranks.sort_unstable_by(order);
         let mut count = 0;
-        for &(cell, score) in ranks.iter() {
+        let mse_limit = resolved.bound.min(ranks.len());
+        for (rank, &(cell, score)) in ranks[..mse_limit].iter().enumerate() {
             count += offsets[cell + 1] - offsets[cell];
-            if count >= resolved.t_prime {
+            if count >= resolved.t_prime || rank + 1 == resolved.bound {
                 return score;
             }
         }
-        if prefix == resolved.bound {
-            return ranks[prefix - 1].1;
+        if prefix >= max_prefix {
+            return ranks[mse_limit - 1].1;
         }
-        prefix = resolved.bound;
+        prefix = max_prefix;
     }
 }
 
@@ -364,6 +381,7 @@ impl CpuIndex {
             options.centroid_score_threshold.is_finite(),
             "Centroid threshold must be finite"
         );
+        validate_stage1_skip_frac(options.stage1_skip_frac)?;
         ensure!(
             queries.iter().all(|v| v.is_finite()),
             "Query values must be finite"
@@ -431,12 +449,42 @@ impl CpuIndex {
             .chunks_exact(dim)
             .rposition(|row| row.iter().any(|&v| v != 0.0))
             .map_or(0, |last| last + 1);
+        let refine_depth = effective_refine_depth(options.refine_candidates, options.k);
+        let stage2_active = refine_depth > 0;
+        let token_nprobes = if uses_per_token_nprobes(
+            options.probe_weighting,
+            options.stage1_skip_frac,
+            stage2_active,
+        ) {
+            Some(allocate_query_nprobes(
+                &query[..tokens * dim],
+                tokens,
+                dim,
+                &self.pole_u1,
+                resolved.nprobe,
+                self.metadata.num_centroids,
+                options.probe_weighting,
+                options.stage1_skip_frac,
+                stage2_active,
+            ))
+        } else {
+            None
+        };
+        let mut token_idx = 0usize;
         for tile in query[..tokens * dim].chunks(dim * dense::QUERY_TILE) {
             self.centroids.score_tile(tile, &mut dense_scores);
             for (token, padded_scores) in tile
                 .chunks_exact(self.metadata.dim)
                 .zip(dense_scores.chunks_exact(self.centroids.stride()))
             {
+                let cur_token = token_idx;
+                token_idx += 1;
+                let tok_nprobe = token_nprobes
+                    .as_ref()
+                    .map_or(resolved.nprobe, |p| p[cur_token] as usize);
+                if tok_nprobe == 0 {
+                    continue;
+                }
                 let scores = &padded_scores[..self.metadata.num_centroids];
                 if !token.iter().any(|&v| v != 0.0) {
                     continue;
@@ -453,11 +501,11 @@ impl CpuIndex {
                 if !active {
                     continue;
                 }
-                let mse = select_cells(scores, &mut ranks, &self.offsets, resolved);
+                let mse = select_cells(scores, &mut ranks, &self.offsets, resolved, tok_nprobe);
                 baseline += mse;
                 let scorer = TokenScorer::new(self, token, options.int8)?;
                 token_max.clear();
-                for &(cell, centroid_score) in &ranks[..resolved.nprobe] {
+                for &(cell, centroid_score) in &ranks[..tok_nprobe] {
                     self.score_cell(cell, centroid_score, &scorer, filter, &mut cell_scores)?;
                     merge_sorted(
                         &mut token_max,
@@ -480,7 +528,6 @@ impl CpuIndex {
             }
         }
 
-        let refine_depth = effective_refine_depth(options.refine_candidates, options.k);
         if refine_depth == 0 {
             return Ok(finish_ranked(
                 document_deltas
@@ -635,7 +682,7 @@ mod tests {
                     t_prime,
                 };
                 assert_eq!(
-                    select_cells(&values, &mut ranks, &offsets, &options),
+                    select_cells(&values, &mut ranks, &offsets, &options, nprobe),
                     reference
                 );
                 assert_eq!(&ranks[..nprobe], &expected[..nprobe]);
