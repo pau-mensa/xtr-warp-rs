@@ -1,16 +1,14 @@
 //! Native full maintenance over the standard chunk files.
 
-use super::anisotropy::{project_tangent_rows_f32, ANGULAR_CENTROIDS_FILE};
 use super::codec::write_f32;
 use crate::backend::cpu::{codec_stats::nearest_rank_75, residual::decode_packed_bytes};
 use crate::storage::{
-    cap_codec::{cap_scales_chunk_file, load_dim_scales},
+    cap_codec::cap_scales_chunk_file,
     chunk::{chunk_files, ChunkMetadata},
     compacted::CompactedLayout,
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
     metadata::IndexMetadata,
     npy::{read_floats, read_integer_vector, write_header, Dtype, NpyHeader},
-    pole::POLE_FILE,
     posting_publish::{new_stage, publish, stage_file, IndexWriter, MaintenanceFiles, POSTINGS},
     tombstones::load_tombstones,
 };
@@ -65,22 +63,6 @@ pub fn append_centroids(index_path: &Path, values: &[f32], dim: usize) -> Result
         dim,
         metadata.num_centroids,
     )?;
-    let mut angular_centroids = false;
-    if index_path.join(ANGULAR_CENTROIDS_FILE).try_exists()?
-        && index_path.join(POLE_FILE).try_exists()?
-    {
-        let pole = read_floats(&index_path.join(POLE_FILE), &[i64::try_from(dim)?])?;
-        let tangent = project_tangent_rows_f32(values, dim, &pole);
-        stage_centroid_file(
-            index_path,
-            stage.path(),
-            ANGULAR_CENTROIDS_FILE,
-            &tangent,
-            dim,
-            metadata.num_centroids,
-        )?;
-        angular_centroids = true;
-    }
     write_integers(&stage.path().join(POSTINGS[2]), &sizes)?;
     write_integers(&stage.path().join(POSTINGS[3]), &offsets)?;
     publish(
@@ -92,7 +74,6 @@ pub fn append_centroids(index_path: &Path, values: &[f32], dim: usize) -> Result
         Some(&metadata),
         MaintenanceFiles {
             centroid_growth: true,
-            angular_centroids,
             ..MaintenanceFiles::default()
         },
     )
@@ -105,20 +86,9 @@ pub(super) fn stage_centroid_table(
     dim: usize,
     count: usize,
 ) -> Result<()> {
-    stage_centroid_file(index, stage, "centroids.npy", values, dim, count)
-}
-
-pub(super) fn stage_centroid_file(
-    index: &Path,
-    stage: &Path,
-    name: &str,
-    values: &[f32],
-    dim: usize,
-    count: usize,
-) -> Result<()> {
-    let mut existing = File::open(index.join(name))?;
+    let mut existing = File::open(index.join("centroids.npy"))?;
     let header = NpyHeader::read(&mut existing)?;
-    let mut out = BufWriter::new(File::create(stage.join(name))?);
+    let mut out = BufWriter::new(File::create(stage.join("centroids.npy"))?);
     write_header(&mut out, header.dtype, &[count, dim])?;
     ensure!(
         io::copy(&mut existing, &mut out)? == header.data_len,
@@ -180,7 +150,7 @@ fn compact_with_progress(
         packed_dim,
         has_cap,
     )?;
-    let (pruned, angular_pruned) = prune_centroids(index_path, stage.path(), &metadata)?;
+    let pruned = prune_centroids(index_path, stage.path(), &metadata)?;
     if let Some(count) = pruned {
         metadata.num_centroids = count;
     }
@@ -213,7 +183,6 @@ fn compact_with_progress(
         MaintenanceFiles {
             previous_chunks: Some(previous_chunks),
             centroids: pruned.is_some(),
-            angular_centroids: angular_pruned,
             codec_stats,
             cap_scales: has_cap,
             clear_tombstones: deleted.into_iter().collect(),
@@ -389,11 +358,7 @@ fn write_integers(path: &Path, values: &[i64]) -> Result<()> {
     Ok(out.flush()?)
 }
 
-fn prune_centroids(
-    root: &Path,
-    stage: &Path,
-    metadata: &IndexMetadata,
-) -> Result<(Option<usize>, bool)> {
+fn prune_centroids(root: &Path, stage: &Path, metadata: &IndexMetadata) -> Result<Option<usize>> {
     let count = metadata.num_centroids;
     let source = root.join("centroids.npy");
     let header = NpyHeader::open(&source)?;
@@ -426,7 +391,7 @@ fn prune_centroids(
         }
     }
     if kept == count {
-        return Ok((None, false));
+        return Ok(None);
     }
     copy_ranges(
         &source,
@@ -435,23 +400,6 @@ fn prune_centroids(
         &[kept, metadata.dim],
         &keep,
     )?;
-    let ang_source = root.join(ANGULAR_CENTROIDS_FILE);
-    let mut angular_pruned = false;
-    if ang_source.try_exists()? {
-        let ang_header = NpyHeader::open(&ang_source)?;
-        if matches!(ang_header.dtype, Dtype::F16 | Dtype::F32 | Dtype::F64)
-            && ang_header.shape == [i64::try_from(count)?, i64::try_from(metadata.dim)?]
-        {
-            copy_ranges(
-                &ang_source,
-                &stage.join(ANGULAR_CENTROIDS_FILE),
-                &ang_header,
-                &[kept, metadata.dim],
-                &keep,
-            )?;
-            angular_pruned = true;
-        }
-    }
     for chunk in 0..metadata.num_chunks {
         let path = stage.join(format!("{chunk}.codes.npy"));
         let header = NpyHeader::open(&path)?;
@@ -472,7 +420,7 @@ fn prune_centroids(
         }
         replacement.persist(path)?;
     }
-    Ok((Some(kept), angular_pruned))
+    Ok(Some(kept))
 }
 
 fn visit_codes(path: &Path, mut visit: impl FnMut(i64) -> Result<()>) -> Result<()> {
@@ -503,17 +451,10 @@ fn recalibrate(
         return Ok(false);
     }
     let weights = read_floats(&weights_path, &[1 << metadata.nbits])?;
-    let dim_scales = load_dim_scales(root, metadata.dim, metadata.residual_dim_scales)?;
-    let stats = match (device, dim_scales.as_deref()) {
-        (super::BuildDevice::Cpu { .. }, scales) => {
-            cpu_recalibrate(stage, metadata, packed_dim, &weights, scales)?
-        },
+    let stats = match device {
+        super::BuildDevice::Cpu { .. } => cpu_recalibrate(stage, metadata, packed_dim, &weights)?,
         #[cfg(feature = "cuda")]
-        (super::BuildDevice::Cuda { .. }, Some(scales)) => {
-            cpu_recalibrate(stage, metadata, packed_dim, &weights, Some(scales))?
-        },
-        #[cfg(feature = "cuda")]
-        (super::BuildDevice::Cuda { ordinal }, None) => {
+        super::BuildDevice::Cuda { ordinal } => {
             let mut stats = crate::backend::cuda::codec::PackedStatistics::new(
                 ordinal,
                 metadata.dim,
@@ -571,7 +512,6 @@ fn cpu_recalibrate(
     metadata: &IndexMetadata,
     packed_dim: i64,
     weights: &[f32],
-    dim_scales: Option<&[f32]>,
 ) -> Result<Option<(Vec<f32>, f32)>> {
     let mut norms = Vec::new();
     let mut absolute_sums = vec![0.0f64; metadata.dim];
@@ -579,9 +519,8 @@ fn cpu_recalibrate(
         let buckets = decode_packed_bytes(packed, metadata.nbits)?;
         for row in buckets.chunks_exact(metadata.dim) {
             let mut squared = 0.0f32;
-            for (d, (&bucket, mean)) in row.iter().zip(&mut absolute_sums).enumerate() {
-                let scale = dim_scales.map_or(1.0, |s| s[d]);
-                let residual = weights[usize::from(bucket)] * scale;
+            for (&bucket, mean) in row.iter().zip(&mut absolute_sums) {
+                let residual = weights[usize::from(bucket)];
                 squared += residual * residual;
                 *mean += f64::from(residual.abs());
             }

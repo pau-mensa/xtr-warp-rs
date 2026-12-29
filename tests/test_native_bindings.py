@@ -313,24 +313,27 @@ class CpuSearchTests(unittest.TestCase):
                 source,
                 centroids,
                 output,
-                nbits=2,
+                nbits=4,
                 seed=39,
                 codec_sample_max_tokens=12,
                 indexing_chunk_size=1,
                 compression_batch_size=3,
-                codec="standard",
             )
 
             # Only the second document fits the 12-token sample budget, and
             # the last row is the held-out token used to train the codec.
             heldout = values[-1] - np.eye(8, dtype=np.float32)[0]
-            np.testing.assert_array_equal(
+            np.testing.assert_allclose(
                 np.load(output / "bucket_cutoffs.npy"),
-                np.quantile(heldout, [0.25, 0.5, 0.75]),
+                np.quantile(heldout, np.arange(1, 16) / 16.0),
+                rtol=0,
+                atol=1e-6,
             )
-            np.testing.assert_array_equal(
+            np.testing.assert_allclose(
                 np.load(output / "bucket_weights.npy"),
-                np.quantile(heldout, [0.125, 0.375, 0.625, 0.875]),
+                np.quantile(heldout, (np.arange(16) + 0.5) / 16.0),
+                rtol=0,
+                atol=1e-6,
             )
             np.testing.assert_array_equal(
                 np.load(output / "avg_residual.npy"), np.abs(heldout)
@@ -388,7 +391,7 @@ class CpuSearchTests(unittest.TestCase):
         """A reloaded CPU searcher reads the native writer's int64 snapshot."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            data = self.make_index(path, 4, np.int64, np.float32)
+            data = self.make_index(path, 4, np.int32, np.float32)
             big_pid = int(data[2][0])
             delete_passages(path, [big_pid, 4, 4])
             deleted = np.load(path / "deleted_pids.npy")
@@ -400,7 +403,7 @@ class CpuSearchTests(unittest.TestCase):
 
     def make_index(self, path, nbits, pid_dtype, float_dtype):
         """Write tiny postings including a duplicate, a sentinel and a deletion."""
-        big_pid = 2**40 if pid_dtype == np.int64 else 2**30
+        big_pid = 2**30
         centroids = np.array(
             [[1, 0.125, 0, 0], [0.5, 0.75, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0]],
             dtype=float_dtype,
@@ -439,6 +442,7 @@ class CpuSearchTests(unittest.TestCase):
             "codes.compacted": pids,
             "residuals.compacted": packed,
             "deleted_pids": np.array([3], dtype=np.int64),
+            "pole_u1": np.zeros(4, dtype=np.float32),
         }
         for name, array in arrays.items():
             np.save(path / f"{name}.npy", array)
@@ -518,13 +522,10 @@ class CpuSearchTests(unittest.TestCase):
             dtype=np.float32,
         )
         for nbits in (2, 4):
-            for pid_dtype, float_dtype in (
-                (np.int32, np.float16),
-                (np.int64, np.float64),
-            ):
+            for float_dtype in (np.float16, np.float64):
                 with tempfile.TemporaryDirectory() as directory:
                     path = Path(directory)
-                    data = self.make_index(path, nbits, pid_dtype, float_dtype)
+                    data = self.make_index(path, nbits, np.int32, float_dtype)
                     # Preserve the loader's preference for repacked residuals.
                     (path / "residuals.compacted.npy").rename(
                         path / "residuals.repacked.compacted.npy"

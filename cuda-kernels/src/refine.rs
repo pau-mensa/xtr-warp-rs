@@ -11,16 +11,14 @@ const TILE: usize = 256;
 const MIN_NORM: f32 = 1e-6;
 
 #[inline(always)]
-unsafe fn reconstructed_inv_norm(
+unsafe fn reconstructed_inv_norm_4bit(
     centroids: *const f32,
     residuals: *const u8,
     reordered_weights: *const f32,
-    dim_scales: *const f32,
     block_directory: *const u32,
     row_ref: u32,
     dim: usize,
     packed_dim: usize,
-    nbits: u32,
 ) -> f32 {
     let block = (row_ref >> 7) as usize;
     let lane = (row_ref & 127) as usize;
@@ -28,52 +26,13 @@ unsafe fn reconstructed_inv_norm(
     let cell = unsafe { *block_directory.add(block * 2 + 1) } as usize;
     let c = unsafe { centroids.add(cell * dim) };
     let r = unsafe { residuals.add(phys_row * packed_dim) };
-    let has_scales = !dim_scales.is_null();
     let mut norm_sq = 0.0f32;
-    if nbits == 4 {
-        for i in 0..packed_dim {
-            let byte = unsafe { *r.add(i) };
-            let d = 2 * i;
-            let s0 = if has_scales { unsafe { *dim_scales.add(d) } } else { 1.0f32 };
-            let s1 = if has_scales { unsafe { *dim_scales.add(d + 1) } } else { 1.0f32 };
-            let v0 = unsafe { *c.add(d) + s0 * *reordered_weights.add((byte >> 4) as usize) };
-            let v1 =
-                unsafe { *c.add(d + 1) + s1 * *reordered_weights.add((byte & 0x0f) as usize) };
-            norm_sq += v0 * v0 + v1 * v1;
-        }
-    } else if nbits == 2 {
-        for i in 0..packed_dim {
-            let byte = unsafe { *r.add(i) };
-            let d = 4 * i;
-            let s0 = if has_scales { unsafe { *dim_scales.add(d) } } else { 1.0f32 };
-            let s1 = if has_scales { unsafe { *dim_scales.add(d + 1) } } else { 1.0f32 };
-            let s2 = if has_scales { unsafe { *dim_scales.add(d + 2) } } else { 1.0f32 };
-            let s3 = if has_scales { unsafe { *dim_scales.add(d + 3) } } else { 1.0f32 };
-            let v0 = unsafe { *c.add(d) + s0 * *reordered_weights.add((byte >> 6) as usize) };
-            let v1 = unsafe {
-                *c.add(d + 1) + s1 * *reordered_weights.add(((byte >> 4) & 3) as usize)
-            };
-            let v2 = unsafe {
-                *c.add(d + 2) + s2 * *reordered_weights.add(((byte >> 2) & 3) as usize)
-            };
-            let v3 = unsafe { *c.add(d + 3) + s3 * *reordered_weights.add((byte & 3) as usize) };
-            norm_sq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
-        }
-    } else {
-        for i in 0..packed_dim {
-            let byte = unsafe { *r.add(i) };
-            let d = 8 * i;
-            for bit in 0..8usize {
-                let code = ((byte >> (7 - bit)) & 1) as usize;
-                let s = if has_scales {
-                    unsafe { *dim_scales.add(d + bit) }
-                } else {
-                    1.0f32
-                };
-                let v = unsafe { *c.add(d + bit) + s * *reordered_weights.add(code) };
-                norm_sq += v * v;
-            }
-        }
+    for i in 0..packed_dim {
+        let byte = unsafe { *r.add(i) };
+        let d = 2 * i;
+        let v0 = unsafe { *c.add(d) + *reordered_weights.add((byte >> 4) as usize) };
+        let v1 = unsafe { *c.add(d + 1) + *reordered_weights.add((byte & 0x0f) as usize) };
+        norm_sq += v0 * v0 + v1 * v1;
     }
     let norm = sqrt_rn_f32(norm_sq);
     if norm < MIN_NORM || !norm.is_finite() {
@@ -83,13 +42,12 @@ unsafe fn reconstructed_inv_norm(
     }
 }
 
-/// Sample exact inverse norms for auto-ranging `[scale_min, scale_max]`.
+/// Sample exact inverse norms for auto-ranging `[scale_min, scale_max]` (4-bit standard codec).
 #[kernel]
 pub unsafe fn xtr_posting_inv_norms_sample(
     centroids: *const f32,
     residuals: *const u8,
     reordered_weights: *const f32,
-    dim_scales: *const f32,
     block_directory: *const u32,
     refs: *const u32,
     sample_indices: *const u32,
@@ -97,23 +55,20 @@ pub unsafe fn xtr_posting_inv_norms_sample(
     count: u32,
     dim: u32,
     packed_dim: u32,
-    nbits: u32,
 ) {
     let i = thread::index_1d().get();
     if i < count as usize {
         let pos = unsafe { *sample_indices.add(i) } as usize;
         let row_ref = unsafe { *refs.add(pos) };
         let inv = unsafe {
-            reconstructed_inv_norm(
+            reconstructed_inv_norm_4bit(
                 centroids,
                 residuals,
                 reordered_weights,
-                dim_scales,
                 block_directory,
                 row_ref,
                 dim as usize,
                 packed_dim as usize,
-                nbits,
             )
         };
         unsafe { *output.add(i) = inv };
@@ -126,7 +81,6 @@ pub unsafe fn xtr_posting_inv_norms_quantize(
     centroids: *const f32,
     residuals: *const u8,
     reordered_weights: *const f32,
-    dim_scales: *const f32,
     block_directory: *const u32,
     refs: *const u32,
     output_scales: *mut u8,
@@ -134,7 +88,6 @@ pub unsafe fn xtr_posting_inv_norms_quantize(
     count: u32,
     dim: u32,
     packed_dim: u32,
-    nbits: u32,
     scale_min: f32,
     scale_step: f32,
 ) {
@@ -143,16 +96,14 @@ pub unsafe fn xtr_posting_inv_norms_quantize(
         let pos = offset as usize + i;
         let row_ref = unsafe { *refs.add(pos) };
         let inv = unsafe {
-            reconstructed_inv_norm(
+            reconstructed_inv_norm_4bit(
                 centroids,
                 residuals,
                 reordered_weights,
-                dim_scales,
                 block_directory,
                 row_ref,
                 dim as usize,
                 packed_dim as usize,
-                nbits,
             )
         };
         let q = if scale_step <= 0.0 || !inv.is_finite() {
@@ -437,17 +388,12 @@ macro_rules! refine_generic_kernel {
     };
 }
 
-refine_shared_kernel!(xtr_refine_1bit_d96, 1, 12, 192, false);
-refine_shared_kernel!(xtr_refine_1bit_d128, 1, 16, 256, true);
 refine_shared_kernel!(xtr_refine_1bit_nib_d96, 4, 12, 384, false);
 refine_shared_kernel!(xtr_refine_1bit_nib_d128, 4, 16, 512, true);
 refine_shared_kernel!(xtr_refine_2bit_d96, 2, 24, 384, true);
 refine_shared_kernel!(xtr_refine_2bit_d128, 2, 32, 512, true);
-refine_shared_kernel!(xtr_refine_2bit_nib_d96, 4, 24, 768, true);
-refine_shared_kernel!(xtr_refine_2bit_nib_d128, 4, 32, 1024, true);
 refine_shared_kernel!(xtr_refine_4bit_d96, 4, 48, 1536, true);
 refine_shared_kernel!(xtr_refine_4bit_d128, 4, 64, 2048, true);
-refine_generic_kernel!(xtr_refine_1bit_generic, 1, 16);
 refine_generic_kernel!(xtr_refine_2bit_generic, 2, 16);
 refine_generic_kernel!(xtr_refine_4bit_generic, 4, 32);
 

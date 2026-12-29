@@ -1,6 +1,6 @@
 //! Recoverable publication of complete posting and metadata generations.
 
-use super::cap_codec::{cap_scales_chunk_file, CAP_SCALES_COMPACTED, DIM_SCALES_FILE};
+use super::cap_codec::{cap_scales_chunk_file, CAP_SCALES_COMPACTED};
 use super::chunk::{chunk_files, ChunkMetadata};
 use super::compacted::invalidate_repacked_residuals;
 use super::metadata::IndexMetadata;
@@ -118,11 +118,7 @@ pub(crate) struct MaintenanceFiles {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) pole: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) angular_centroids: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) cap_scales: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) dim_scales: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) clear_tombstones: Vec<i64>,
 }
@@ -215,9 +211,7 @@ impl PendingPublication {
                     && !self.maintenance.codec_stats
                     && !self.maintenance.threshold
                     && !self.maintenance.publish_codec
-                    && !self.maintenance.pole
-                    && !self.maintenance.angular_centroids
-                    && !self.maintenance.dim_scales),
+                    && !self.maintenance.pole),
             "Maintenance publication requires index metadata"
         );
         ensure!(
@@ -263,14 +257,14 @@ impl PendingPublication {
             let pids = NpyHeader::open(&root.join(POSTINGS[0]))?;
             let residuals = NpyHeader::open(&root.join(POSTINGS[1]))?;
             ensure!(
-                matches!(pids.dtype, Dtype::I32 | Dtype::I64)
+                pids.dtype == Dtype::I32
                     && pids.shape == [self.rows]
                     && residuals.dtype == Dtype::U8
                     && residuals.shape == [self.rows, self.packed_dim],
                 "Invalid existing posting payloads for centroid expansion"
             );
         } else {
-            check_npy(POSTINGS[0], &[Dtype::I32, Dtype::I64], &[self.rows])?;
+            check_npy(POSTINGS[0], &[Dtype::I32], &[self.rows])?;
             check_npy(POSTINGS[1], &[Dtype::U8], &[self.rows, self.packed_dim])?;
         }
         check_npy(POSTINGS[2], &[Dtype::I64], &[self.centroids])?;
@@ -399,24 +393,8 @@ impl PendingPublication {
                 ]);
             }
             if self.maintenance.pole {
-                check_npy(
-                    super::pole::POLE_FILE,
-                    &floats,
-                    &[i64::try_from(meta.dim)?],
-                )?;
+                check_npy(super::pole::POLE_FILE, &floats, &[i64::try_from(meta.dim)?])?;
                 files.push(super::pole::POLE_FILE.to_owned());
-            }
-            if self.maintenance.angular_centroids {
-                check_npy(
-                    "centroids_angular.npy",
-                    &floats,
-                    &[self.centroids, i64::try_from(meta.dim)?],
-                )?;
-                files.push("centroids_angular.npy".to_owned());
-            }
-            if self.maintenance.dim_scales {
-                check_npy(DIM_SCALES_FILE, &floats, &[i64::try_from(meta.dim)?])?;
-                files.push(DIM_SCALES_FILE.to_owned());
             }
             files.push("metadata.json".to_owned());
         }
@@ -472,8 +450,9 @@ mod tests {
         Ok(())
     }
 
-    fn generation(root: &Path, pid: i64, packed_byte: u8, centroids: usize) -> Result<()> {
+    fn generation(root: &Path, pid: i32, packed_byte: u8, centroids: usize) -> Result<()> {
         let metadata = IndexMetadata {
+            version: Some(crate::storage::metadata::LIBRARY_VERSION.to_owned()),
             num_chunks: 1,
             nbits: 2,
             num_partitions: 2,
@@ -484,14 +463,13 @@ mod tests {
             num_centroids: centroids,
             dim: 8,
             created_at: String::new(),
-            doc_mean_norm: None,
+            doc_mean_norm: 0.0,
             angular_kmeans: false,
-            polar_prune: None,
+            polar_prune: false,
             cap_codec: None,
-            residual_dim_scales: false,
         };
         metadata.save(root)?;
-        array(root, POSTINGS[0], Dtype::I64, &[1], &pid.to_le_bytes())?;
+        array(root, POSTINGS[0], Dtype::I32, &[1], &pid.to_le_bytes())?;
         array(root, POSTINGS[1], Dtype::U8, &[1, 2], &[packed_byte; 2])?;
         let mut sizes = vec![0u8; centroids * 8];
         sizes[0] = 1;
@@ -720,14 +698,7 @@ mod tests {
             array(root, "bucket_weights.npy", Dtype::F32, &[4], &[0; 16])?;
 
             let stage = new_stage(root)?;
-            generation(stage.path(), i64::from(i32::MAX), 58, 2)?;
-            array(
-                stage.path(),
-                POSTINGS[0],
-                Dtype::I32,
-                &[1],
-                &i32::MAX.to_le_bytes(),
-            )?;
+            generation(stage.path(), i32::MAX, 58, 2)?;
             let pending = PendingPublication {
                 staging_dir: stage
                     .path()
@@ -749,7 +720,7 @@ mod tests {
                 fs::rename(stage.join(&name), root.join(name))?;
             }
             let layout = CompactedLayout::open(root)?;
-            assert_eq!(layout.pid_dtype, Dtype::I32);
+            assert_eq!(NpyHeader::open(&layout.codes_path)?.dtype, Dtype::I32);
             assert_eq!(
                 read_integer_vector(&layout.codes_path)?,
                 [i64::from(i32::MAX)]

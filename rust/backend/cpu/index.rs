@@ -3,11 +3,11 @@
 use super::dense::{CentroidLayout, CentroidTable};
 use super::posting_map::CpuPostingMap;
 use crate::storage::{
-    cap_codec::{load_dim_scales, HouseholderTransform},
-    compacted::{open_compacted_pids, CompactedLayout},
+    cap_codec::HouseholderTransform,
+    compacted::{decode_pid, open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
-    pole::load_or_estimate_pole,
+    pole::load_pole,
     tombstones::load_tombstones,
 };
 use anyhow::{ensure, Result};
@@ -25,12 +25,11 @@ pub struct CpuIndex {
     pub(super) packed_dim: usize,
     pub(super) centroids: CentroidTable,
     pub(super) weights: Vec<f32>,
-    pub(super) pids: PidRows,
+    pub(super) pids: PostingBytes,
     pub(super) residuals: PostingBytes,
     pub(super) cap_scales: Option<PostingBytes>,
     pub(super) cap_householder: Option<HouseholderTransform>,
     pub(super) centroid_alphas: Option<Vec<f32>>,
-    pub(super) dim_scales: Option<Vec<f32>>,
     pub(super) deleted: HashSet<i64>,
     pub(super) pole_u1: Vec<f32>,
     pub(super) doc_mean_norm: f32,
@@ -76,23 +75,10 @@ impl PostingBytes {
             )?))
         }
     }
-}
 
-pub(super) enum PidRows {
-    I32(PostingBytes),
-    I64(PostingBytes),
-}
-
-impl PidRows {
-    pub(super) fn get(&self, row: usize) -> i64 {
-        match self {
-            Self::I32(bytes) => {
-                i32::from_ne_bytes(bytes[row * 4..(row + 1) * 4].try_into().unwrap()) as i64
-            },
-            Self::I64(bytes) => {
-                i64::from_ne_bytes(bytes[row * 8..(row + 1) * 8].try_into().unwrap())
-            },
-        }
+    #[inline]
+    pub(super) fn pid_at(&self, row: usize) -> i64 {
+        decode_pid(&self[row * 4..(row + 1) * 4])
     }
 }
 
@@ -142,12 +128,7 @@ impl CpuIndex {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let (mut pid_file, header) =
             open_compacted_pids(&layout.codes_path, metadata.num_embeddings)?;
-        let bytes = PostingBytes::load(&mut pid_file, &header, rows.clone(), mmap)?;
-        let pids = match header.dtype {
-            Dtype::I32 => PidRows::I32(bytes),
-            Dtype::I64 => PidRows::I64(bytes),
-            _ => anyhow::bail!("Invalid compacted PID dtype"),
-        };
+        let pids = PostingBytes::load(&mut pid_file, &header, rows.clone(), mmap)?;
         let mut residual_file = File::open(&layout.residuals_path)?;
         let header = NpyHeader::read(&mut residual_file)?;
         ensure!(
@@ -173,13 +154,8 @@ impl CpuIndex {
             &index_path.join("centroids.npy"),
             &[metadata.num_centroids as i64, metadata.dim as i64],
         )?;
-        let (pole_u1, doc_mean_norm) = load_or_estimate_pole(
-            index_path,
-            &centroids,
-            &layout.sizes,
-            metadata.dim,
-            metadata.doc_mean_norm,
-        )?;
+        let pole_u1 = load_pole(index_path, metadata.dim)?;
+        let doc_mean_norm = metadata.doc_mean_norm;
         let (cap_householder, centroid_alphas) = if metadata.cap_codec.is_some() {
             let h = HouseholderTransform::from_pole(&pole_u1);
             let alphas = h.centroid_alphas(&centroids);
@@ -187,7 +163,6 @@ impl CpuIndex {
         } else {
             (None, None)
         };
-        let dim_scales = load_dim_scales(index_path, metadata.dim, metadata.residual_dim_scales)?;
         let centroids = CentroidTable::new(centroids, metadata.dim, centroid_layout)?;
         let weights = read_floats(
             &index_path.join("bucket_weights.npy"),
@@ -206,7 +181,6 @@ impl CpuIndex {
             cap_scales,
             cap_householder,
             centroid_alphas,
-            dim_scales,
             deleted,
             pole_u1,
             doc_mean_norm,
@@ -274,7 +248,10 @@ impl CpuIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{backend::cpu::search::CpuSearchOptions, storage::npy::write_header};
+    use crate::{
+        backend::cpu::search::CpuSearchOptions,
+        storage::{metadata::LIBRARY_VERSION, npy::write_header, pole::write_pole},
+    };
     use std::fs::File;
     use std::io::Write;
 
@@ -282,25 +259,26 @@ mod tests {
     fn loaded_index_preserves_signed_scores_missing_tokens_and_budget() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path();
-        let big_pid = 1i64 << 40;
+        let high_pid = i32::MAX;
         IndexMetadata {
+            version: Some(LIBRARY_VERSION.to_owned()),
             num_chunks: 1,
             nbits: 2,
             num_partitions: 2,
             num_embeddings: 4,
             avg_doclen: 1.0,
             num_passages: 3,
-            next_passage_id: big_pid + 1,
+            next_passage_id: i64::from(high_pid) + 1,
             num_centroids: 2,
             dim: 4,
             created_at: String::new(),
-            doc_mean_norm: None,
+            doc_mean_norm: 0.0,
             angular_kmeans: false,
-            polar_prune: None,
+            polar_prune: false,
             cap_codec: None,
-            residual_dim_scales: false,
         }
         .save(path)?;
+        write_pole(path, &[0.0; 4])?;
         let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
             let mut file = File::create(path.join(name))?;
             write_header(&mut file, dtype, shape)?;
@@ -308,6 +286,12 @@ mod tests {
             Ok(())
         };
         let ints = |values: &[i64]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let i32s = |values: &[i32]| {
             values
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
@@ -322,9 +306,9 @@ mod tests {
         write("sizes.compacted.npy", Dtype::I64, &[2], &ints(&[2, 2]))?;
         write(
             "codes.compacted.npy",
-            Dtype::I64,
+            Dtype::I32,
             &[4],
-            &ints(&[big_pid, 2, 2, 3]),
+            &i32s(&[high_pid, 2, 2, 3]),
         )?;
         write(
             "residuals.compacted.npy",
@@ -346,7 +330,6 @@ mod tests {
         )?;
         write("deleted_pids.npy", Dtype::I64, &[1], &ints(&[2]))?;
 
-        let index = CpuIndex::load(path)?;
         let query = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0.];
         let mut options = CpuSearchOptions {
             k: 3,
@@ -356,12 +339,20 @@ mod tests {
             max_candidates: 3,
             ..Default::default()
         };
-        for int8 in [false, true] {
-            options.int8 = int8;
-            let result = index.search(&query, 1, 3, &options, None)?;
-            assert_eq!(result[0].passage_ids, [3, big_pid]);
-            assert_eq!(result[0].scores, [2.0, 1.5]);
+        for mmap in [false, true] {
+            let index = CpuIndex::load_snapshot(path, CentroidLayout::Rows, mmap)?;
+            for int8 in [false, true] {
+                options.int8 = int8;
+                let result = index.search(&query, 1, 3, &options, None)?;
+                assert_eq!(result[0].passage_ids, [3, i64::from(high_pid)]);
+                assert_eq!(result[0].scores, [2.0, 1.5]);
+            }
+            let layout = CompactedLayout::open(path)?;
+            let shard = CpuIndex::load_partition(path, &layout, 1..2, CentroidLayout::Rows, mmap)?;
+            assert_eq!(shard.pids.pid_at(0), 2);
+            assert_eq!(shard.pids.pid_at(1), 3);
         }
+        let index = CpuIndex::load(path)?;
         options.k = 1;
         options.max_candidates = 1;
         assert!(index.search(&query, 1, 3, &options, None)?[0]
@@ -372,98 +363,9 @@ mod tests {
             index.search(&query, 1, 3, &options, None)?[0].passage_ids,
             [3]
         );
-        // The global MSE is independent of the requested subset.
-        let filtered = index.search(&query, 1, 3, &options, Some(&[vec![big_pid]]))?;
-        assert_eq!(filtered[0].passage_ids, [big_pid]);
+        let filtered = index.search(&query, 1, 3, &options, Some(&[vec![i64::from(high_pid)]]))?;
+        assert_eq!(filtered[0].passage_ids, [i64::from(high_pid)]);
         assert_eq!(filtered[0].scores, [1.5]);
-        Ok(())
-    }
-
-    #[test]
-    fn loads_i32_and_i64_boundary_pids_with_mmap_and_partitions() -> Result<()> {
-        let max_i32 = i64::from(i32::MAX);
-        let over_i32 = max_i32 + 1;
-        for (dtype, high_pid) in [(Dtype::I32, max_i32), (Dtype::I64, over_i32)] {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path();
-            IndexMetadata {
-                num_chunks: 1,
-                nbits: 2,
-                num_partitions: 2,
-                num_embeddings: 4,
-                avg_doclen: 1.0,
-                num_passages: 3,
-                next_passage_id: high_pid + 1,
-                num_centroids: 2,
-                dim: 4,
-                created_at: String::new(),
-                doc_mean_norm: None,
-                angular_kmeans: false,
-                polar_prune: None,
-                cap_codec: None,
-                residual_dim_scales: false,
-            }
-            .save(path)?;
-            let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
-                let mut file = File::create(path.join(name))?;
-                write_header(&mut file, dtype, shape)?;
-                file.write_all(bytes)?;
-                Ok(())
-            };
-            let ints = |values: &[i64]| {
-                values
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>()
-            };
-            let pid_bytes = match dtype {
-                Dtype::I32 => [high_pid as i32, 2, 2, 3]
-                    .into_iter()
-                    .flat_map(i32::to_le_bytes)
-                    .collect::<Vec<_>>(),
-                Dtype::I64 => ints(&[high_pid, 2, 2, 3]),
-                _ => unreachable!(),
-            };
-            let floats = |values: &[f32]| {
-                values
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>()
-            };
-            write("sizes.compacted.npy", Dtype::I64, &[2], &ints(&[2, 2]))?;
-            write("codes.compacted.npy", dtype, &[4], &pid_bytes)?;
-            write("residuals.compacted.npy", Dtype::U8, &[4, 1], &[0; 4])?;
-            write(
-                "centroids.npy",
-                Dtype::F32,
-                &[2, 4],
-                &floats(&[1., 0., 0., 0., 0., 1., 0., 0.]),
-            )?;
-            write("bucket_weights.npy", Dtype::F32, &[4], &floats(&[0.; 4]))?;
-            write("deleted_pids.npy", Dtype::I64, &[1], &ints(&[2]))?;
-
-            let query = [1., 0., 0., 0., 0., 1., 0., 0.];
-            let options = CpuSearchOptions {
-                k: 3,
-                nprobe: 1,
-                bound: 2,
-                t_prime: Some(1),
-                max_candidates: 3,
-                ..Default::default()
-            };
-            for mmap in [false, true] {
-                let index = CpuIndex::load_snapshot(path, CentroidLayout::Rows, mmap)?;
-                let result = index.search(&query, 1, 2, &options, None)?;
-                assert_eq!(result[0].passage_ids, [3, high_pid]);
-
-                // Partitioned reload (second shard only) reads aligned i32/i64 slices.
-                let layout = CompactedLayout::open(path)?;
-                let shard =
-                    CpuIndex::load_partition(path, &layout, 1..2, CentroidLayout::Rows, mmap)?;
-                assert_eq!(shard.pids.get(0), 2);
-                assert_eq!(shard.pids.get(1), 3);
-            }
-        }
         Ok(())
     }
 }

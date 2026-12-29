@@ -1,6 +1,5 @@
 //! Train residual parameters from a bounded held-out sample of the NPY source.
 
-use super::anisotropy::{project_tangent_rows_f16, ANGULAR_CENTROIDS_FILE};
 use super::{decode_half_values, BuildDevice};
 use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,
@@ -9,11 +8,11 @@ use crate::backend::cpu::{
 };
 use crate::storage::{
     cap_codec::{
-        auto_range_quantiles, dequantize_u8, quantize_u8, range_step, write_dim_scales,
-        HouseholderTransform, CAP_TAN_MIN_NORM, DIM_SCALE_MIN_STD,
+        auto_range_quantiles, dequantize_u8, quantize_u8, range_step, uses_cap_codec,
+        HouseholderTransform, CAP_TAN_MIN_NORM,
     },
     embedding_source::NpyEmbeddingSource,
-    metadata::{CapCodecConfig, CodecMode, IndexMetadata},
+    metadata::{CapCodecConfig, IndexMetadata, LIBRARY_VERSION},
     npy::{read_floats, write_header, Dtype, NpyHeader},
     pole::{pole_from_sum, write_pole, POLE_FILE},
 };
@@ -31,10 +30,6 @@ pub struct CodecTrainingOptions {
     pub nbits: u8,
     pub codec_sample_max_tokens: usize,
     pub seed: Option<u64>,
-    #[serde(default)]
-    pub codec: CodecMode,
-    #[serde(default)]
-    pub residual_dim_scales: bool,
 }
 
 impl Default for CodecTrainingOptions {
@@ -43,8 +38,6 @@ impl Default for CodecTrainingOptions {
             nbits: 4,
             codec_sample_max_tokens: 1_000_000,
             seed: None,
-            codec: CodecMode::Auto,
-            residual_dim_scales: false,
         }
     }
 }
@@ -67,7 +60,7 @@ pub(super) fn train(
     fit(
         source,
         read_floats(centroids_path, &[count, width])?,
-        None,
+        false,
         None,
         snapshot,
         options,
@@ -78,7 +71,7 @@ pub(super) fn train(
 pub(super) fn fit(
     source: &NpyEmbeddingSource,
     centroids: Vec<f32>,
-    angular: Option<(&[f32], &[f32])>,
+    angular_kmeans: bool,
     pole_u1: Option<&[f32]>,
     snapshot: &Path,
     options: CodecTrainingOptions,
@@ -97,7 +90,7 @@ pub(super) fn fit(
     );
     let count = centroids.len() / dim;
     let heldout = heldout_embeddings(source, options.codec_sample_max_tokens, options.seed)?;
-    let use_cap = options.codec.uses_cap(options.nbits);
+    let use_cap = uses_cap_codec(options.nbits);
     let derived_pole;
     let effective_pole: Option<&[f32]> = if let Some(p) = pole_u1 {
         Some(p)
@@ -115,53 +108,36 @@ pub(super) fn fit(
     } else {
         None
     };
-    let angular_f16 = angular.map(|(ang, pole)| {
-        let ang_c: Vec<f16> = ang.iter().map(|&v| f16::from_f32(v)).collect();
-        let tan_h = project_tangent_rows_f16(&heldout, dim, pole);
-        (ang_c, tan_h)
-    });
-    let (buckets, average, threshold, cap_codec, dim_scales) = if use_cap {
+
+    let (buckets, average, threshold, cap_codec) = if use_cap {
         let pole = effective_pole.context("CapCodec requires a corpus pole")?;
-        let codes = assign_heldout(dim, &centroids, &heldout, angular_f16.as_ref(), device)?;
-        let (b, avg, thr, cap_cfg, scales) = cap_statistics_with_codes(
-            dim,
-            &centroids,
-            &heldout,
-            &codes,
-            pole,
-            options.nbits,
-            options.residual_dim_scales,
-        )?;
+        let codes = match device {
+            BuildDevice::Cpu { num_threads } => {
+                CpuCentroidAssigner::new(dim, &centroids, num_threads)?.assign(&heldout)?
+            },
+            #[cfg(feature = "cuda")]
+            BuildDevice::Cuda { ordinal } => {
+                crate::backend::cuda::CudaCentroidAssigner::new(ordinal, dim, &centroids)?
+                    .assign(&heldout)?
+            },
+        };
+        let (b, avg, thr, cap_cfg) =
+            cap_statistics_with_codes(dim, &centroids, &heldout, &codes, pole, options.nbits)?;
         if !snapshot.join(POLE_FILE).try_exists()? {
             write_pole(snapshot, pole)?;
         }
-        (b, avg, thr, Some(cap_cfg), scales)
-    } else if options.residual_dim_scales {
-        let codes = assign_heldout(dim, &centroids, &heldout, angular_f16.as_ref(), device)?;
-        let (b, avg, thr, scales) =
-            cpu_statistics_with_dim_scales(dim, &centroids, &heldout, &codes, options.nbits)?;
-        (b, avg, thr, None, Some(scales))
+        (b, avg, thr, Some(cap_cfg))
     } else {
-        let (b, avg, thr) = match (&angular_f16, device) {
-            (Some((ang_c, tan_h)), BuildDevice::Cpu { num_threads }) => {
-                let codes = CpuCentroidAssigner::new(dim, ang_c, num_threads)?.assign(tan_h)?;
-                cpu_statistics_with_codes(dim, &centroids, &heldout, &codes, options.nbits)?
-            },
-            (None, BuildDevice::Cpu { num_threads }) => {
+        let (b, avg, thr) = match device {
+            BuildDevice::Cpu { num_threads } => {
                 cpu_statistics(dim, &centroids, &heldout, options.nbits, num_threads)?
             },
             #[cfg(feature = "cuda")]
-            (Some((ang_c, tan_h)), BuildDevice::Cuda { ordinal }) => {
-                let codes = crate::backend::cuda::CudaCentroidAssigner::new(ordinal, dim, ang_c)?
-                    .assign(tan_h)?;
-                cpu_statistics_with_codes(dim, &centroids, &heldout, &codes, options.nbits)?
-            },
-            #[cfg(feature = "cuda")]
-            (None, BuildDevice::Cuda { ordinal }) => {
+            BuildDevice::Cuda { ordinal } => {
                 crate::backend::cuda::codec::fit(ordinal, dim, &centroids, &heldout, options.nbits)?
             },
         };
-        (b, avg, thr, None, None)
+        (b, avg, thr, None)
     };
 
     let mut file = BufWriter::new(File::create(snapshot.join("centroids.npy"))?);
@@ -170,14 +146,6 @@ pub(super) fn fit(
         file.write_all(&value.to_bits().to_le_bytes())?;
     }
     file.flush()?;
-    if let Some((ang_c, _)) = &angular_f16 {
-        let mut ang_file = BufWriter::new(File::create(snapshot.join(ANGULAR_CENTROIDS_FILE))?);
-        write_header(&mut ang_file, Dtype::F16, &[count, dim])?;
-        for value in ang_c {
-            ang_file.write_all(&value.to_bits().to_le_bytes())?;
-        }
-        ang_file.flush()?;
-    }
     write_f32(
         snapshot,
         "bucket_cutoffs.npy",
@@ -192,13 +160,8 @@ pub(super) fn fit(
     )?;
     write_f32(snapshot, "avg_residual.npy", &[dim], &average)?;
     write_f32(snapshot, "cluster_threshold.npy", &[], &[threshold])?;
-    let has_dim_scales = if let Some(scales) = &dim_scales {
-        write_dim_scales(snapshot, scales)?;
-        true
-    } else {
-        false
-    };
     Ok(IndexMetadata {
+        version: Some(LIBRARY_VERSION.to_owned()),
         num_chunks: 0,
         nbits: options.nbits,
         num_partitions: i64::try_from(count)?,
@@ -209,94 +172,13 @@ pub(super) fn fit(
         num_centroids: count,
         dim,
         created_at: String::new(),
-        doc_mean_norm: None,
-        angular_kmeans: angular_f16.is_some(),
-        polar_prune: None,
+        doc_mean_norm: 0.0,
+        angular_kmeans,
+        polar_prune: false,
         cap_codec,
-        residual_dim_scales: has_dim_scales,
     })
 }
 
-fn assign_heldout(
-    dim: usize,
-    centroids: &[f16],
-    heldout: &[f16],
-    angular_f16: Option<&(Vec<f16>, Vec<f16>)>,
-    device: BuildDevice,
-) -> Result<Vec<i64>> {
-    match (angular_f16, device) {
-        (Some((ang_c, tan_h)), BuildDevice::Cpu { num_threads }) => {
-            CpuCentroidAssigner::new(dim, ang_c, num_threads)?.assign(tan_h)
-        },
-        (None, BuildDevice::Cpu { num_threads }) => {
-            CpuCentroidAssigner::new(dim, centroids, num_threads)?.assign(heldout)
-        },
-        #[cfg(feature = "cuda")]
-        (Some((ang_c, tan_h)), BuildDevice::Cuda { ordinal }) => {
-            crate::backend::cuda::CudaCentroidAssigner::new(ordinal, dim, ang_c)?.assign(tan_h)
-        },
-        #[cfg(feature = "cuda")]
-        (None, BuildDevice::Cuda { ordinal }) => {
-            crate::backend::cuda::CudaCentroidAssigner::new(ordinal, dim, centroids)?
-                .assign(heldout)
-        },
-    }
-}
-
-fn cpu_statistics_with_dim_scales(
-    dim: usize,
-    centroids: &[f16],
-    heldout: &[f16],
-    codes: &[i64],
-    nbits: u8,
-) -> Result<(BucketParameters, Vec<f32>, f32, Vec<f32>)> {
-    let rows = codes.len();
-    let mut residuals = Vec::with_capacity(heldout.len());
-    let mut norms = Vec::with_capacity(rows);
-    let mut absolute_sums = vec![0.0f64; dim];
-    let mut sum_x = vec![0.0f64; dim];
-    let mut sum_x2 = vec![0.0f64; dim];
-    for (embedding, &code) in heldout.chunks_exact(dim).zip(codes) {
-        let start = usize::try_from(code)? * dim;
-        let mut squared_norm = 0.0f32;
-        for (d, (&value, &center)) in embedding
-            .iter()
-            .zip(&centroids[start..start + dim])
-            .enumerate()
-        {
-            let residual = half_residual(value, center);
-            ensure!(residual.is_finite(), "Held-out residuals must be finite");
-            residuals.push(residual);
-            squared_norm += residual * residual;
-            absolute_sums[d] += f64::from(residual.abs());
-            sum_x[d] += f64::from(residual);
-            sum_x2[d] += f64::from(residual) * f64::from(residual);
-        }
-        norms.push(squared_norm.sqrt());
-    }
-    let inv_n = 1.0 / rows as f64;
-    let dim_scales: Vec<f32> = (0..dim)
-        .map(|d| {
-            let mean = sum_x[d] * inv_n;
-            let var = (sum_x2[d] * inv_n - mean * mean).max(0.0);
-            (var.sqrt() as f32).max(DIM_SCALE_MIN_STD)
-        })
-        .collect();
-    for row in residuals.chunks_exact_mut(dim) {
-        for (val, &scale) in row.iter_mut().zip(&dim_scales) {
-            *val /= scale;
-        }
-    }
-    let average: Vec<_> = absolute_sums
-        .into_iter()
-        .map(|sum| (sum * inv_n) as f32)
-        .collect();
-    let buckets = conditional_bucket_means(&mut residuals, nbits)?;
-    let threshold = nearest_rank_75(&mut norms)?;
-    Ok((buckets, average, threshold, dim_scales))
-}
-
-#[allow(clippy::type_complexity)]
 fn cap_statistics_with_codes(
     dim: usize,
     centroids: &[f16],
@@ -304,14 +186,7 @@ fn cap_statistics_with_codes(
     codes: &[i64],
     pole_u1: &[f32],
     nbits: u8,
-    use_dim_scales: bool,
-) -> Result<(
-    BucketParameters,
-    Vec<f32>,
-    f32,
-    CapCodecConfig,
-    Option<Vec<f32>>,
-)> {
+) -> Result<(BucketParameters, Vec<f32>, f32, CapCodecConfig)> {
     ensure!(dim >= 2, "CapCodec requires dim >= 2");
     let rows = codes.len();
     let householder = HouseholderTransform::from_pole(pole_u1);
@@ -326,8 +201,6 @@ fn cap_statistics_with_codes(
     let mut alphas = Vec::with_capacity(rows);
     let mut norms = Vec::with_capacity(rows);
     let mut absolute_sums = vec![0.0f64; dim];
-    let mut sum_x = vec![0.0f64; dim];
-    let mut sum_x2 = vec![0.0f64; dim];
     let mut tan_residuals = Vec::with_capacity(rows * (dim - 1));
     let mut v_tilde = vec![0.0f32; dim];
 
@@ -344,14 +217,13 @@ fn cap_statistics_with_codes(
         absolute_sums[0] += f64::from(d0.abs());
         for d in 1..dim {
             let res = v_tilde[d] - c_tilde[d];
-            ensure!(res.is_finite(), "Held-out CapCodec residuals must be finite");
+            ensure!(
+                res.is_finite(),
+                "Held-out CapCodec residuals must be finite"
+            );
             tan_residuals.push(res);
             squared_norm += res * res;
             absolute_sums[d] += f64::from(res.abs());
-            if use_dim_scales {
-                sum_x[d] += f64::from(res);
-                sum_x2[d] += f64::from(res) * f64::from(res);
-            }
         }
         norms.push(squared_norm.sqrt());
     }
@@ -360,29 +232,11 @@ fn cap_statistics_with_codes(
     let (alpha_min, alpha_max) = auto_range_quantiles(&alphas, (-1.0, 1.0));
     let alpha_step = range_step(alpha_min, alpha_max);
 
-    let dim_scales = if use_dim_scales {
-        let mut scales = vec![1.0f32; dim];
-        for d in 1..dim {
-            let mean = sum_x[d] * inv_n;
-            let var = (sum_x2[d] * inv_n - mean * mean).max(0.0);
-            scales[d] = (var.sqrt() as f32).max(DIM_SCALE_MIN_STD);
-        }
-        for row in tan_residuals.chunks_exact_mut(dim - 1) {
-            for (val, &scale) in row.iter_mut().zip(&scales[1..]) {
-                *val /= scale;
-            }
-        }
-        Some(scales)
-    } else {
-        None
-    };
-
     let mut fit_buf = tan_residuals.clone();
     let buckets = conditional_bucket_means(&mut fit_buf, nbits)?;
     drop(fit_buf);
 
     let mut s_values = Vec::with_capacity(rows);
-    let scales_slice = dim_scales.as_deref();
     for ((&alpha, row_tan), &code) in alphas
         .iter()
         .zip(tan_residuals.chunks_exact(dim - 1))
@@ -390,17 +244,17 @@ fn cap_statistics_with_codes(
     {
         let start = usize::try_from(code)? * dim;
         let c_tilde = &centroids_tilde[start..start + dim];
-        let alpha_hat = dequantize_u8(quantize_u8(alpha, alpha_min, alpha_step), alpha_min, alpha_step);
+        let alpha_hat = dequantize_u8(
+            quantize_u8(alpha, alpha_min, alpha_step),
+            alpha_min,
+            alpha_step,
+        );
         let r_j = (1.0 - alpha_hat * alpha_hat).max(0.0).sqrt();
         let mut tan_norm_sq = 0.0f32;
-        for (idx, &norm_res) in row_tan.iter().enumerate() {
+        for (idx, &res) in row_tan.iter().enumerate() {
             let d = idx + 1;
-            let bucket = buckets.cutoffs.partition_point(|&c| c < norm_res);
-            let w = match scales_slice {
-                Some(sc) => sc[d] * buckets.weights[bucket],
-                None => buckets.weights[bucket],
-            };
-            let v_hat = c_tilde[d] + w;
+            let bucket = buckets.cutoffs.partition_point(|&c| c < res);
+            let v_hat = c_tilde[d] + buckets.weights[bucket];
             tan_norm_sq += v_hat * v_hat;
         }
         let tan_norm = tan_norm_sq.sqrt();
@@ -424,7 +278,6 @@ fn cap_statistics_with_codes(
             scale_min,
             scale_max,
         },
-        dim_scales,
     ))
 }
 
@@ -436,20 +289,10 @@ fn cpu_statistics(
     num_threads: usize,
 ) -> Result<(BucketParameters, Vec<f32>, f32)> {
     let codes = CpuCentroidAssigner::new(dim, centroids, num_threads)?.assign(heldout)?;
-    cpu_statistics_with_codes(dim, centroids, heldout, &codes, nbits)
-}
-
-fn cpu_statistics_with_codes(
-    dim: usize,
-    centroids: &[f16],
-    heldout: &[f16],
-    codes: &[i64],
-    nbits: u8,
-) -> Result<(BucketParameters, Vec<f32>, f32)> {
     let mut residuals = Vec::with_capacity(heldout.len());
     let mut norms = Vec::with_capacity(codes.len());
     let mut absolute_sums = vec![0.0f64; dim];
-    for (embedding, &code) in heldout.chunks_exact(dim).zip(codes) {
+    for (embedding, &code) in heldout.chunks_exact(dim).zip(&codes) {
         let start = usize::try_from(code)? * dim;
         let mut squared_norm = 0.0;
         for ((&value, &center), sum) in embedding
@@ -503,8 +346,6 @@ fn heldout_embeddings(
         "No nonempty document fits within codec_sample_max_tokens={budget}"
     );
 
-    // The sample is ordered by PID before taking its held-out suffix, as
-    // in the legacy trainer. Read only the rows actually used by training.
     let heldout = (0.05 * tokens as f64).round().clamp(1.0, 50_000.0) as usize;
     let mut skip_rows = tokens - heldout;
     let mut selected = selected.into_vec();

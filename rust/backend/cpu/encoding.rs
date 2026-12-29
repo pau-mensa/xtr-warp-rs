@@ -42,7 +42,6 @@ pub struct ResidualEncoder {
     packed_dim: usize,
     centroids: Vec<f16>,
     cutoffs: Vec<f32>,
-    inv_dim_scales: Option<Vec<f32>>,
 }
 
 pub struct EncodedResiduals {
@@ -54,39 +53,18 @@ pub struct EncodedResiduals {
 
 impl ResidualEncoder {
     pub fn new(dim: usize, nbits: u8, centroids: Vec<f16>, cutoffs: Vec<f32>) -> Result<Self> {
-        Self::with_dim_scales(dim, nbits, centroids, cutoffs, None)
-    }
-
-    pub fn with_dim_scales(
-        dim: usize,
-        nbits: u8,
-        centroids: Vec<f16>,
-        cutoffs: Vec<f32>,
-        dim_scales: Option<Vec<f32>>,
-    ) -> Result<Self> {
         let packed_dim = packed_width(dim, nbits)?;
         ensure!(
             !centroids.is_empty() && centroids.len() % dim == 0,
             "Invalid encoder centroid layout"
         );
         validate_cutoffs(&cutoffs, nbits)?;
-        let inv_dim_scales = match dim_scales {
-            Some(scales) => {
-                ensure!(
-                    scales.len() == dim && scales.iter().all(|&s| s.is_finite() && s > 0.0),
-                    "Invalid residual_dim_scales layout"
-                );
-                Some(scales.into_iter().map(|s| 1.0 / s).collect())
-            },
-            None => None,
-        };
         Ok(Self {
             dim,
             nbits,
             packed_dim,
             centroids,
             cutoffs,
-            inv_dim_scales,
         })
     }
 
@@ -135,26 +113,19 @@ impl ResidualEncoder {
         packed: &mut [u8],
     ) -> f32 {
         let values = 8 / usize::from(self.nbits);
-        let inv_scales = self.inv_dim_scales.as_deref();
         let mut sum = 0.0;
-        for (byte_idx, ((embs, cents), out)) in embedding
+        for ((embs, cents), out) in embedding
             .chunks_exact(values)
             .zip(centroid.chunks_exact(values))
             .zip(packed)
-            .enumerate()
         {
             let mut byte = 0u8;
-            let base_d = byte_idx * values;
-            for (local, (&emb, &cent)) in embs.iter().zip(cents).enumerate() {
+            for (&emb, &cent) in embs.iter().zip(cents) {
                 let residual = half_residual(emb, cent);
-                let scaled = match inv_scales {
-                    Some(inv) => residual * inv[base_d + local],
-                    None => residual,
-                };
-                let bucket = if scaled.is_nan() {
+                let bucket = if residual.is_nan() {
                     self.cutoffs.len()
                 } else {
-                    self.cutoffs.partition_point(|&cutoff| cutoff < scaled)
+                    self.cutoffs.partition_point(|&cutoff| cutoff < residual)
                 };
                 byte = (byte << self.nbits) | reverse_code(bucket, self.nbits) as u8;
                 if WITH_NORM {
@@ -177,8 +148,6 @@ pub struct CapResidualEncoder {
     centroids_tilde: Vec<f32>,
     cutoffs: Vec<f32>,
     weights: Vec<f32>,
-    dim_scales: Option<Vec<f32>>,
-    inv_dim_scales: Option<Vec<f32>>,
     householder: HouseholderTransform,
     config: CapCodecConfig,
 }
@@ -191,7 +160,6 @@ impl CapResidualEncoder {
         centroids: &[f16],
         cutoffs: Vec<f32>,
         weights: Vec<f32>,
-        dim_scales: Option<Vec<f32>>,
         pole_u1: &[f32],
         config: CapCodecConfig,
     ) -> Result<Self> {
@@ -203,16 +171,6 @@ impl CapResidualEncoder {
         ensure!(pole_u1.len() == dim, "Pole dimension mismatch");
         validate_cutoffs(&cutoffs, nbits)?;
         ensure!(weights.len() == 1 << nbits, "Invalid CapCodec weight count");
-        let inv_dim_scales = match &dim_scales {
-            Some(scales) => {
-                ensure!(
-                    scales.len() == dim && scales.iter().all(|&s| s.is_finite() && s > 0.0),
-                    "Invalid residual_dim_scales layout"
-                );
-                Some(scales.iter().map(|&s| 1.0 / s).collect())
-            },
-            None => None,
-        };
         let householder = HouseholderTransform::from_pole(pole_u1);
         let mut centroids_tilde = vec![0.0f32; centroids.len()];
         for (src, dst) in centroids
@@ -228,8 +186,6 @@ impl CapResidualEncoder {
             centroids_tilde,
             cutoffs,
             weights,
-            dim_scales,
-            inv_dim_scales,
             householder,
             config,
         })
@@ -260,8 +216,6 @@ impl CapResidualEncoder {
         let dim = self.dim;
         let packed_dim = self.packed_dim;
         let values_per_byte = 8 / usize::from(self.nbits);
-        let dim_scales = self.dim_scales.as_deref();
-        let inv_dim_scales = self.inv_dim_scales.as_deref();
 
         let encode_chunk = |chunk_emb: &[f16],
                             chunk_codes: &[i64],
@@ -306,21 +260,13 @@ impl CapResidualEncoder {
                         if collect_norms {
                             full_res_sq += res * res;
                         }
-                        let norm_res = match inv_dim_scales {
-                            Some(inv) => res * inv[d],
-                            None => res,
-                        };
-                        let bucket = if norm_res.is_nan() {
+                        let bucket = if res.is_nan() {
                             self.cutoffs.len()
                         } else {
-                            self.cutoffs.partition_point(|&cut| cut < norm_res)
+                            self.cutoffs.partition_point(|&cut| cut < res)
                         };
                         byte = (byte << self.nbits) | reverse_code(bucket, self.nbits) as u8;
-                        let w = match dim_scales {
-                            Some(sc) => sc[d] * self.weights[bucket],
-                            None => self.weights[bucket],
-                        };
-                        let v_hat = c_tilde[d] + w;
+                        let v_hat = c_tilde[d] + self.weights[bucket];
                         tan_norm_sq += v_hat * v_hat;
                     }
                     *byte_out = byte;

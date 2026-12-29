@@ -1,24 +1,20 @@
-//! Spherical-Cap Residual Codec (`CapCodec`) math, Householder pole alignment,
-//! and optional per-dimension residual scaling (`residual_dim_scales.npy`).
+//! Spherical-Cap Residual Codec (`CapCodec`) math and Householder pole alignment.
 
-use crate::storage::{
-    metadata::CapCodecConfig,
-    npy::{read_floats, write_header, Dtype},
-};
-use anyhow::{ensure, Result};
+use crate::storage::metadata::CapCodecConfig;
 use half::f16;
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::Path;
 
 pub const CAP_SCALES_COMPACTED: &str = "cap_scales.compacted.npy";
-pub const DIM_SCALES_FILE: &str = "residual_dim_scales.npy";
 pub const CAP_TAN_MIN_NORM: f32 = 1e-6;
-pub const DIM_SCALE_MIN_STD: f32 = 1e-5;
 const POLE_NORM_EPS: f64 = 1e-12;
 
 pub(crate) fn cap_scales_chunk_file(idx: usize) -> String {
     format!("{idx}.cap_scales.npy")
+}
+
+/// Deterministic codec selection: `nbits <= 2` uses `CapCodec`, `nbits == 4` uses standard.
+#[inline]
+pub const fn uses_cap_codec(nbits: u8) -> bool {
+    nbits <= 2
 }
 
 /// Numerically stable symmetric orthogonal Householder reflection mapping the
@@ -222,35 +218,6 @@ impl CapCodecConfig {
     }
 }
 
-pub fn write_dim_scales(dir: &Path, scales: &[f32]) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(dir.join(DIM_SCALES_FILE))?);
-    write_header(&mut writer, Dtype::F32, &[scales.len()])?;
-    for &value in scales {
-        writer.write_all(&value.to_le_bytes())?;
-    }
-    writer.flush()?;
-    Ok(())
-}
-
-/// Load optional `residual_dim_scales.npy` (`[f32; dim]`). Returns `None` when
-/// absent and `required == false` (preserving v3.0.0 backward compatibility).
-pub fn load_dim_scales(index_path: &Path, dim: usize, required: bool) -> Result<Option<Vec<f32>>> {
-    let path = index_path.join(DIM_SCALES_FILE);
-    if !path.try_exists()? {
-        ensure!(
-            !required,
-            "Metadata expects {DIM_SCALES_FILE}, but file is missing"
-        );
-        return Ok(None);
-    }
-    let scales = read_floats(&path, &[i64::try_from(dim)?])?;
-    ensure!(
-        scales.iter().all(|&v| v.is_finite() && v > 0.0),
-        "{DIM_SCALES_FILE} must contain finite positive values"
-    );
-    Ok(Some(scales))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,7 +243,6 @@ mod tests {
                 assert!(coord.abs() < 1e-6, "coord={coord}");
             }
 
-            // Inner products and involution hold for arbitrary signed vectors.
             let x = [0.3f32, -0.7, 0.2, -0.1, 0.5, 0.4, -0.2, 0.1];
             let y = [-0.6f32, 0.1, 0.4, -0.5, 0.2, -0.3, 0.7, -0.4];
             let mut hx = vec![0.0; 8];
@@ -291,12 +257,10 @@ mod tests {
             for (a, b) in x.iter().zip(&hhx) {
                 assert!((a - b).abs() < 1e-5);
             }
-            // centroid_alphas matches (H x)[0] exactly.
             let alphas = h.centroid_alphas(&x);
             assert!((alphas[0] - hx[0]).abs() < 1e-6);
         }
 
-        // Zero pole degenerates cleanly to identity.
         let h_zero = HouseholderTransform::from_pole(&[0.0; 8]);
         let x = [0.25f32, -0.5, 0.75, -1.0, 0.0, 0.5, -0.25, 0.125];
         let mut out = vec![0.0; 8];

@@ -6,10 +6,7 @@ use crate::backend::cpu::{
     assignment::CpuCentroidAssigner,
     kmeans::{cluster, LloydOptions},
 };
-use crate::storage::{
-    embedding_source::NpyEmbeddingSource, metadata::AngularKMeansMode, npy::decode_f32,
-    pole::pole_from_sum,
-};
+use crate::storage::{embedding_source::NpyEmbeddingSource, npy::decode_f32, pole::pole_from_sum};
 use anyhow::{ensure, Context, Result};
 use half::f16;
 use rand::{rngs::StdRng, seq::index, Rng, SeedableRng};
@@ -26,8 +23,6 @@ pub struct KMeansOptions {
     pub kmeans_centroid_chunk_size: usize,
     #[serde(default)]
     pub cuda_kmeans: bool,
-    #[serde(default)]
-    pub angular_kmeans: AngularKMeansMode,
 }
 
 impl Default for KMeansOptions {
@@ -41,14 +36,13 @@ impl Default for KMeansOptions {
             kmeans_data_chunk_size: 32_768,
             kmeans_centroid_chunk_size: 8_192,
             cuda_kmeans: false,
-            angular_kmeans: AngularKMeansMode::Auto,
         }
     }
 }
 
 pub(super) struct KMeansResult {
     pub centroids: Vec<f32>,
-    pub angular_centroids: Option<Vec<f32>>,
+    pub angular_kmeans: bool,
     pub pole_u1: Vec<f32>,
 }
 
@@ -210,11 +204,11 @@ pub(super) fn train(
         centroid_tile: options.kmeans_centroid_chunk_size,
         threads,
     };
-    if !should_use_angular_kmeans(options.angular_kmeans, doc_mean_norm, &pole_u1) {
+    if !should_use_angular_kmeans(doc_mean_norm, &pole_u1) {
         let centroids = cluster_on_device(device, &mut data, dim, &lloyd, &mut rng)?;
         return Ok(KMeansResult {
             centroids,
-            angular_centroids: None,
+            angular_kmeans: false,
             pole_u1,
         });
     }
@@ -226,7 +220,10 @@ pub(super) fn train(
     let angular_centroids = cluster_on_device(device, &mut tangent, dim, &lloyd, &mut rng)?;
     // 3) Assign every training vector's tangent projection to its nearest C_ang[k].
     let tangent_f16: Vec<f16> = tangent.iter().map(|&v| f16::from_f32(v)).collect();
-    let ang_f16: Vec<f16> = angular_centroids.iter().map(|&v| f16::from_f32(v)).collect();
+    let ang_f16: Vec<f16> = angular_centroids
+        .iter()
+        .map(|&v| f16::from_f32(v))
+        .collect();
     let codes = match device {
         BuildDevice::Cpu { num_threads } => {
             CpuCentroidAssigner::new(dim, &ang_f16, num_threads)?.assign(&tangent_f16)?
@@ -254,7 +251,11 @@ pub(super) fn train(
         if counts[k] == 0 {
             let pick = rng.random_range(0..training_rows);
             let src = &data[pick * dim..(pick + 1) * dim];
-            let norm = src.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+            let norm = src
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                .sqrt();
             let inv = if norm > 1e-12 { 1.0 / norm } else { 1.0 };
             for (out, &v) in dst.iter_mut().zip(src) {
                 *out = (f64::from(v) * inv) as f32;
@@ -270,7 +271,7 @@ pub(super) fn train(
     }
     Ok(KMeansResult {
         centroids,
-        angular_centroids: Some(angular_centroids),
+        angular_kmeans: true,
         pole_u1,
     })
 }

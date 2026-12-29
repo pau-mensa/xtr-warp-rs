@@ -7,10 +7,8 @@ use cuda_device::{SharedArray, kernel, thread, warp};
 pub unsafe fn xtr_build_query_lut(
     query: *const f32,
     weights: *const f32,
-    dim_scales: *const f32,
     lut: *mut f32,
     count: u64,
-    dim: u32,
     nbits: u32,
 ) {
     let i = thread::index_1d().get();
@@ -24,35 +22,25 @@ pub unsafe fn xtr_build_query_lut(
         } else {
             crate::reverse_4bit(raw)
         };
-        let q_idx = i / buckets;
-        let scale = if dim_scales.is_null() {
-            1.0f32
-        } else {
-            unsafe { *dim_scales.add(q_idx % dim as usize) }
-        };
         unsafe {
-            *lut.add(i) = *query.add(q_idx) * scale * *weights.add(bucket as usize);
+            *lut.add(i) = *query.add(i / buckets) * *weights.add(bucket as usize);
         }
     }
 }
 
 /// Build a 16-entry nibble-grouped query LUT directly from FP32 queries for
-/// `nbits == 1` (4 dims/nibble -> `dim / 4 * 16` floats/token) or `nbits == 2`
-/// (2 dims/nibble -> `dim / 2 * 16` floats/token).
+/// `nbits == 1` (4 dims/nibble -> `dim / 4 * 16` floats/token).
 #[kernel]
-pub unsafe fn xtr_build_query_lut_nibble(
+pub unsafe fn xtr_build_query_lut_1bit_nibble(
     query: *const f32,
     weights: *const f32,
-    dim_scales: *const f32,
     lut: *mut f32,
     num_tokens: u32,
     dim: u32,
-    nbits: u32,
 ) {
     let i = thread::index_1d().get();
     let d = dim as usize;
-    let dims_per_nib = (4 / nbits) as usize;
-    let nibbles_per_tok = d / dims_per_nib;
+    let nibbles_per_tok = d / 4;
     let total = (num_tokens as usize) * nibbles_per_tok * 16;
     if i >= total {
         return;
@@ -61,57 +49,16 @@ pub unsafe fn xtr_build_query_lut_nibble(
     let nib_idx = i >> 4;
     let tok = nib_idx / nibbles_per_tok;
     let g = nib_idx % nibbles_per_tok;
-    let q_row = unsafe { query.add(tok * d) };
-    let val = if nbits == 2 {
-        let d0 = 2 * g;
-        let d1 = d0 + 1;
-        let b0 = crate::reverse_2bit((nib >> 2) as u8) as usize;
-        let b1 = crate::reverse_2bit((nib & 3) as u8) as usize;
-        let s0 = if dim_scales.is_null() {
-            1.0f32
-        } else {
-            unsafe { *dim_scales.add(d0) }
-        };
-        let s1 = if dim_scales.is_null() {
-            1.0f32
-        } else {
-            unsafe { *dim_scales.add(d1) }
-        };
-        unsafe { *q_row.add(d0) * s0 * *weights.add(b0) + *q_row.add(d1) * s1 * *weights.add(b1) }
-    } else {
-        let base = 4 * g;
-        let b0 = (nib >> 3) & 1;
-        let b1 = (nib >> 2) & 1;
-        let b2 = (nib >> 1) & 1;
-        let b3 = nib & 1;
-        let s0 = if dim_scales.is_null() {
-            1.0f32
-        } else {
-            unsafe { *dim_scales.add(base) }
-        };
-        let s1 = if dim_scales.is_null() {
-            1.0f32
-        } else {
-            unsafe { *dim_scales.add(base + 1) }
-        };
-        let s2 = if dim_scales.is_null() {
-            1.0f32
-        } else {
-            unsafe { *dim_scales.add(base + 2) }
-        };
-        let s3 = if dim_scales.is_null() {
-            1.0f32
-        } else {
-            unsafe { *dim_scales.add(base + 3) }
-        };
-        unsafe {
-            *q_row.add(base) * s0 * *weights.add(b0)
-                + *q_row.add(base + 1) * s1 * *weights.add(b1)
-                + *q_row.add(base + 2) * s2 * *weights.add(b2)
-                + *q_row.add(base + 3) * s3 * *weights.add(b3)
-        }
-    };
-    unsafe { *lut.add(i) = val };
+    let q_row = unsafe { query.add(tok * d + 4 * g) };
+    let w0 = unsafe { *weights };
+    let w1 = unsafe { *weights.add(1) };
+    let b0 = if (nib >> 3) & 1 == 0 { w0 } else { w1 };
+    let b1 = if (nib >> 2) & 1 == 0 { w0 } else { w1 };
+    let b2 = if (nib >> 1) & 1 == 0 { w0 } else { w1 };
+    let b3 = if nib & 1 == 0 { w0 } else { w1 };
+    unsafe {
+        *lut.add(i) = *q_row * b0 + *q_row.add(1) * b1 + *q_row.add(2) * b2 + *q_row.add(3) * b3;
+    }
 }
 
 // Keep this layout in sync with the host's ScoreTile (32 bytes, 8-byte alignment).
@@ -428,20 +375,16 @@ unsafe fn cell_for_tile(tile_ends: *const i64, mut lo: usize, mut hi: usize, blo
 }
 
 #[inline(always)]
-unsafe fn passage_at(pids: *const u8, row: usize, pid_width: u32) -> i64 {
-    if pid_width == 4 {
-        (unsafe { *pids.cast::<i32>().add(row) }) as i64
-    } else {
-        unsafe { *pids.cast::<i64>().add(row) }
-    }
+unsafe fn passage_at(pids: *const u8, row: usize) -> i64 {
+    (unsafe { *pids.cast::<i32>().add(row) }) as i64
 }
 
 #[inline(always)]
-unsafe fn copy_range_pids(pids: *const u8, output: *mut i64, tile: ScoreTile, pid_width: u32) {
+unsafe fn copy_range_pids(pids: *const u8, output: *mut i64, tile: ScoreTile) {
     let tid = thread::threadIdx_x() as usize;
     if tid < tile.count as usize {
         let row = tile.source_row as usize + tid;
-        unsafe { *output.add(tile.output_row as usize + tid) = passage_at(pids, row, pid_width) };
+        unsafe { *output.add(tile.output_row as usize + tid) = passage_at(pids, row) };
     }
 }
 
@@ -463,7 +406,6 @@ macro_rules! range_kernel_d128 {
             num_cells: u32,
             nprobe: u32,
             _packed_width: u32,
-            pid_width: u32,
         ) {
             let Some(tile) = (unsafe {
                 range_tile(
@@ -484,7 +426,7 @@ macro_rules! range_kernel_d128 {
             unsafe {
                 stage_lut(luts, shared, tile.token, $lut_len);
                 score_thread::<$bits>(residuals, shared, output_scores, tile, $packed_dim);
-                copy_range_pids(pids, output_pids, tile, pid_width);
+                copy_range_pids(pids, output_pids, tile);
             }
         }
     };
@@ -508,7 +450,6 @@ macro_rules! range_kernel_generic {
             num_cells: u32,
             nprobe: u32,
             packed_dim: u32,
-            pid_width: u32,
         ) {
             let Some(tile) = (unsafe {
                 range_tile(
@@ -528,16 +469,15 @@ macro_rules! range_kernel_generic {
             let lut = unsafe { luts.add(tile.token as usize * dim * $lut_stride) };
             unsafe {
                 score_thread::<$bits>(residuals, lut, output_scores, tile, dim);
-                copy_range_pids(pids, output_pids, tile, pid_width);
+                copy_range_pids(pids, output_pids, tile);
             }
         }
     };
 }
 
-range_kernel_d128!(xtr_score_ranges_1bit_d128, 1, 16, 256);
+range_kernel_d128!(xtr_score_ranges_1bit_d128, 4, 16, 512);
 range_kernel_d128!(xtr_score_ranges_2bit_d128, 2, 32, 512);
 range_kernel_d128!(xtr_score_ranges_4bit_d128, 4, 64, 2048);
-range_kernel_generic!(xtr_score_ranges_1bit_generic, 1, 16);
 range_kernel_generic!(xtr_score_ranges_2bit_generic, 2, 16);
 range_kernel_generic!(xtr_score_ranges_4bit_generic, 4, 32);
 
@@ -589,7 +529,6 @@ macro_rules! scatter_kernel {
             tokens: u32,
             nprobe: u32,
             packed_width: u32,
-            pid_width: u32,
             first_document: u32,
             documents: u32,
             cell_offset_base: u32,
@@ -648,7 +587,7 @@ macro_rules! scatter_kernel {
                 };
                 if offset < (unsafe { *counts.add(cell) }) as u64 {
                     let row = unsafe { *begins.add(cell) } as usize + offset as usize;
-                    let pid = unsafe { passage_at(pids, row, pid_width) };
+                    let pid = unsafe { passage_at(pids, row) };
                     let slot =
                         unsafe { document_slot(document_ids, first_document, documents, pid) };
                     if slot < documents && (allowed.is_null() || unsafe { *allowed.add(slot) != 0 })
@@ -689,12 +628,9 @@ macro_rules! scatter_kernel {
     };
 }
 
-scatter_kernel!(xtr_scatter_1bit_shared, 1, 16, 256, true);
 scatter_kernel!(xtr_scatter_1bit_nib_shared, 4, 32, 512, true);
 scatter_kernel!(xtr_scatter_1bit_nib_shared_bytes, 4, 32, 512, false);
 scatter_kernel!(xtr_scatter_2bit_shared, 2, 16, 512, true);
-scatter_kernel!(xtr_scatter_2bit_nib_shared, 4, 32, 1024, true);
 scatter_kernel!(xtr_scatter_4bit_shared, 4, 32, 2048, true);
-scatter_kernel!(xtr_scatter_1bit_generic, 1, 16, 0, false);
 scatter_kernel!(xtr_scatter_2bit_generic, 2, 16, 0, false);
 scatter_kernel!(xtr_scatter_4bit_generic, 4, 32, 0, false);

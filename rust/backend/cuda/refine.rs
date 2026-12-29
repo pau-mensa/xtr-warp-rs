@@ -22,16 +22,11 @@ pub(super) struct RefineKernels {
     inv_norms_sample: Function,
     inv_norms_quantize: Function,
     select_slots: Function,
-    refine_1bit_d96: Function,
-    refine_1bit_d128: Function,
-    refine_1bit_generic: Function,
     refine_1bit_nib_d96: Function,
     refine_1bit_nib_d128: Function,
     refine_2bit_d96: Function,
     refine_2bit_d128: Function,
     refine_2bit_generic: Function,
-    refine_2bit_nib_d96: Function,
-    refine_2bit_nib_d128: Function,
     refine_4bit_d96: Function,
     refine_4bit_d128: Function,
     refine_4bit_generic: Function,
@@ -49,16 +44,11 @@ impl RefineKernels {
             inv_norms_sample: module.load_function("xtr_posting_inv_norms_sample")?,
             inv_norms_quantize: module.load_function("xtr_posting_inv_norms_quantize")?,
             select_slots: module.load_function("xtr_select_refine_slots")?,
-            refine_1bit_d96: module.load_function("xtr_refine_1bit_d96")?,
-            refine_1bit_d128: module.load_function("xtr_refine_1bit_d128")?,
-            refine_1bit_generic: module.load_function("xtr_refine_1bit_generic")?,
             refine_1bit_nib_d96: module.load_function("xtr_refine_1bit_nib_d96")?,
             refine_1bit_nib_d128: module.load_function("xtr_refine_1bit_nib_d128")?,
             refine_2bit_d96: module.load_function("xtr_refine_2bit_d96")?,
             refine_2bit_d128: module.load_function("xtr_refine_2bit_d128")?,
             refine_2bit_generic: module.load_function("xtr_refine_2bit_generic")?,
-            refine_2bit_nib_d96: module.load_function("xtr_refine_2bit_nib_d96")?,
-            refine_2bit_nib_d128: module.load_function("xtr_refine_2bit_nib_d128")?,
             refine_4bit_d96: module.load_function("xtr_refine_4bit_d96")?,
             refine_4bit_d128: module.load_function("xtr_refine_4bit_d128")?,
             refine_4bit_generic: module.load_function("xtr_refine_4bit_generic")?,
@@ -71,29 +61,18 @@ impl RefineKernels {
         })
     }
 
-    fn refine_kernel(&self, nbits: u8, dim: usize, nibble_lut: bool) -> Result<&Function> {
-        if nibble_lut && nbits < 4 {
-            match (nbits, dim) {
-                (1, 96) => Ok(&self.refine_1bit_nib_d96),
-                (1, 128) => Ok(&self.refine_1bit_nib_d128),
-                (2, 96) => Ok(&self.refine_2bit_nib_d96),
-                (2, 128) => Ok(&self.refine_2bit_nib_d128),
-                (1 | 2, _) => Ok(&self.refine_4bit_generic),
-                _ => anyhow::bail!("Unsupported residual width {nbits} for CUDA refinement"),
-            }
-        } else {
-            match (nbits, dim) {
-                (1, 96) => Ok(&self.refine_1bit_d96),
-                (1, 128) => Ok(&self.refine_1bit_d128),
-                (1, _) => Ok(&self.refine_1bit_generic),
-                (2, 96) => Ok(&self.refine_2bit_d96),
-                (2, 128) => Ok(&self.refine_2bit_d128),
-                (2, _) => Ok(&self.refine_2bit_generic),
-                (4, 96) => Ok(&self.refine_4bit_d96),
-                (4, 128) => Ok(&self.refine_4bit_d128),
-                (4, _) => Ok(&self.refine_4bit_generic),
-                _ => anyhow::bail!("Unsupported residual width {nbits} for CUDA refinement"),
-            }
+    fn refine_kernel(&self, nbits: u8, dim: usize) -> Result<&Function> {
+        match (nbits, dim) {
+            (1, 96) => Ok(&self.refine_1bit_nib_d96),
+            (1, 128) => Ok(&self.refine_1bit_nib_d128),
+            (1, _) => Ok(&self.refine_4bit_generic),
+            (2, 96) => Ok(&self.refine_2bit_d96),
+            (2, 128) => Ok(&self.refine_2bit_d128),
+            (2, _) => Ok(&self.refine_2bit_generic),
+            (4, 96) => Ok(&self.refine_4bit_d96),
+            (4, 128) => Ok(&self.refine_4bit_d128),
+            (4, _) => Ok(&self.refine_4bit_generic),
+            _ => anyhow::bail!("Unsupported residual width {nbits} for CUDA refinement"),
         }
     }
 }
@@ -114,14 +93,13 @@ impl CudaPostingMap {
     /// with bounded host and device scratch (< 64 MiB extra VRAM).
     pub(super) fn build(index: &CudaIndex, scale_override: Option<(f32, f32)>) -> Result<Self> {
         let stream = &index.runtime.compute_stream;
-        let pid_width = index.pid_width as usize;
         let host_pids = if index.pids.is_empty() {
             Vec::new()
         } else {
             index.pids.to_host_vec(stream)?
         };
         let slot_of = |row: usize| -> Option<usize> {
-            let pid = decode_pid(&host_pids[row * pid_width..(row + 1) * pid_width]);
+            let pid = decode_pid(&host_pids[row * 4..(row + 1) * 4]);
             if pid < 0 {
                 return None;
             }
@@ -178,7 +156,6 @@ impl CudaPostingMap {
             let dim = u32::try_from(index.metadata.dim)?;
             let packed_dim =
                 u32::try_from(index.metadata.dim / (8 / usize::from(index.metadata.nbits)))?;
-            let nbits = u32::from(index.metadata.nbits);
 
             let (mut scale_min, mut scale_step) = match scale_override {
                 Some(pair) => pair,
@@ -194,17 +171,12 @@ impl CudaPostingMap {
                 },
             };
 
-            let dim_scales_ptr = index
-                .dim_scales
-                .as_ref()
-                .map_or(0, DeviceBuffer::cu_deviceptr);
             for offset in (0..total_refs).step_by(INV_NORM_BATCH) {
                 let count = INV_NORM_BATCH.min(total_refs - offset);
                 let mut ptrs = [
                     index.centroids.centroids.cu_deviceptr(),
                     index.residuals.cu_deviceptr(),
                     reordered_weights.cu_deviceptr(),
-                    dim_scales_ptr,
                     block_directory.cu_deviceptr(),
                     refs.cu_deviceptr(),
                     inv_norm_scales.cu_deviceptr(),
@@ -214,7 +186,6 @@ impl CudaPostingMap {
                     u32::try_from(count)?,
                     dim,
                     packed_dim,
-                    nbits,
                 ];
                 let mut args = ptrs
                     .iter_mut()
@@ -261,14 +232,13 @@ impl CudaPostingMap {
             return Ok(Vec::new());
         }
         let stream = &index.runtime.compute_stream;
-        let pid_width = index.pid_width as usize;
         let host_pids = if index.pids.is_empty() {
             return Ok(Vec::new());
         } else {
             index.pids.to_host_vec(stream)?
         };
         let slot_of = |row: usize| -> Option<usize> {
-            let pid = decode_pid(&host_pids[row * pid_width..(row + 1) * pid_width]);
+            let pid = decode_pid(&host_pids[row * 4..(row + 1) * 4]);
             if pid < 0 {
                 return None;
             }
@@ -318,7 +288,6 @@ fn sample_device_inv_norms(
     let stream = &index.runtime.compute_stream;
     let dim = u32::try_from(index.metadata.dim)?;
     let packed_dim = u32::try_from(index.metadata.dim / (8 / usize::from(index.metadata.nbits)))?;
-    let nbits = u32::from(index.metadata.nbits);
     let indices = sample_ref_indices(total_refs);
     let sample_count = u32::try_from(indices.len())?;
     let dev_indices = DeviceBuffer::from_host(stream, &indices)?;
@@ -327,16 +296,12 @@ fn sample_device_inv_norms(
         index.centroids.centroids.cu_deviceptr(),
         index.residuals.cu_deviceptr(),
         reordered_weights.cu_deviceptr(),
-        index
-            .dim_scales
-            .as_ref()
-            .map_or(0, DeviceBuffer::cu_deviceptr),
         block_directory.cu_deviceptr(),
         refs.cu_deviceptr(),
         dev_indices.cu_deviceptr(),
         dev_sample.cu_deviceptr(),
     ];
-    let mut vals = [sample_count, dim, packed_dim, nbits];
+    let mut vals = [sample_count, dim, packed_dim];
     let mut args = ptrs
         .iter_mut()
         .map(arg)
@@ -528,7 +493,6 @@ impl CudaIndex {
         token_maxima_ptr: u64,
         tokens: usize,
         refine_depth: usize,
-        nibble_lut: bool,
     ) -> Result<()> {
         if tokens == 0 || refine_depth == 0 {
             return Ok(());
@@ -536,24 +500,33 @@ impl CudaIndex {
         let function = self
             .runtime
             .refine
-            .refine_kernel(self.metadata.nbits, self.metadata.dim, nibble_lut)?;
+            .refine_kernel(self.metadata.nbits, self.metadata.dim)?;
         let packed_dim = self.metadata.dim / (8 / usize::from(self.metadata.nbits));
-        let (cap_scales_ptr, centroid_alphas_ptr, q_alphas_ptr, mut scale_min, mut scale_step, mut alpha_min, mut alpha_step) =
-            if let Some(cfg) = self.metadata.cap_codec {
-                (
-                    self.cap_scales.as_ref().map_or(0, DeviceBuffer::cu_deviceptr),
-                    self.centroid_alphas
-                        .as_ref()
-                        .map_or(0, DeviceBuffer::cu_deviceptr),
-                    query_alphas_ptr,
-                    cfg.scale_min,
-                    cfg.scale_step(),
-                    cfg.alpha_min,
-                    cfg.alpha_step(),
-                )
-            } else {
-                (0, 0, 0, map.scale_min, map.scale_step, 0.0f32, 0.0f32)
-            };
+        let (
+            cap_scales_ptr,
+            centroid_alphas_ptr,
+            q_alphas_ptr,
+            mut scale_min,
+            mut scale_step,
+            mut alpha_min,
+            mut alpha_step,
+        ) = if let Some(cfg) = self.metadata.cap_codec {
+            (
+                self.cap_scales
+                    .as_ref()
+                    .map_or(0, DeviceBuffer::cu_deviceptr),
+                self.centroid_alphas
+                    .as_ref()
+                    .map_or(0, DeviceBuffer::cu_deviceptr),
+                query_alphas_ptr,
+                cfg.scale_min,
+                cfg.scale_step(),
+                cfg.alpha_min,
+                cfg.alpha_step(),
+            )
+        } else {
+            (0, 0, 0, map.scale_min, map.scale_step, 0.0f32, 0.0f32)
+        };
         let mut ptrs = [
             self.residuals.cu_deviceptr(),
             map.block_directory.cu_deviceptr(),
@@ -615,7 +588,6 @@ impl CudaIndex {
         query_alphas_ptr: u64,
         mask_ptr: u64,
         tokens: usize,
-        nibble_lut: bool,
         output_ptr: u64,
     ) -> Result<()> {
         let depth = refine_ws.refine_depth;
@@ -636,7 +608,6 @@ impl CudaIndex {
             refine_ws.token_maxima.cu_deviceptr(),
             tokens,
             depth as usize,
-            nibble_lut,
         )?;
         let mut maxima_ptr = refine_ws.token_maxima.cu_deviceptr();
         let mut mask = mask_ptr;
@@ -684,7 +655,6 @@ impl CudaIndex {
         queries: QueryInput<'_>,
         query_index: usize,
         tokens: usize,
-        nibble_lut: bool,
         ranked: &DeviceBuffer<i64>,
         deleted: &DeviceBuffer<i64>,
         stage1_candidates: u32,
@@ -743,14 +713,7 @@ impl CudaIndex {
                     u32::try_from(dim)?,
                 )?;
             }
-            self.enqueue_query_lut(
-                &device_q,
-                &token_ws.lut,
-                0,
-                len,
-                nibble_lut,
-                token_ws.cap_scratch(),
-            )?;
+            self.enqueue_query_lut(&device_q, &token_ws.lut, 0, len, token_ws.cap_scratch())?;
             self.launch_refine_maxima(
                 map,
                 token_ws.ranges.selection.dense.cu_deviceptr(),
@@ -761,7 +724,6 @@ impl CudaIndex {
                 refine_ws.token_maxima.cu_deviceptr(),
                 count,
                 depth as usize,
-                nibble_lut,
             )?;
             let mut maxima_ptr = refine_ws.token_maxima.cu_deviceptr();
             let mut mask_ptr = token_ws.ranges.selection.mask.cu_deviceptr();
@@ -832,7 +794,6 @@ impl CudaIndex {
         query: QueryInput<'_>,
         query_span: std::ops::Range<usize>,
         tokens: usize,
-        nibble_lut: bool,
         candidate_slots: &[u32],
     ) -> Result<(DeviceBuffer<f32>, DeviceBuffer<u8>)> {
         let map = self.posting_map()?;
@@ -864,7 +825,7 @@ impl CudaIndex {
                 u32::try_from(dim)?,
             )?;
         }
-        let lut_len = tokens * self.lut_floats_per_token(nibble_lut);
+        let lut_len = tokens * self.lut_floats_per_token();
         let lut = DeviceBuffer::<f32>::zeroed(stream, lut_len)?;
         let (cap_tan, cap_alpha) = if self.metadata.cap_codec.is_some() {
             (
@@ -879,7 +840,6 @@ impl CudaIndex {
             &lut,
             0,
             tokens * dim,
-            nibble_lut,
             cap_tan.as_ref().zip(cap_alpha.as_ref()),
         )?;
         let dev_slots = DeviceBuffer::from_host(stream, candidate_slots)?;
@@ -894,7 +854,6 @@ impl CudaIndex {
             maxima.cu_deviceptr(),
             tokens,
             num_cands,
-            nibble_lut,
         )?;
         Ok((maxima, mask))
     }

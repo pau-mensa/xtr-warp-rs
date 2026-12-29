@@ -22,9 +22,12 @@ impl ShardMemory {
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let _publication = read_guard(root)?;
         let layout = CompactedLayout::open_locked(root)?;
-        let cap_bytes = if layout.metadata.cap_codec.is_some() { 2 } else { 0 };
-        let posting_row_bytes =
-            layout.pid_dtype.element_size() + u64::try_from(layout.packed_dim)? + cap_bytes;
+        let cap_bytes = if layout.metadata.cap_codec.is_some() {
+            2
+        } else {
+            0
+        };
+        let posting_row_bytes = 4 + u64::try_from(layout.packed_dim)? + cap_bytes;
         Ok(Self {
             layout,
             posting_row_bytes,

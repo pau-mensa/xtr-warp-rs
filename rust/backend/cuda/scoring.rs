@@ -20,11 +20,10 @@ pub struct ScoredPostingQuery {
 
 pub(super) struct RangeScoringKernels {
     lut: Function,
-    lut_nibble: Function,
+    lut_1bit_nibble: Function,
     d128_1bit: Function,
     d128_2bit: Function,
     d128_4bit: Function,
-    generic_1bit: Function,
     generic_2bit: Function,
     generic_4bit: Function,
 }
@@ -33,11 +32,10 @@ impl RangeScoringKernels {
     pub(super) fn load(module: &Arc<Module>) -> Result<Self> {
         Ok(Self {
             lut: module.load_function("xtr_build_query_lut")?,
-            lut_nibble: module.load_function("xtr_build_query_lut_nibble")?,
+            lut_1bit_nibble: module.load_function("xtr_build_query_lut_1bit_nibble")?,
             d128_1bit: module.load_function("xtr_score_ranges_1bit_d128")?,
             d128_2bit: module.load_function("xtr_score_ranges_2bit_d128")?,
             d128_4bit: module.load_function("xtr_score_ranges_4bit_d128")?,
-            generic_1bit: module.load_function("xtr_score_ranges_1bit_generic")?,
             generic_2bit: module.load_function("xtr_score_ranges_2bit_generic")?,
             generic_4bit: module.load_function("xtr_score_ranges_4bit_generic")?,
         })
@@ -48,9 +46,8 @@ impl RangeScoringKernels {
             (1, 128) => &self.d128_1bit,
             (2, 128) => &self.d128_2bit,
             (4, 128) => &self.d128_4bit,
-            (1, _) => &self.generic_1bit,
             (2, _) => &self.generic_2bit,
-            (4, _) => &self.generic_4bit,
+            (1 | 4, _) => &self.generic_4bit,
             _ => unreachable!("Validated residual width"),
         }
     }
@@ -98,7 +95,9 @@ impl CudaIndex {
                 let offsets = ranges.row_offsets.to_host_vec(stream)?;
                 let mse = selected.mse.to_host_vec(stream)?;
                 let width = tokens * self.metadata.dim;
-                let lut_len = width.checked_mul(self.weights.len()).context("Query LUT size overflow")?;
+                let lut_len = tokens
+                    .checked_mul(self.lut_floats_per_token())
+                    .context("Query LUT size overflow")?;
                 // SAFETY: the LUT kernel writes all values before each scorer uses them.
                 let lut = unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, lut_len)? };
                 let cells = shape.cells_per_query as usize;
@@ -117,7 +116,7 @@ impl CudaIndex {
                                 ranges.tile_ends.slice(span.clone())?.cu_deviceptr(),
                                 selected.scores.slice(span)?.cu_deviceptr(),
                             ];
-                            self.enqueue_query_lut(queries, &lut, i * width, width, false, None)?;
+                            self.enqueue_query_lut(queries, &lut, i * width, width, None)?;
                             (result.pids, result.scores) =
                                 self.score_one(&lut, args, cells, options.nprobe, usize::try_from(rows)?)?;
                         }
@@ -136,31 +135,11 @@ impl CudaIndex {
         }))
     }
 
-    /// Benchmark-gated GPU nibble-LUT policy: always enabled for 1-bit (+2.5% to
-    /// +15% across all sizes), and enabled for 2-bit when average posting length
-    /// >= 256 rows/cell (where halving ALU lookups beats 2x shared-memory staging).
-    pub(super) fn resolve_nibble_lut(&self, override_opt: Option<bool>) -> bool {
-        if self.metadata.nbits >= 4 {
-            return false;
-        }
-        match override_opt {
-            Some(flag) => flag,
-            None => match self.metadata.nbits {
-                1 => true,
-                2 => {
-                    self.metadata.num_centroids > 0
-                        && (self.metadata.num_embeddings.max(0) as usize)
-                            >= self.metadata.num_centroids.saturating_mul(256)
-                },
-                _ => false,
-            },
-        }
-    }
-
-    pub(super) fn lut_floats_per_token(&self, nibble_lut: bool) -> usize {
-        if nibble_lut && self.metadata.nbits < 4 {
-            let packed_dim = self.metadata.dim / (8 / usize::from(self.metadata.nbits));
-            packed_dim * 32
+    /// Unified GPU LUT layout: 1-bit always uses 16-entry nibble LUTs (4 dims/nibble,
+    /// `dim * 4` floats/token), while 2-bit and 4-bit use direct dimension-major LUTs.
+    pub(super) fn lut_floats_per_token(&self) -> usize {
+        if self.metadata.nbits == 1 {
+            (self.metadata.dim / 8) * 32
         } else {
             self.metadata.dim * self.weights.len()
         }
@@ -172,33 +151,30 @@ impl CudaIndex {
         lut: &DeviceBuffer<f32>,
         start: usize,
         width: usize,
-        nibble_lut: bool,
         cap_scratch: Option<(&DeviceBuffer<f32>, &DeviceBuffer<f32>)>,
     ) -> Result<()> {
         let dim = self.metadata.dim;
         ensure!(width % dim == 0, "Invalid query width for LUT construction");
         let num_tokens = width / dim;
         let query = queries.slice(start..start + width)?;
-        let source_ptr = if let (Some(w_dev), Some((q_tan, q_alpha))) =
-            (&self.cap_w_device, cap_scratch)
-        {
-            self.runtime.query.householder(
-                &self.runtime.compute_stream,
-                query.cu_deviceptr(),
-                w_dev,
-                q_tan,
-                q_alpha,
-                u32::try_from(num_tokens)?,
-                u32::try_from(dim)?,
-                self.cap_sign,
-            )?;
-            q_tan.cu_deviceptr()
-        } else {
-            query.cu_deviceptr()
-        };
-        let use_nibble = nibble_lut && self.metadata.nbits < 4;
+        let source_ptr =
+            if let (Some(w_dev), Some((q_tan, q_alpha))) = (&self.cap_w_device, cap_scratch) {
+                self.runtime.query.householder(
+                    &self.runtime.compute_stream,
+                    query.cu_deviceptr(),
+                    w_dev,
+                    q_tan,
+                    q_alpha,
+                    u32::try_from(num_tokens)?,
+                    u32::try_from(dim)?,
+                    self.cap_sign,
+                )?;
+                q_tan.cu_deviceptr()
+            } else {
+                query.cu_deviceptr()
+            };
         let len = num_tokens
-            .checked_mul(self.lut_floats_per_token(use_nibble))
+            .checked_mul(self.lut_floats_per_token())
             .context("Query LUT size overflow")?;
         ensure!(len <= lut.len(), "Query LUT is too small");
         let grid = u32::try_from(len.div_ceil(TILE as usize))?;
@@ -208,26 +184,22 @@ impl CudaIndex {
         );
         let mut query_ptr = source_ptr;
         let mut weight_ptr = self.weights.cu_deviceptr();
-        let mut scales_ptr = self.dim_scales.as_ref().map_or(0, DeviceBuffer::cu_deviceptr);
         let mut lut_ptr = lut.cu_deviceptr();
-        let mut dim_u32 = u32::try_from(dim)?;
-        let mut nbits = u32::from(self.metadata.nbits);
-        if use_nibble {
+        if self.metadata.nbits == 1 {
             let mut tokens_u32 = u32::try_from(num_tokens)?;
+            let mut dim_u32 = u32::try_from(dim)?;
             let mut args = [
                 arg(&mut query_ptr),
                 arg(&mut weight_ptr),
-                arg(&mut scales_ptr),
                 arg(&mut lut_ptr),
                 arg(&mut tokens_u32),
                 arg(&mut dim_u32),
-                arg(&mut nbits),
             ];
-            // SAFETY: the query slice and weight table cover the nibble LUT layout,
+            // SAFETY: the query slice and weight table cover the 1-bit nibble LUT layout,
             // and all buffers belong to the same context and stream.
             unsafe {
                 launch_kernel_on_stream(
-                    &self.runtime.range_scoring.lut_nibble,
+                    &self.runtime.range_scoring.lut_1bit_nibble,
                     (grid, 1, 1),
                     (TILE, 1, 1),
                     0,
@@ -235,16 +207,15 @@ impl CudaIndex {
                     &mut args,
                 )
             }
-            .context("Building native CUDA nibble query LUT")
+            .context("Building native CUDA 1-bit nibble query LUT")
         } else {
             let mut lut_len = u64::try_from(len)?;
+            let mut nbits = u32::from(self.metadata.nbits);
             let mut args = [
                 arg(&mut query_ptr),
                 arg(&mut weight_ptr),
-                arg(&mut scales_ptr),
                 arg(&mut lut_ptr),
                 arg(&mut lut_len),
-                arg(&mut dim_u32),
                 arg(&mut nbits),
             ];
             // SAFETY: the query slice and weight table cover the LUT layout,
@@ -311,13 +282,7 @@ impl CudaIndex {
             let mut nprobe = u32::try_from(nprobe)?;
             let mut packed_dim =
                 u32::try_from(self.metadata.dim / (8 / self.metadata.nbits as usize))?;
-            let mut pid_width = self.pid_width;
-            args.extend([
-                arg(&mut num_cells),
-                arg(&mut nprobe),
-                arg(&mut packed_dim),
-                arg(&mut pid_width),
-            ]);
+            args.extend([arg(&mut num_cells), arg(&mut nprobe), arg(&mut packed_dim)]);
             // SAFETY: ranges cover validated posting lists and disjoint
             // output segments. The kernel skips excess tiles before reading.
             unsafe {
@@ -359,19 +324,19 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
     fn scores_owned_postings_in_query_and_cell_order() -> Result<()> {
-        for (nbits, dim, pid_width) in [
-            (1, 16, 4),
-            (2, 12, 4),
-            (4, 12, 8), // Non-word strides
-            (1, 96, 4),
-            (2, 96, 4),
-            (4, 96, 8),
-            (1, 128, 4),
-            (2, 128, 8),
-            (4, 128, 4),
-            (1, 160, 4),
-            (2, 160, 4),
-            (4, 160, 8), // LUTs larger than the shared buffer
+        for (nbits, dim) in [
+            (1, 16),
+            (2, 12),
+            (4, 12), // Non-word strides
+            (1, 96),
+            (2, 96),
+            (4, 96),
+            (1, 128),
+            (2, 128),
+            (4, 128),
+            (1, 160),
+            (2, 160),
+            (4, 160), // LUTs larger than the shared buffer
         ] {
             let mut runtime = CudaRuntime::new(0)?;
             let nprobe = 3;
@@ -384,32 +349,20 @@ mod tests {
             let widths = dim / (8 / nbits);
             let weights: Vec<f32> = (0..1 << nbits).map(|i| (i as f32 - 3.0) / 16.0).collect();
             let packed: Vec<u8> = (0..258 * widths).map(|i| (i * 13 + 19) as u8).collect();
-            let pids: Vec<i64> = (0..258)
-                .map(|i| if pid_width == 4 { i } else { (1 << 40) + i })
-                .collect();
+            let pids: Vec<i64> = (0..258).collect();
             let pid_bytes: Vec<_> = pids
                 .iter()
-                .flat_map(|&id| id.to_le_bytes().into_iter().take(pid_width))
+                .flat_map(|&id| (id as i32).to_le_bytes())
                 .collect();
 
             let centroids = runtime.upload_centroids(&centers, dim)?;
             let sizes = runtime.upload_posting_sizes(&counts)?;
             let stream = &runtime.compute_stream;
             let mut index = CudaIndex {
-                document_ids: {
-                    let mut unique = pids.clone();
-                    unique.sort_unstable();
-                    unique.dedup();
-                    super::super::index::DocumentIds::Sparse(unique)
-                },
-                documents: {
-                    let mut unique = pids.clone();
-                    unique.sort_unstable();
-                    unique.dedup();
-                    super::super::index::DeviceDocumentIds {
-                        count: unique.len() as u32,
-                        sparse: Some(DeviceBuffer::from_host(stream, &unique)?),
-                    }
+                document_ids: super::super::index::DocumentIds::Dense(258),
+                documents: super::super::index::DeviceDocumentIds {
+                    count: 258,
+                    sparse: None,
                 },
                 centroids,
                 sizes,
@@ -421,39 +374,36 @@ mod tests {
                 cap_w_device: None,
                 cap_sign: 1.0,
                 centroid_alphas: None,
-                dim_scales: None,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
                 deleted: Default::default(),
                 pole_u1: vec![0.0; dim],
                 #[cfg(feature = "native-python")]
                 pole_device: DeviceBuffer::from_host(stream, &vec![0.0f32; dim])?,
                 doc_mean_norm: 0.0,
-                pid_width: pid_width as u32,
                 posting_map: std::sync::Mutex::new(None),
                 runtime,
                 metadata: IndexMetadata {
+                    version: Some(crate::storage::metadata::LIBRARY_VERSION.to_owned()),
                     num_chunks: 0,
                     nbits: nbits as u8,
                     num_partitions: 3,
                     num_embeddings: 258,
                     avg_doclen: 1.0,
                     num_passages: 258,
-                    next_passage_id: (1 << 41),
+                    next_passage_id: 258,
                     num_centroids: 3,
                     dim,
                     created_at: String::new(),
-                    doc_mean_norm: None,
+                    doc_mean_norm: 0.0,
                     angular_kmeans: false,
-                    polar_prune: None,
+                    polar_prune: false,
                     cap_codec: None,
-                    residual_dim_scales: false,
                 },
             };
             let mut queries = vec![0.0; 3 * tokens * dim];
             queries[0] = 1.0;
             queries[2 * dim + 1] = 1.0;
             queries[2 * tokens * dim + 1] = 1.0;
-            // Exercise the entire packed row without changing centroid scores.
             for row in queries
                 .chunks_exact_mut(dim)
                 .filter(|q| q[0] != 0.0 || q[1] != 0.0)
@@ -493,7 +443,7 @@ mod tests {
                 vec![],
                 pids.clone(),
             ];
-            let ranked_search = |cuda_workspace_bytes, nibble_lut| {
+            let ranked_search = |cuda_workspace_bytes| {
                 index.search(
                     &queries,
                     3,
@@ -504,27 +454,15 @@ mod tests {
                         max_candidates: 4,
                         max_rows_per_query: 1,
                         cuda_workspace_bytes,
-                        nibble_lut: Some(nibble_lut),
                         ..Default::default()
                     },
                     Some(&subsets),
                 )
             };
-            let ranked = ranked_search(None, false)?;
-            let ranked_nibble = ranked_search(None, true)?;
-            assert_eq!(ranked_nibble.len(), ranked.len());
-            for (got, want) in ranked_nibble.iter().zip(&ranked) {
-                assert_eq!(got.passage_ids, want.passage_ids);
-                for (&a, &b) in got.scores.iter().zip(&want.scores) {
-                    assert!((a - b).abs() < 1e-5, "nibble score mismatch: {a} vs {b}");
-                }
-            }
-            let partitioned_unpaired =
-                ranked_search(Some(dim * (weights.len() + 1) * 4 + 600), false)?;
-            assert_eq!(partitioned_unpaired, ranked);
-            let nib_budget = (index.lut_floats_per_token(true) + dim) * 4 + 600;
-            let partitioned_nibble = ranked_search(Some(nib_budget), true)?;
-            assert_eq!(partitioned_nibble, ranked_nibble);
+            let ranked = ranked_search(None)?;
+            let budget = (index.lut_floats_per_token() + dim) * 4 + 600;
+            let partitioned = ranked_search(Some(budget))?;
+            assert_eq!(partitioned, ranked);
             for ((query, actual), subset) in result.iter().zip(&ranked).zip(subsets) {
                 let subset = subset.into_iter().collect::<HashSet<_>>();
                 let mut deltas = HashMap::<i64, f32>::new();
@@ -588,7 +526,13 @@ mod tests {
                     }
                 }
                 assert_eq!(actual.pids, expected_pids);
-                assert_eq!(actual.scores, expected_scores);
+                assert_eq!(actual.scores.len(), expected_scores.len());
+                for (a, b) in actual.scores.iter().zip(&expected_scores) {
+                    assert!(
+                        (a - b).abs() <= 1e-6,
+                        "nbits={nbits} dim={dim} score mismatch: {a} vs {b}"
+                    );
+                }
             }
             assert_eq!(
                 result[0].cell_offsets,

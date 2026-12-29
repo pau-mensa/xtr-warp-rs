@@ -5,11 +5,11 @@ use super::{
     PreparedPostingRanges, SelectionOptions,
 };
 use crate::storage::{
-    cap_codec::{load_dim_scales, HouseholderTransform},
+    cap_codec::HouseholderTransform,
     compacted::{open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
-    pole::load_or_estimate_pole,
+    pole::load_pole,
     posting_publish::read_guard,
     tombstones::load_tombstones,
 };
@@ -32,13 +32,11 @@ pub struct CudaIndex {
     pub(super) local_sizes: Option<CudaPostingSizes>,
     pub(super) local_cell_sizes: Vec<i64>,
     pub(super) pids: DeviceBuffer<u8>,
-    pub(super) pid_width: u32,
     pub(super) residuals: DeviceBuffer<u8>,
     pub(super) cap_scales: Option<DeviceBuffer<u8>>,
     pub(super) cap_w_device: Option<DeviceBuffer<f32>>,
     pub(super) cap_sign: f32,
     pub(super) centroid_alphas: Option<DeviceBuffer<f32>>,
-    pub(super) dim_scales: Option<DeviceBuffer<f32>>,
     pub(super) weights: DeviceBuffer<f32>,
     pub(super) deleted: HashSet<i64>,
     pub(super) pole_u1: Vec<f32>,
@@ -145,13 +143,8 @@ impl CudaIndex {
                 i64::try_from(metadata.dim)?,
             ],
         )?;
-        let (pole_u1, doc_mean_norm) = load_or_estimate_pole(
-            index_path,
-            &centroids,
-            &layout.sizes,
-            metadata.dim,
-            metadata.doc_mean_norm,
-        )?;
+        let pole_u1 = load_pole(index_path, metadata.dim)?;
+        let doc_mean_norm = metadata.doc_mean_norm;
         #[cfg(feature = "native-python")]
         let pole_device = DeviceBuffer::from_host(&runtime.compute_stream, &pole_u1)?;
         let (cap_w_device, cap_sign, centroid_alphas) = if metadata.cap_codec.is_some() {
@@ -162,10 +155,6 @@ impl CudaIndex {
             (Some(w_dev), h.sign, Some(a_dev))
         } else {
             (None, 1.0f32, None)
-        };
-        let dim_scales = match load_dim_scales(index_path, metadata.dim, metadata.residual_dim_scales)? {
-            Some(scales) => Some(DeviceBuffer::from_host(&runtime.compute_stream, &scales)?),
-            None => None,
         };
         let centroids = runtime.upload_centroids(&centroids, metadata.dim)?;
         let sizes = runtime.upload_posting_sizes(&layout.sizes)?;
@@ -243,13 +232,11 @@ impl CudaIndex {
             local_sizes,
             local_cell_sizes,
             pids,
-            pid_width: u32::try_from(pid_header.dtype.element_size())?,
             residuals,
             cap_scales,
             cap_w_device,
             cap_sign,
             centroid_alphas,
-            dim_scales,
             weights,
             deleted,
             pole_u1,
@@ -324,10 +311,6 @@ impl CudaIndex {
         &self.runtime
     }
 
-    pub fn pid_width(&self) -> u32 {
-        self.pid_width
-    }
-
     pub fn posting_bytes(&self) -> usize {
         self.pids.len()
             + self.residuals.len()
@@ -338,12 +321,14 @@ impl CudaIndex {
         self.posting_bytes()
             + self.centroids.centroids.num_bytes()
             + self.weights.num_bytes()
-            + self.cap_w_device.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self
+                .cap_w_device
+                .as_ref()
+                .map_or(0, DeviceBuffer::num_bytes)
             + self
                 .centroid_alphas
                 .as_ref()
                 .map_or(0, DeviceBuffer::num_bytes)
-            + self.dim_scales.as_ref().map_or(0, DeviceBuffer::num_bytes)
             + self.sizes.offsets.num_bytes()
             + self.metadata.num_centroids * size_of::<i64>()
             + self
@@ -413,84 +398,81 @@ mod tests {
 
     #[test]
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
-    fn loads_both_pid_widths_and_preferred_residuals() -> Result<()> {
-        for pid_dtype in [Dtype::I32, Dtype::I64] {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path();
-            let rows = UPLOAD_BYTES / 4 + 11;
-            let metadata = IndexMetadata {
-                num_chunks: 0,
-                nbits: 4,
-                num_partitions: 2,
-                num_embeddings: rows as i64,
-                avg_doclen: rows as f64,
-                num_passages: 1,
-                next_passage_id: 1,
-                num_centroids: 2,
-                dim: 8,
-                created_at: String::new(),
-                doc_mean_norm: None,
-                angular_kmeans: false,
-                polar_prune: None,
-                cap_codec: None,
-                residual_dim_scales: false,
-            };
-            metadata.save(path)?;
-            let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
-                let mut file = File::create(path.join(name))?;
-                write_header(&mut file, dtype, shape)?;
-                file.write_all(bytes)?;
-                Ok(())
-            };
-            let mut centroids = [0.0f32; 16];
-            centroids[0] = 1.0;
-            centroids[9] = 1.0;
-            write(
-                "centroids.npy",
-                Dtype::F32,
-                &[2, 8],
-                &centroids.map(f32::to_le_bytes).concat(),
-            )?;
-            write("bucket_weights.npy", Dtype::F32, &[16], &[0; 64])?;
-            write(
-                "sizes.compacted.npy",
-                Dtype::I64,
-                &[2],
-                &[0i64, rows as i64].map(i64::to_le_bytes).concat(),
-            )?;
-            let width = usize::try_from(pid_dtype.element_size())?;
-            let mut pids = vec![0; rows * width];
-            pids[rows * width - width] = 0x2a;
-            write("codes.compacted.npy", pid_dtype, &[rows], &pids)?;
-            let mut residuals = vec![0; rows * 4];
-            residuals[rows * 4 - 1] = 0xba;
-            write(
-                "residuals.repacked.compacted.npy",
-                Dtype::U8,
-                &[rows, 4],
-                &residuals,
-            )?;
-            let mut index = CudaIndex::load(path, 0)?;
-            assert_eq!(index.pid_width() as usize, width);
-            assert_eq!(index.posting_bytes(), pids.len() + residuals.len());
-            assert_eq!(index.pids.to_host_vec(&index.runtime.compute_stream)?, pids);
-            assert_eq!(
-                index.residuals.to_host_vec(&index.runtime.compute_stream)?,
-                residuals
-            );
-            let ranges = index.prepare_ranges(
-                &centroids[8..],
-                1,
-                SelectionOptions {
-                    bound: 2,
-                    nprobe: 1,
-                    t_prime: 5,
-                    threshold: 0.4,
-                },
-            )?;
-            assert_eq!(ranges.totals, [rows as i64]);
-            assert_eq!(ranges.tile_ends, [rows.div_ceil(256) as i64]);
-        }
+    fn loads_i32_pids_and_preferred_residuals() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let rows = UPLOAD_BYTES / 4 + 11;
+        let metadata = IndexMetadata {
+            version: Some(crate::storage::metadata::LIBRARY_VERSION.to_owned()),
+            num_chunks: 0,
+            nbits: 4,
+            num_partitions: 2,
+            num_embeddings: rows as i64,
+            avg_doclen: rows as f64,
+            num_passages: 1,
+            next_passage_id: 1,
+            num_centroids: 2,
+            dim: 8,
+            created_at: String::new(),
+            doc_mean_norm: 0.0,
+            angular_kmeans: false,
+            polar_prune: false,
+            cap_codec: None,
+        };
+        metadata.save(path)?;
+        crate::storage::pole::write_pole(path, &[0.0; 8])?;
+        let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
+            let mut file = File::create(path.join(name))?;
+            write_header(&mut file, dtype, shape)?;
+            file.write_all(bytes)?;
+            Ok(())
+        };
+        let mut centroids = [0.0f32; 16];
+        centroids[0] = 1.0;
+        centroids[9] = 1.0;
+        write(
+            "centroids.npy",
+            Dtype::F32,
+            &[2, 8],
+            &centroids.map(f32::to_le_bytes).concat(),
+        )?;
+        write("bucket_weights.npy", Dtype::F32, &[16], &[0; 64])?;
+        write(
+            "sizes.compacted.npy",
+            Dtype::I64,
+            &[2],
+            &[0i64, rows as i64].map(i64::to_le_bytes).concat(),
+        )?;
+        let mut pids = vec![0; rows * 4];
+        pids[rows * 4 - 4] = 0x2a;
+        write("codes.compacted.npy", Dtype::I32, &[rows], &pids)?;
+        let mut residuals = vec![0; rows * 4];
+        residuals[rows * 4 - 1] = 0xba;
+        write(
+            "residuals.repacked.compacted.npy",
+            Dtype::U8,
+            &[rows, 4],
+            &residuals,
+        )?;
+        let mut index = CudaIndex::load(path, 0)?;
+        assert_eq!(index.posting_bytes(), pids.len() + residuals.len());
+        assert_eq!(index.pids.to_host_vec(&index.runtime.compute_stream)?, pids);
+        assert_eq!(
+            index.residuals.to_host_vec(&index.runtime.compute_stream)?,
+            residuals
+        );
+        let ranges = index.prepare_ranges(
+            &centroids[8..],
+            1,
+            SelectionOptions {
+                bound: 2,
+                nprobe: 1,
+                t_prime: 5,
+                threshold: 0.4,
+            },
+        )?;
+        assert_eq!(ranges.totals, [rows as i64]);
+        assert_eq!(ranges.tile_ends, [rows.div_ceil(256) as i64]);
         Ok(())
     }
 }
