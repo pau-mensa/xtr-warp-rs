@@ -318,6 +318,7 @@ class CpuSearchTests(unittest.TestCase):
                 codec_sample_max_tokens=12,
                 indexing_chunk_size=1,
                 compression_batch_size=3,
+                codec="standard",
             )
 
             # Only the second document fits the 12-token sample budget, and
