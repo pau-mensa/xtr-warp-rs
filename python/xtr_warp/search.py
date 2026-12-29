@@ -20,6 +20,7 @@ from .device_planner import compute_device_ratios, warn_on_vram_overflow
 from .embedding_input import as_float_array, embedding_path, is_cuda_dlpack, query_batch
 from .filtering import MetadataStore
 from .hyperparams import optimize as _optimize_hyperparams
+from .hyperparams import resolve as _resolve_hyperparams
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -636,14 +637,19 @@ class XTRWarp:
         subsets = (
             None if subset is None else self._prepare_subsets(queries.shape[0], subset)
         )
-        defaults = self.optimize_hyperparams(top_k, queries)
-        if defaults is None:
-            raise RuntimeError("Index metadata could not be accessed")
-        values = (bound, nprobe, centroid_score_threshold, max_candidates, t_prime)
-        bound, nprobe, threshold, max_candidates, t_prime = (
-            default if value is None else value
-            for value, default in zip(values, defaults, strict=True)
+        resolved = _resolve_hyperparams(
+            metadata=self._load_metadata(),
+            top_k=top_k,
+            num_query_tokens=queries.shape[-2],
+            bound=bound,
+            nprobe=nprobe,
+            centroid_score_threshold=centroid_score_threshold,
+            max_candidates=max_candidates,
+            t_prime=t_prime,
         )
+        if resolved is None:
+            raise RuntimeError("Index metadata could not be accessed")
+        bound, nprobe, threshold, max_candidates, t_prime = resolved
         kwargs = dict(
             top_k=top_k,
             nprobe=nprobe,
