@@ -594,7 +594,7 @@ class XTRWarp:
         *,
         cuda_workspace_bytes: int | None = None,
         refine_candidates: int | None = None,
-        probe_weighting: str = "uniform",
+        probe_weighting: str = "rq2",
         stage1_skip_frac: float = 0.0,
     ) -> list[list[tuple[int, float]]]:
         """Search with a padded array or a list of variable-length queries.

@@ -37,7 +37,10 @@ impl ProbeBudget {
     }
 
     pub(super) fn cells_for(self, tokens: usize, nprobe: usize) -> usize {
-        self.cells_per_query.unwrap_or_else(|| tokens.saturating_mul(nprobe))
+        match self.cells_per_query {
+            Some(total) => total.min(tokens.saturating_mul(self.max_token_nprobe)),
+            None => tokens.saturating_mul(nprobe),
+        }
     }
 }
 
