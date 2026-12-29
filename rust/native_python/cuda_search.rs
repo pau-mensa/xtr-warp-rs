@@ -227,7 +227,8 @@ impl CudaSearcher {
 
     #[pyo3(signature = (queries, top_k, nprobe=4, bound=128, t_prime=8000,
         centroid_score_threshold=0.4, max_candidates=256, batch_size=32,
-        max_rows_per_query=4000000, subsets=None, cuda_workspace_bytes=None))]
+        max_rows_per_query=4000000, subsets=None, cuda_workspace_bytes=None,
+        refine_candidates=None))]
     #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
@@ -243,6 +244,7 @@ impl CudaSearcher {
         max_rows_per_query: usize,
         subsets: Option<Vec<Vec<i64>>>,
         cuda_workspace_bytes: Option<usize>,
+        refine_candidates: Option<usize>,
     ) -> PyResult<Vec<Vec<(i64, f32)>>> {
         let options = CudaSearchOptions {
             selection: SelectionOptions {
@@ -256,6 +258,7 @@ impl CudaSearcher {
             batch_size,
             max_rows_per_query,
             cuda_workspace_bytes,
+            refine_candidates,
         };
         let result = if let Ok(prepared) = queries.extract::<PyRef<'_, CudaQueryBatch>>() {
             if prepared.dim != self.dim() {

@@ -385,7 +385,8 @@ impl CpuSearcher {
     }
 
     #[pyo3(signature = (queries, top_k, nprobe=4, bound=128, t_prime=None,
-        centroid_score_threshold=0.4, max_candidates=256, num_threads=1, int8=true, subsets=None))]
+        centroid_score_threshold=0.4, max_candidates=256, num_threads=1, int8=true,
+        subsets=None, refine_candidates=None))]
     #[allow(clippy::too_many_arguments)]
     fn search(
         &mut self,
@@ -400,6 +401,7 @@ impl CpuSearcher {
         num_threads: usize,
         int8: bool,
         subsets: Option<Vec<Vec<i64>>>,
+        refine_candidates: Option<usize>,
     ) -> PyResult<Vec<Vec<(i64, f32)>>> {
         let dlpack_array;
         let queries = match queries.extract::<PyReadonlyArrayDyn<'_, f32>>() {
@@ -433,6 +435,7 @@ impl CpuSearcher {
             max_candidates,
             num_threads,
             int8,
+            refine_candidates,
         };
         // Own the query values before releasing the GIL, so a concurrent
         // Python writer cannot mutate the buffer during Rayon processing.
