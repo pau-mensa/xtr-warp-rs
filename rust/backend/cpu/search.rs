@@ -32,6 +32,8 @@ pub struct CpuSearchOptions {
     /// Optional fraction of lowest-`r_q` query tokens skipped in Stage 1 when
     /// Stage-2 refinement is active (must be in `[0.0, 1.0)`).
     pub stage1_skip_frac: f32,
+    /// Use 4-bit nibble-grouped LUTs for sub-4-bit (`nbits=1,2`) scoring.
+    pub nibble_lut: bool,
 }
 
 impl Default for CpuSearchOptions {
@@ -48,6 +50,7 @@ impl Default for CpuSearchOptions {
             refine_candidates: None,
             probe_weighting: ProbeWeighting::Uniform,
             stage1_skip_frac: 0.0,
+            nibble_lut: true,
         }
     }
 }
@@ -216,32 +219,53 @@ fn merge_sorted(
     std::mem::swap(left, scratch);
 }
 
-enum TokenScorer {
+struct TokenScorer {
+    inner: TokenScorerKind,
+    q_alpha: f32,
+}
+
+enum TokenScorerKind {
     F32(PackedResidualScorer),
     Int8(QuantizedResidualScorer),
 }
 
 impl TokenScorer {
-    fn new(index: &CpuIndex, token: &[f32], int8: bool) -> Result<Self> {
-        if int8 {
-            Ok(Self::Int8(QuantizedResidualScorer::new(
-                token,
-                &index.weights,
-                index.metadata.nbits,
-            )?))
+    fn new(index: &CpuIndex, token: &[f32], int8: bool, nibble_lut: bool) -> Result<Self> {
+        let mut transformed;
+        let (query_for_lut, q_alpha) = if let Some(h) = &index.cap_householder {
+            transformed = vec![0.0f32; token.len()];
+            h.apply_f32(token, &mut transformed);
+            let alpha = transformed[0];
+            transformed[0] = 0.0;
+            (transformed.as_slice(), alpha)
         } else {
-            Ok(Self::F32(PackedResidualScorer::new(
-                token,
+            (token, 0.0)
+        };
+        let scales = index.dim_scales.as_deref();
+        let inner = if int8 {
+            TokenScorerKind::Int8(QuantizedResidualScorer::with_options(
+                query_for_lut,
                 &index.weights,
                 index.metadata.nbits,
-            )?))
-        }
+                scales,
+                nibble_lut,
+            )?)
+        } else {
+            TokenScorerKind::F32(PackedResidualScorer::with_options(
+                query_for_lut,
+                &index.weights,
+                index.metadata.nbits,
+                scales,
+                nibble_lut,
+            )?)
+        };
+        Ok(Self { inner, q_alpha })
     }
 
     fn score(&self, residual: &[u8], centroid_score: f32) -> Result<f32> {
-        match self {
-            Self::F32(scorer) => scorer.score(residual, centroid_score),
-            Self::Int8(scorer) => scorer.score(residual, centroid_score),
+        match &self.inner {
+            TokenScorerKind::F32(scorer) => scorer.score(residual, centroid_score),
+            TokenScorerKind::Int8(scorer) => scorer.score(residual, centroid_score),
         }
     }
 }
@@ -257,7 +281,7 @@ impl CpuIndex {
         filter: Option<&HashSet<i64>>,
         mut visit: impl FnMut(i64, f32) -> Result<()>,
     ) -> Result<()> {
-        let scorer = TokenScorer::new(self, token, false)?;
+        let scorer = TokenScorer::new(self, token, false, true)?;
         let mut cell_scores = Vec::new();
         for ((&cell, &score), &valid) in ids.iter().zip(scores).zip(valid) {
             if valid != 0 {
@@ -305,14 +329,38 @@ impl CpuIndex {
             return Ok(active);
         }
         let mut dense_scores = Vec::with_capacity(self.centroids.stride());
+        let mut q_buf = vec![0.0f32; dim];
         for (t, token_vec) in query.chunks_exact(dim).enumerate() {
             if !active[t] {
                 continue;
             }
             self.centroids.score_tile(token_vec, &mut dense_scores);
             let scores = &dense_scores[..self.metadata.num_centroids];
-            let scorer = PackedResidualScorer::new(token_vec, &self.weights, self.metadata.nbits)?;
-            self.refine_single_token(&map, &scorer, scores, t, tokens, candidate_pids, out_maxima)?;
+            let (q_lut, q_alpha) = if let Some(h) = &self.cap_householder {
+                h.apply_f32(token_vec, &mut q_buf);
+                let a = q_buf[0];
+                q_buf[0] = 0.0;
+                (q_buf.as_slice(), a)
+            } else {
+                (token_vec, 0.0)
+            };
+            let scorer = PackedResidualScorer::with_options(
+                q_lut,
+                &self.weights,
+                self.metadata.nbits,
+                self.dim_scales.as_deref(),
+                true,
+            )?;
+            self.refine_single_token(
+                &map,
+                &scorer,
+                q_alpha,
+                scores,
+                t,
+                tokens,
+                candidate_pids,
+                out_maxima,
+            )?;
         }
         Ok(active)
     }
@@ -322,12 +370,18 @@ impl CpuIndex {
         &self,
         map: &super::posting_map::CpuPostingMap,
         scorer: &PackedResidualScorer,
+        q_alpha: f32,
         centroid_scores: &[f32],
         token_idx: usize,
         tokens: usize,
         candidate_pids: &[i64],
         out_maxima: &mut [f32],
     ) -> Result<()> {
+        let cap_info = self
+            .metadata
+            .cap_codec
+            .zip(self.cap_scales.as_deref())
+            .zip(self.centroid_alphas.as_deref());
         for (cand_idx, &pid) in candidate_pids.iter().enumerate() {
             let Some(slot) = map.doc_slots.slot_of(pid) else {
                 continue;
@@ -347,8 +401,16 @@ impl CpuIndex {
                 let phys_row = phys_base as usize + lane;
                 let packed =
                     &self.residuals[phys_row * self.packed_dim..(phys_row + 1) * self.packed_dim];
-                let raw_dot = scorer.score(packed, centroid_scores[cell as usize])?;
-                let sim = map.scale_at(pos) * raw_dot;
+                let sim = if let Some(((cap_cfg, cap_bytes), c_alphas)) = cap_info {
+                    let g_ic = centroid_scores[cell as usize] - q_alpha * c_alphas[cell as usize];
+                    let tan_dot = scorer.score(packed, g_ic)?;
+                    let alpha_j = cap_cfg.dequantize_alpha(cap_bytes[phys_row * 2]);
+                    let s_j = cap_cfg.dequantize_scale(cap_bytes[phys_row * 2 + 1]);
+                    q_alpha * alpha_j + s_j * tan_dot
+                } else {
+                    let raw_dot = scorer.score(packed, centroid_scores[cell as usize])?;
+                    map.scale_at(pos) * raw_dot
+                };
                 if sim > best {
                     best = sim;
                 }
@@ -503,7 +565,7 @@ impl CpuIndex {
                 }
                 let mse = select_cells(scores, &mut ranks, &self.offsets, resolved, tok_nprobe);
                 baseline += mse;
-                let scorer = TokenScorer::new(self, token, options.int8)?;
+                let scorer = TokenScorer::new(self, token, options.int8, options.nibble_lut)?;
                 token_max.clear();
                 for &(cell, centroid_score) in &ranks[..tok_nprobe] {
                     self.score_cell(cell, centroid_score, &scorer, filter, &mut cell_scores)?;
@@ -600,25 +662,43 @@ impl CpuIndex {
         let end = self.offsets[cell + 1];
         cell_scores.clear();
         let mut sorted = true;
+        let cap_info = self
+            .metadata
+            .cap_codec
+            .zip(self.cap_scales.as_deref())
+            .zip(self.centroid_alphas.as_deref());
+        let base_centroid_score = if let Some(((_, _), c_alphas)) = cap_info {
+            centroid_score - scorer.q_alpha * c_alphas[cell]
+        } else {
+            centroid_score
+        };
         // Bound temporary SIMD score storage, even for very long lists.
         const CHUNK_ROWS: usize = 4096;
         for first in (start..end).step_by(CHUNK_ROWS) {
             let last = end.min(first.saturating_add(CHUNK_ROWS));
             let packed = &self.residuals[first * self.packed_dim..last * self.packed_dim];
-            let batch_scores = match (scorer, filter) {
-                (TokenScorer::Int8(scorer), None) => {
-                    Some(scorer.score_rows(packed, centroid_score)?)
+            let batch_scores = match (&scorer.inner, filter) {
+                (TokenScorerKind::Int8(s), None) => {
+                    Some(s.score_rows(packed, base_centroid_score)?)
                 },
                 _ => None,
             };
             for (local_row, residual) in packed.chunks_exact(self.packed_dim).enumerate() {
-                let pid = self.pids.get(first + local_row);
+                let row_idx = first + local_row;
+                let pid = self.pids.get(row_idx);
                 if pid < 0 || filter.is_some_and(|filter| !filter.contains(&pid)) {
                     continue;
                 }
-                let score = match &batch_scores {
+                let raw_score = match &batch_scores {
                     Some(scores) => scores[local_row],
-                    None => scorer.score(residual, centroid_score)?,
+                    None => scorer.score(residual, base_centroid_score)?,
+                };
+                let score = if let Some(((cap_cfg, cap_bytes), _)) = cap_info {
+                    let alpha_j = cap_cfg.dequantize_alpha(cap_bytes[row_idx * 2]);
+                    let s_j = cap_cfg.dequantize_scale(cap_bytes[row_idx * 2 + 1]);
+                    scorer.q_alpha * alpha_j + s_j * raw_score
+                } else {
+                    raw_score
                 };
                 if score.is_finite() {
                     if let Some(last) = cell_scores.last_mut() {

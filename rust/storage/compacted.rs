@@ -1,5 +1,6 @@
 //! Validated compacted index layout shared by CPU and accelerator loaders.
 
+use super::cap_codec::{CAP_SCALES_COMPACTED, DIM_SCALES_FILE};
 use super::metadata::IndexMetadata;
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
 use super::posting_publish::read_guard;
@@ -15,6 +16,8 @@ pub struct CompactedLayout {
     pub codes_path: PathBuf,
     pub pid_dtype: Dtype,
     pub residuals_path: PathBuf,
+    pub cap_scales_path: Option<PathBuf>,
+    pub dim_scales_path: Option<PathBuf>,
     pub packed_dim: i64,
 }
 
@@ -89,7 +92,7 @@ impl CompactedLayout {
         let centroid_count = i64::try_from(metadata.num_centroids)?;
         let dim = i64::try_from(metadata.dim)?;
         ensure!(
-            matches!(metadata.nbits, 2 | 4),
+            matches!(metadata.nbits, 1 | 2 | 4),
             "Unsupported residual width"
         );
         let values_per_byte = 8 / i64::from(metadata.nbits);
@@ -149,6 +152,35 @@ impl CompactedLayout {
             residuals.dtype == Dtype::U8 && residuals.shape == [rows, packed_dim],
             "Invalid compacted residual layout"
         );
+        let cap_scales_path = if metadata.cap_codec.is_some() {
+            let path = index_path.join(CAP_SCALES_COMPACTED);
+            let header = NpyHeader::open(&path)?;
+            ensure!(
+                header.dtype == Dtype::U8 && header.shape == [rows, 2],
+                "Invalid compacted cap_scales layout"
+            );
+            Some(path)
+        } else {
+            None
+        };
+        let dim_scales_path = {
+            let path = index_path.join(DIM_SCALES_FILE);
+            if path.try_exists()? {
+                let header = NpyHeader::open(&path)?;
+                ensure!(
+                    matches!(header.dtype, Dtype::F16 | Dtype::F32 | Dtype::F64)
+                        && header.shape == [dim],
+                    "Invalid residual_dim_scales layout"
+                );
+                Some(path)
+            } else {
+                ensure!(
+                    !metadata.residual_dim_scales,
+                    "Missing residual_dim_scales.npy required by metadata"
+                );
+                None
+            }
+        };
 
         Ok(Self {
             metadata,
@@ -157,6 +189,8 @@ impl CompactedLayout {
             codes_path,
             pid_dtype: codes.dtype,
             residuals_path,
+            cap_scales_path,
+            dim_scales_path,
             packed_dim,
         })
     }
@@ -206,6 +240,8 @@ mod tests {
             doc_mean_norm: None,
             angular_kmeans: false,
             polar_prune: None,
+            cap_codec: None,
+            residual_dim_scales: false,
         };
         metadata.save(path)?;
         let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {

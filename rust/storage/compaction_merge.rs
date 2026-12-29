@@ -1,5 +1,6 @@
 //! Stream existing compacted rows into a staged incremental posting generation.
 
+use super::cap_codec::CAP_SCALES_COMPACTED;
 use super::compacted::{
     decode_pid, open_compacted_pids, pid_dtype_for_range, pid_fits_i32, write_pid,
 };
@@ -42,6 +43,7 @@ pub fn build_partial_compacted(
             chunk,
             num_centroids,
             Some(residual_dim),
+            false,
             |pid| {
                 deleted_pids.contains(&pid)
                     || include_only_pids.is_some_and(|pids| !pids.contains(&pid))
@@ -49,7 +51,7 @@ pub fn build_partial_compacted(
             |pid| {
                 active.insert(pid);
             },
-            |pid, cell, residual| {
+            |pid, cell, residual, _| {
                 centroid_pids[cell].push(pid);
                 centroid_residuals[cell].extend_from_slice(residual);
                 Ok(())
@@ -132,6 +134,7 @@ pub(crate) fn prepare_incremental_postings(
         stage,
         removed,
         packed_dim,
+        false,
         &counts,
         appended_fit_i32,
         |cell, _, out| {
@@ -157,6 +160,7 @@ pub(crate) fn prepare_staged_incremental_postings(
 ) -> Result<PreparedPostings> {
     let root = delta.stage.path();
     let packed_dim = usize::try_from(delta.packed_dim)?;
+    let cap_codec = delta.cap_codec;
     let counts = posting_sizes(root)?;
     let rows = counts.iter().try_fold(0i64, |sum, &count| {
         sum.checked_add(i64::try_from(count)?)
@@ -175,6 +179,17 @@ pub(crate) fn prepare_staged_incremental_postings(
             && res_header.shape == [rows, delta.packed_dim],
         "Invalid incremental posting layout"
     );
+    let mut delta_cap = if cap_codec {
+        let mut file = File::open(root.join(CAP_SCALES_COMPACTED))?;
+        let header = NpyHeader::read(&mut file)?;
+        ensure!(
+            header.dtype == Dtype::U8 && header.shape == [rows, 2],
+            "Invalid incremental cap_scales layout"
+        );
+        Some(BufReader::with_capacity(BLOCK_BYTES, file))
+    } else {
+        None
+    };
     let delta_pid_width = usize::try_from(pid_header.dtype.element_size())?;
     let appended_fit_i32 = delta.pid_dtype == Dtype::I32;
     let mut pids = BufReader::with_capacity(BLOCK_BYTES, pids);
@@ -184,6 +199,7 @@ pub(crate) fn prepare_staged_incremental_postings(
         stage,
         removed,
         packed_dim,
+        cap_codec,
         &counts,
         appended_fit_i32,
         |cell, block, out| {
@@ -204,6 +220,11 @@ pub(crate) fn prepare_staged_incremental_postings(
                     }
                 }
                 copy_bytes(&mut residuals, &mut out.residuals, count * packed_dim)?;
+                if let (Some(src_cap), Some(dst_cap)) =
+                    (delta_cap.as_mut(), out.cap_scales.as_mut())
+                {
+                    copy_bytes(src_cap, dst_cap, count * 2)?;
+                }
             }
             Ok(())
         },
@@ -221,6 +242,7 @@ fn posting_sizes(root: &Path) -> Result<Vec<usize>> {
 struct PostingOutput {
     pids: BufWriter<File>,
     residuals: BufWriter<File>,
+    cap_scales: Option<BufWriter<File>>,
     active: HashSet<i64>,
     pid_dtype: Dtype,
     pid_width: usize,
@@ -232,6 +254,7 @@ fn prepare_merge(
     stage: TempDir,
     removed: &HashSet<i64>,
     packed_dim: usize,
+    cap_codec: bool,
     appended: &[usize],
     appended_fit_i32: bool,
     mut append_cell: impl FnMut(usize, &mut [u8], &mut PostingOutput) -> Result<()>,
@@ -280,10 +303,22 @@ fn prepare_merge(
 
     let mut pids = BufReader::with_capacity(BLOCK_BYTES, pids);
     let mut residuals = BufReader::with_capacity(BLOCK_BYTES, residuals);
+    let mut old_cap = if cap_codec {
+        let mut file = File::open(index_path.join(CAP_SCALES_COMPACTED))?;
+        let header = NpyHeader::read(&mut file)?;
+        ensure!(
+            header.dtype == Dtype::U8 && header.shape == [old_rows, 2],
+            "Invalid compacted cap_scales layout"
+        );
+        Some(BufReader::with_capacity(BLOCK_BYTES, file))
+    } else {
+        None
+    };
     let old_pid_width = usize::try_from(pid_header.dtype.element_size())?;
     let block_rows = (BLOCK_BYTES / packed_dim.max(8)).max(1);
     let mut pid_block = vec![0; block_rows * 8];
     let mut res_block = vec![0; block_rows * packed_dim];
+    let mut cap_block = vec![0; if cap_codec { block_rows * 2 } else { 0 }];
 
     let mut all_fit_i32 = appended_fit_i32;
     let mut scanned_old_pids = false;
@@ -350,12 +385,23 @@ fn prepare_merge(
             BLOCK_BYTES,
             File::create(stage.path().join(POSTINGS[1]))?,
         ),
+        cap_scales: if cap_codec {
+            Some(BufWriter::with_capacity(
+                BLOCK_BYTES,
+                File::create(stage.path().join(CAP_SCALES_COMPACTED))?,
+            ))
+        } else {
+            None
+        },
         active: empty_passages,
         pid_dtype: out_pid_dtype,
         pid_width: out_pid_width,
     };
     write_header(&mut out.pids, out_pid_dtype, &[rows])?;
     write_header(&mut out.residuals, Dtype::U8, &[rows, packed_dim])?;
+    if let Some(writer) = out.cap_scales.as_mut() {
+        write_header(writer, Dtype::U8, &[rows, 2])?;
+    }
 
     for cell in 0..num_centroids {
         let mut old_written = 0;
@@ -377,19 +423,31 @@ fn prepare_merge(
                     }
                 }
                 copy_bytes(&mut residuals, &mut out.residuals, bytes)?;
+                if let (Some(src_cap), Some(dst_cap)) =
+                    (old_cap.as_mut(), out.cap_scales.as_mut())
+                {
+                    copy_bytes(src_cap, dst_cap, count * 2)?;
+                }
                 old_written += count;
             } else {
                 let packed = &mut res_block[..bytes];
                 residuals.read_exact(packed)?;
-                for (value, residual) in block
+                if let Some(src_cap) = old_cap.as_mut() {
+                    src_cap.read_exact(&mut cap_block[..count * 2])?;
+                }
+                for (row_idx, (value, residual)) in block
                     .chunks_exact(old_pid_width)
                     .zip(packed.chunks_exact(packed_dim))
+                    .enumerate()
                 {
                     let pid = decode_pid(value);
                     if !removed.contains(&pid) {
                         out.active.insert(pid);
                         write_pid(&mut out.pids, pid, out_pid_dtype)?;
                         out.residuals.write_all(residual)?;
+                        if let Some(dst_cap) = out.cap_scales.as_mut() {
+                            dst_cap.write_all(&cap_block[row_idx * 2..(row_idx + 1) * 2])?;
+                        }
                         old_written += 1;
                     }
                 }
@@ -404,6 +462,9 @@ fn prepare_merge(
     }
     out.pids.flush()?;
     out.residuals.flush()?;
+    if let Some(mut writer) = out.cap_scales {
+        writer.flush()?;
+    }
     write_array(&stage.path().join(POSTINGS[2]), &sizes)?;
     write_array(&stage.path().join(POSTINGS[3]), &offsets)?;
 
@@ -416,6 +477,7 @@ fn prepare_merge(
         centroids: i64::try_from(num_centroids)?,
         packed_dim: packed_width,
         pid_dtype: out_pid_dtype,
+        cap_codec,
     })
 }
 
@@ -648,6 +710,7 @@ mod tests {
                 centroids: 2,
                 packed_dim: 2,
                 pid_dtype,
+                cap_codec: false,
             })
         };
         let writer = IndexWriter::lock(dir.path())?;

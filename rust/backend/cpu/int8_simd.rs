@@ -55,6 +55,43 @@ pub(crate) fn build_int8_lut(
     (weights, scales)
 }
 
+/// Quantize a single token's precomputed nibble-grouped FP32 LUT (`2 * packed_dim * 16`
+/// entries, already in raw stored nibble order) into symmetric int8 values for
+/// `score_batch_4bit`.
+pub(crate) fn build_int8_nibble_lut(f32_nibble_lut: &[f32]) -> (Vec<i8>, f32) {
+    let abs_max = f32_nibble_lut
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0f32, f32::max);
+    let scale = if abs_max > 1e-10 {
+        abs_max / 127.0
+    } else {
+        1.0
+    };
+    let inv_scale = 1.0 / scale;
+    let weights = f32_nibble_lut
+        .iter()
+        .map(|&v| (v * inv_scale).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (weights, scale)
+}
+
+pub(crate) fn score_1bit(residual: &[u8], lut: &[i8]) -> i32 {
+    let mut sum: i32 = 0;
+    for (i, &packed) in residual.iter().enumerate() {
+        let base = i << 4;
+        sum += lut[base | ((packed >> 7) as usize)] as i32;
+        sum += lut[base | 2 | (((packed >> 6) & 1) as usize)] as i32;
+        sum += lut[base | 4 | (((packed >> 5) & 1) as usize)] as i32;
+        sum += lut[base | 6 | (((packed >> 4) & 1) as usize)] as i32;
+        sum += lut[base | 8 | (((packed >> 3) & 1) as usize)] as i32;
+        sum += lut[base | 10 | (((packed >> 2) & 1) as usize)] as i32;
+        sum += lut[base | 12 | (((packed >> 1) & 1) as usize)] as i32;
+        sum += lut[base | 14 | ((packed & 1) as usize)] as i32;
+    }
+    sum
+}
+
 pub(crate) fn score_2bit(residual: &[u8], lut: &[i8]) -> i32 {
     let mut sum: i32 = 0;
     for (i, &packed) in residual.iter().enumerate() {

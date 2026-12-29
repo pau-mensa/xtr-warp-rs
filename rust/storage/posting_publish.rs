@@ -1,5 +1,6 @@
 //! Recoverable publication of complete posting and metadata generations.
 
+use super::cap_codec::{cap_scales_chunk_file, CAP_SCALES_COMPACTED, DIM_SCALES_FILE};
 use super::chunk::{chunk_files, ChunkMetadata};
 use super::compacted::invalidate_repacked_residuals;
 use super::metadata::IndexMetadata;
@@ -118,6 +119,10 @@ pub(crate) struct MaintenanceFiles {
     pub(crate) pole: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) angular_centroids: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cap_scales: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) dim_scales: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) clear_tombstones: Vec<i64>,
 }
@@ -211,7 +216,8 @@ impl PendingPublication {
                     && !self.maintenance.threshold
                     && !self.maintenance.publish_codec
                     && !self.maintenance.pole
-                    && !self.maintenance.angular_centroids),
+                    && !self.maintenance.angular_centroids
+                    && !self.maintenance.dim_scales),
             "Maintenance publication requires index metadata"
         );
         ensure!(
@@ -285,13 +291,17 @@ impl PendingPublication {
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
+        if self.maintenance.cap_scales && !growth {
+            check_npy(CAP_SCALES_COMPACTED, &[Dtype::U8], &[self.rows, 2])?;
+            files.push(CAP_SCALES_COMPACTED.to_owned());
+        }
         if self.metadata {
             let meta: IndexMetadata =
                 serde_json::from_reader(BufReader::new(File::open(file("metadata.json")?)?))?;
             ensure!(
                 i64::try_from(meta.num_centroids)? == self.centroids
                     && meta.num_embeddings == self.rows
-                    && matches!(meta.nbits, 2 | 4)
+                    && matches!(meta.nbits, 1 | 2 | 4)
                     && i64::try_from(meta.dim)?
                         == self
                             .packed_dim
@@ -299,6 +309,18 @@ impl PendingPublication {
                             .context("Embedding dimension overflow")?,
                 "Metadata does not match compacted postings"
             );
+            if meta.cap_codec.is_some() {
+                if growth {
+                    let cap = NpyHeader::open(&root.join(CAP_SCALES_COMPACTED))?;
+                    ensure!(
+                        cap.dtype == Dtype::U8 && cap.shape == [self.rows, 2],
+                        "Invalid existing cap_scales payload for centroid expansion"
+                    );
+                } else if !self.maintenance.cap_scales {
+                    check_npy(CAP_SCALES_COMPACTED, &[Dtype::U8], &[self.rows, 2])?;
+                    files.push(CAP_SCALES_COMPACTED.to_owned());
+                }
+            }
             let full = self.maintenance.previous_chunks;
             let incremental = self.maintenance.incremental_start;
             let publish_codec = self.maintenance.publish_codec;
@@ -330,6 +352,11 @@ impl PendingPublication {
                         .map(|name| file(name))
                         .collect::<Result<Vec<_>>>()?;
                     counts.validate_payloads(&payloads, self.packed_dim)?;
+                    if meta.cap_codec.is_some() {
+                        let cap_name = cap_scales_chunk_file(chunk);
+                        counts.validate_cap_scales(&file(&cap_name)?)?;
+                        files.push(cap_name);
+                    }
                     passages = passages
                         .checked_add(counts.num_passages)
                         .context("Chunk passage count overflow")?;
@@ -387,6 +414,10 @@ impl PendingPublication {
                 )?;
                 files.push("centroids_angular.npy".to_owned());
             }
+            if self.maintenance.dim_scales {
+                check_npy(DIM_SCALES_FILE, &floats, &[i64::try_from(meta.dim)?])?;
+                files.push(DIM_SCALES_FILE.to_owned());
+            }
             files.push("metadata.json".to_owned());
         }
         Ok(files)
@@ -403,7 +434,10 @@ impl PendingPublication {
         if let Some(previous) = self.maintenance.previous_chunks {
             let meta = IndexMetadata::load(root)?;
             for chunk in meta.num_chunks..previous {
-                for name in chunk_files(chunk) {
+                for name in chunk_files(chunk)
+                    .into_iter()
+                    .chain(std::iter::once(cap_scales_chunk_file(chunk)))
+                {
                     match fs::remove_file(root.join(name)) {
                         Ok(()) => (),
                         Err(err) if err.kind() == ErrorKind::NotFound => (),
@@ -453,6 +487,8 @@ mod tests {
             doc_mean_norm: None,
             angular_kmeans: false,
             polar_prune: None,
+            cap_codec: None,
+            residual_dim_scales: false,
         };
         metadata.save(root)?;
         array(root, POSTINGS[0], Dtype::I64, &[1], &pid.to_le_bytes())?;

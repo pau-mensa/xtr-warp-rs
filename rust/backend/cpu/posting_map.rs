@@ -81,6 +81,9 @@ pub(crate) struct CpuPostingMap {
 impl CpuPostingMap {
     #[cfg(all(feature = "cuda", feature = "native-python"))]
     pub(crate) fn sample_inv_norms(index: &CpuIndex) -> Result<Vec<f32>> {
+        if index.metadata.cap_codec.is_some() {
+            return Ok(Vec::new());
+        }
         let cell_sizes: Vec<i64> = index
             .offsets
             .windows(2)
@@ -121,6 +124,20 @@ impl CpuPostingMap {
         let layout = HostPostingLayout::build(&cell_sizes, doc_slots.count(), |row| {
             doc_slots.slot_of(index.pids.get(row))
         })?;
+
+        if index.metadata.cap_codec.is_some() {
+            // CapCodec reconstructed vectors already have exact unit norm, so
+            // PostingMap omits inv_norm_scales (saving 1N bytes).
+            return Ok(Self {
+                block_directory: layout.block_directory,
+                doc_offsets: layout.doc_offsets,
+                refs: layout.refs,
+                inv_norm_scales: Vec::new(),
+                scale_min: 1.0,
+                scale_step: 0.0,
+                doc_slots,
+            });
+        }
 
         let reordered = reorder_weights(&index.weights, index.metadata.nbits)?;
         let mut centroid_buf = vec![0.0f32; index.metadata.dim];
@@ -190,20 +207,33 @@ fn row_inv_norm(
     let packed_dim = index.packed_dim;
     index.centroids.copy_centroid(cell as usize, centroid_buf);
     let packed = &index.residuals[phys_row * packed_dim..(phys_row + 1) * packed_dim];
+    let dim_scales = index.dim_scales.as_deref();
+    let scale_at = |d: usize| dim_scales.map_or(1.0, |s| s[d]);
     let mut norm_sq = 0.0f32;
     if index.metadata.nbits == 4 {
         for (i, &byte) in packed.iter().enumerate() {
-            let v0 = centroid_buf[2 * i] + reordered[(byte >> 4) as usize];
-            let v1 = centroid_buf[2 * i + 1] + reordered[(byte & 0x0f) as usize];
+            let d = 2 * i;
+            let v0 = centroid_buf[d] + scale_at(d) * reordered[(byte >> 4) as usize];
+            let v1 = centroid_buf[d + 1] + scale_at(d + 1) * reordered[(byte & 0x0f) as usize];
             norm_sq += v0 * v0 + v1 * v1;
+        }
+    } else if index.metadata.nbits == 2 {
+        for (i, &byte) in packed.iter().enumerate() {
+            let d = 4 * i;
+            let v0 = centroid_buf[d] + scale_at(d) * reordered[(byte >> 6) as usize];
+            let v1 = centroid_buf[d + 1] + scale_at(d + 1) * reordered[((byte >> 4) & 3) as usize];
+            let v2 = centroid_buf[d + 2] + scale_at(d + 2) * reordered[((byte >> 2) & 3) as usize];
+            let v3 = centroid_buf[d + 3] + scale_at(d + 3) * reordered[(byte & 3) as usize];
+            norm_sq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
         }
     } else {
         for (i, &byte) in packed.iter().enumerate() {
-            let v0 = centroid_buf[4 * i] + reordered[(byte >> 6) as usize];
-            let v1 = centroid_buf[4 * i + 1] + reordered[((byte >> 4) & 3) as usize];
-            let v2 = centroid_buf[4 * i + 2] + reordered[((byte >> 2) & 3) as usize];
-            let v3 = centroid_buf[4 * i + 3] + reordered[(byte & 3) as usize];
-            norm_sq += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
+            let d = 8 * i;
+            for bit in 0..8 {
+                let code = ((byte >> (7 - bit)) & 1) as usize;
+                let v = centroid_buf[d + bit] + scale_at(d + bit) * reordered[code];
+                norm_sq += v * v;
+            }
         }
     }
     safe_inv_norm(norm_sq)

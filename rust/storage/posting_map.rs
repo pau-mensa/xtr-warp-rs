@@ -142,7 +142,7 @@ impl HostPostingLayout {
 
 /// Reorder bucket weights into the raw packed code order stored in `residuals.compacted.npy`.
 pub(crate) fn reorder_weights(weights: &[f32], nbits: u8) -> Result<Vec<f32>> {
-    ensure!(matches!(nbits, 2 | 4), "Unsupported residual width");
+    ensure!(matches!(nbits, 1 | 2 | 4), "Unsupported residual width");
     let buckets = 1usize << nbits;
     ensure!(weights.len() == buckets, "Invalid bucket weight length");
     Ok((0..buckets)
