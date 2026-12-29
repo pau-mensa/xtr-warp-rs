@@ -5,6 +5,7 @@ use super::{
     index::CpuIndex,
     residual::{PackedResidualScorer, QuantizedResidualScorer},
 };
+use crate::storage::posting_map::{effective_refine_depth, BLOCK_SHIFT, LANE_MASK};
 use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -20,6 +21,9 @@ pub struct CpuSearchOptions {
     pub max_candidates: usize,
     pub num_threads: usize,
     pub int8: bool,
+    /// Optional Stage-2 packed exact refinement shortlist depth.
+    /// `None` or `Some(0)` disables refinement; positive values enforce `>= k`.
+    pub refine_candidates: Option<usize>,
 }
 
 impl Default for CpuSearchOptions {
@@ -33,6 +37,7 @@ impl Default for CpuSearchOptions {
             max_candidates: 256,
             num_threads: 1,
             int8: true,
+            refine_candidates: None,
         }
     }
 }
@@ -254,6 +259,88 @@ impl CpuIndex {
         Ok(())
     }
 
+    /// Fold this CPU snapshot's per-(candidate, query_token) exact packed maxima
+    /// into `out_maxima` (`[candidate_pids.len() * tokens]`), applying the shared
+    /// inverse-norm scale before taking per-document maxima. Returns a boolean
+    /// mask identifying active (non-zero) query tokens.
+    pub(crate) fn refine_token_maxima(
+        &self,
+        query: &[f32],
+        tokens: usize,
+        candidate_pids: &[i64],
+        out_maxima: &mut [f32],
+    ) -> Result<Vec<bool>> {
+        let dim = self.metadata.dim;
+        ensure!(
+            query.len() == tokens * dim,
+            "Invalid query length for CPU Stage-2 refinement"
+        );
+        ensure!(
+            out_maxima.len() == candidate_pids.len() * tokens,
+            "Invalid output maxima buffer for CPU Stage-2 refinement"
+        );
+        let map = self.posting_map()?;
+        let active: Vec<bool> = query
+            .chunks_exact(dim)
+            .map(|tok| tok.iter().any(|&v| v != 0.0))
+            .collect();
+        if candidate_pids.is_empty() || !active.iter().any(|&a| a) {
+            return Ok(active);
+        }
+        let mut dense_scores = Vec::with_capacity(self.centroids.stride());
+        for (t, token_vec) in query.chunks_exact(dim).enumerate() {
+            if !active[t] {
+                continue;
+            }
+            self.centroids.score_tile(token_vec, &mut dense_scores);
+            let scores = &dense_scores[..self.metadata.num_centroids];
+            let scorer = PackedResidualScorer::new(token_vec, &self.weights, self.metadata.nbits)?;
+            self.refine_single_token(&map, &scorer, scores, t, tokens, candidate_pids, out_maxima)?;
+        }
+        Ok(active)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refine_single_token(
+        &self,
+        map: &super::posting_map::CpuPostingMap,
+        scorer: &PackedResidualScorer,
+        centroid_scores: &[f32],
+        token_idx: usize,
+        tokens: usize,
+        candidate_pids: &[i64],
+        out_maxima: &mut [f32],
+    ) -> Result<()> {
+        for (cand_idx, &pid) in candidate_pids.iter().enumerate() {
+            let Some(slot) = map.doc_slots.slot_of(pid) else {
+                continue;
+            };
+            let start = map.doc_offsets[slot] as usize;
+            let end = map.doc_offsets[slot + 1] as usize;
+            if start == end {
+                continue;
+            }
+            let out_slot = &mut out_maxima[cand_idx * tokens + token_idx];
+            let mut best = *out_slot;
+            for pos in start..end {
+                let r = map.refs[pos];
+                let block = (r >> BLOCK_SHIFT) as usize;
+                let lane = (r & LANE_MASK) as usize;
+                let [phys_base, cell] = map.block_directory[block];
+                let phys_row = phys_base as usize + lane;
+                let packed =
+                    &self.residuals[phys_row * self.packed_dim..(phys_row + 1) * self.packed_dim];
+                let raw_dot = scorer.score(packed, centroid_scores[cell as usize])?;
+                let sim = map.scale_at(pos) * raw_dot;
+                if sim > best {
+                    best = sim;
+                }
+            }
+            *out_slot = best;
+        }
+        Ok(())
+    }
+
     /// Rank a contiguous [batch, padded tokens, dim] FP32 query buffer.
     /// Subsets may be broadcast (one list) or supplied once per query.
     /// Result lengths can be below k when the sorted budget contains deletions.
@@ -393,12 +480,63 @@ impl CpuIndex {
             }
         }
 
-        Ok(finish_ranked(
+        let refine_depth = effective_refine_depth(options.refine_candidates, options.k);
+        if refine_depth == 0 {
+            return Ok(finish_ranked(
+                document_deltas
+                    .into_iter()
+                    .map(|(pid, delta)| (pid, baseline + delta)),
+                options.k,
+                options.max_candidates,
+                &self.deleted,
+            ));
+        }
+
+        // Stage-1 shortlist: pick up to `refine_depth` live candidates.
+        let shortlist = finish_ranked(
             document_deltas
                 .into_iter()
                 .map(|(pid, delta)| (pid, baseline + delta)),
+            refine_depth,
+            options.max_candidates.max(refine_depth),
+            &self.deleted,
+        );
+        if shortlist.passage_ids.is_empty() || tokens == 0 {
+            return Ok(CpuSearchResult::default());
+        }
+        let mut token_maxima = vec![f32::NEG_INFINITY; shortlist.passage_ids.len() * tokens];
+        let active = self.refine_token_maxima(
+            &query[..tokens * dim],
+            tokens,
+            &shortlist.passage_ids,
+            &mut token_maxima,
+        )?;
+        let active_count = active.iter().filter(|&&a| a).count();
+        let refined = shortlist
+            .passage_ids
+            .iter()
+            .enumerate()
+            .map(|(cand_idx, &pid)| {
+                if active_count == 0 {
+                    return (pid, f32::NEG_INFINITY);
+                }
+                let row = &token_maxima[cand_idx * tokens..(cand_idx + 1) * tokens];
+                let mut sum = 0.0f32;
+                for (t, &is_active) in active.iter().enumerate() {
+                    if is_active {
+                        let m = row[t];
+                        if !m.is_finite() {
+                            return (pid, f32::NEG_INFINITY);
+                        }
+                        sum += m;
+                    }
+                }
+                (pid, sum)
+            });
+        Ok(finish_ranked(
+            refined,
             options.k,
-            options.max_candidates,
+            refine_depth,
             &self.deleted,
         ))
     }

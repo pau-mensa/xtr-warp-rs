@@ -64,6 +64,19 @@ impl CentroidTable {
         self.stride
     }
 
+    pub(super) fn copy_centroid(&self, cell: usize, dst: &mut [f32]) {
+        debug_assert_eq!(dst.len(), self.dim);
+        if self.layout == CentroidLayout::Rows {
+            dst.copy_from_slice(&self.values[cell * self.dim..(cell + 1) * self.dim]);
+        } else {
+            let panel = cell / PANEL_COLUMNS;
+            let lane = cell % PANEL_COLUMNS;
+            for (d, slot) in dst.iter_mut().enumerate() {
+                *slot = self.values[(panel * self.dim + d) * PANEL_COLUMNS + lane];
+            }
+        }
+    }
+
     /// Score up to QUERY_TILE rows into a row-major buffer. In panel mode
     /// each result row is padded to the panel width. Selection slices the
     /// actual centroid count before considering any score.
