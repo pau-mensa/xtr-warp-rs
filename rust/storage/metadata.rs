@@ -23,6 +23,11 @@ impl PartialEq for CapCodecConfig {
 
 impl Eq for CapCodecConfig {}
 
+#[inline]
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 /// Canonical on-disk + in-memory representation of `metadata.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexMetadata {
@@ -47,10 +52,12 @@ pub struct IndexMetadata {
     /// Whether Decoupled Angular Tangent K-Means was used to build this index.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub angular_kmeans: bool,
-    /// Whether Polar-Core Document Token Pruning is enabled for this index
-    /// (persisted so incremental `add`/`update` matches initial build density).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub polar_prune: bool,
+    /// Anisotropy-scaled intra-document epsilon-cover pruning knob `beta`
+    /// (`0.0` = disabled; `(0.0, 1.0)` = enabled with
+    /// `tau_sim = 1 - beta * (1 - ||mu_D||^2)`), persisted so incremental
+    /// `add`/`update` matches initial build density.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub prune_beta: f32,
     /// Spherical-Cap codec quantization ranges. Present iff `nbits <= 2` and
     /// `cap_scales.compacted.npy` is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]

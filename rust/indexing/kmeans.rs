@@ -44,6 +44,7 @@ pub(super) struct KMeansResult {
     pub centroids: Vec<f32>,
     pub angular_kmeans: bool,
     pub pole_u1: Vec<f32>,
+    pub doc_mean_norm: f32,
 }
 
 pub(super) fn train(
@@ -210,6 +211,7 @@ pub(super) fn train(
             centroids,
             angular_kmeans: false,
             pole_u1,
+            doc_mean_norm,
         });
     }
 
@@ -273,6 +275,7 @@ pub(super) fn train(
         centroids,
         angular_kmeans: true,
         pole_u1,
+        doc_mean_norm,
     })
 }
 

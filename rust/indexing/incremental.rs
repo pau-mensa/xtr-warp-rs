@@ -1,7 +1,9 @@
 //! Disk-backed encoding and incremental publication using a saved codec.
 
 use super::{
-    anisotropy::prune_document_tokens, codec::write_f32, maintenance::stage_centroid_table,
+    anisotropy::{epsilon_cover_threshold, prune_document_tokens, TokenPruneConfig},
+    codec::write_f32,
+    maintenance::stage_centroid_table,
     write_chunk, BuildDevice, ChunkOutput, Encoder, FrozenBuildOptions,
 };
 use crate::backend::cpu::{encoding::packed_width, kmeans::LloydOptions};
@@ -14,7 +16,7 @@ use crate::storage::{
     embedding_source::NpyEmbeddingSource,
     metadata::IndexMetadata,
     npy::{decode_f32, read_integer_vector, write_header, Dtype, NpyHeader},
-    pole::load_pole,
+    pole::{load_pole, POLE_FILE},
     posting_publish::{new_stage, IndexWriter, MaintenanceFiles},
     tombstones::load_tombstones,
 };
@@ -146,12 +148,15 @@ fn mutate(
         };
     let mut norms = norm_file.map(BufWriter::new);
     let num_chunks = num_docs.div_ceil(options.indexing_chunk_size);
-    let pole_u1 = if meta.polar_prune {
-        Some(load_pole(index_path, meta.dim)?)
+    let pole_u1 = if meta.prune_beta > 0.0 && index_path.join(POLE_FILE).try_exists()? {
+        load_pole(index_path, meta.dim)?
     } else {
-        None
+        Vec::new()
     };
-    let prune_active = pole_u1.as_deref();
+    let prune_active = (meta.prune_beta > 0.0).then(|| TokenPruneConfig {
+        pole_u1: &pole_u1,
+        tau_sim: epsilon_cover_threshold(meta.doc_mean_norm, meta.prune_beta),
+    });
     let mut encoder = Encoder::new(&meta, index_path, options.device)?;
     let mut doc_offset = 0usize;
     let mut row_offset = 0usize;
@@ -171,7 +176,7 @@ fn mutate(
                 row_offset,
                 passage_ids: Some(replacement.unwrap_or(&assigned)),
                 norms: norms.as_mut().map(|sink| sink as &mut dyn Write),
-                polar_prune: prune_active,
+                token_prune: prune_active,
             },
         )?;
         doc_offset += counts.num_passages;
@@ -462,7 +467,7 @@ fn train_outliers(
     threshold: f32,
     metadata: &IndexMetadata,
     growth: CentroidGrowthOptions,
-    polar_prune: Option<&[f32]>,
+    token_prune: Option<TokenPruneConfig<'_>>,
 ) -> Result<Vec<f32>> {
     let dim = metadata.dim;
     let capacity = OUTLIER_SAMPLE_BYTES / (dim * size_of::<f32>());
@@ -519,7 +524,7 @@ fn train_outliers(
     };
     for chunk in source.chunk_ranges(options.indexing_chunk_size, 0)? {
         for block in chunk? {
-            if let Some(pole_u1) = polar_prune {
+            if let Some(prune_cfg) = token_prune {
                 let dtype = block.dtype();
                 let mut block_row = 0usize;
                 let mut kept_buf = Vec::new();
@@ -531,7 +536,7 @@ fn train_outliers(
                     let raw = block.read_rows(block_row, len)?;
                     block_row += len;
                     let doc_f32 = decode_f32(dtype, &raw);
-                    if let Some(kept) = prune_document_tokens(&doc_f32, dim, pole_u1) {
+                    if let Some(kept) = prune_document_tokens(&doc_f32, dim, prune_cfg) {
                         for j in kept {
                             kept_buf.extend_from_slice(&doc_f32[j * dim..(j + 1) * dim]);
                         }
