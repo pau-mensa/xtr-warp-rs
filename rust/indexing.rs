@@ -1,5 +1,6 @@
 //! Native indexing from a saved residual codec.
 
+pub(crate) mod anisotropy;
 mod codec;
 pub(crate) mod incremental;
 mod kmeans;
@@ -20,11 +21,15 @@ use crate::storage::{
     compacted::CompactedLayout,
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
     embedding_source::{EmbeddingRange, NpyEmbeddingSource, SourceFileStamp},
-    metadata::IndexMetadata,
-    npy::{read_floats, read_integer_vector, write_header, Dtype},
-    pole::{estimate_pole_from_centroids, pole_from_sum, write_pole},
+    metadata::{IndexMetadata, PolarPruneConfig},
+    npy::{decode_f32, read_floats, read_integer_vector, write_header, Dtype},
+    pole::{estimate_pole_from_centroids, pole_from_sum, write_pole, POLE_FILE},
     posting_publish::{new_stage, read_guard, stage_file, IndexWriter, MaintenanceFiles},
     sync_dir, sync_file,
+};
+use anisotropy::{
+    project_tangent_rows_f16, prune_document_tokens, validate_polar_prune_config,
+    ANGULAR_CENTROIDS_FILE,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
@@ -52,6 +57,7 @@ pub struct FrozenBuildOptions {
     pub indexing_chunk_size: usize,
     pub compression_batch_size: usize,
     pub partition_bytes: usize,
+    pub polar_prune: Option<PolarPruneConfig>,
 }
 
 impl Default for FrozenBuildOptions {
@@ -61,14 +67,25 @@ impl Default for FrozenBuildOptions {
             indexing_chunk_size: 256,
             compression_batch_size: 32_768,
             partition_bytes: DEFAULT_PARTITION_BYTES,
+            polar_prune: None,
         }
     }
 }
 
 enum Encoder {
-    Cpu(CpuCentroidAssigner, ResidualEncoder),
+    Cpu {
+        assigner: CpuCentroidAssigner,
+        encoder: ResidualEncoder,
+        angular_pole: Option<Vec<f32>>,
+        dim: usize,
+    },
     #[cfg(feature = "cuda")]
-    Cuda(crate::backend::cuda::CudaResidualEncoder),
+    Cuda {
+        assigner: Option<crate::backend::cuda::CudaCentroidAssigner>,
+        encoder: crate::backend::cuda::CudaResidualEncoder,
+        angular_pole: Option<Vec<f32>>,
+        dim: usize,
+    },
 }
 
 impl Encoder {
@@ -80,21 +97,61 @@ impl Encoder {
             .map(f16::from_f32)
             .collect();
         let cutoffs = read_floats(&stage.join("bucket_cutoffs.npy"), &[(1 << codec.nbits) - 1])?;
-        match device {
-            BuildDevice::Cpu { num_threads } => Ok(Self::Cpu(
-                CpuCentroidAssigner::new(codec.dim, &centroids, num_threads)?,
-                ResidualEncoder::new(codec.dim, codec.nbits, centroids, cutoffs)?,
-            )),
+        let ang_path = stage.join(ANGULAR_CENTROIDS_FILE);
+        let pole_path = stage.join(POLE_FILE);
+        let angular = if ang_path.try_exists()? && pole_path.try_exists()? {
+            let ang_centroids: Vec<_> = read_floats(&ang_path, &[count, dim])?
+                .into_iter()
+                .map(f16::from_f32)
+                .collect();
+            let pole = read_floats(&pole_path, &[dim])?;
+            Some((ang_centroids, pole))
+        } else {
+            None
+        };
+        match (device, angular) {
+            (BuildDevice::Cpu { num_threads }, Some((ang_centroids, pole))) => Ok(Self::Cpu {
+                assigner: CpuCentroidAssigner::new(codec.dim, &ang_centroids, num_threads)?,
+                encoder: ResidualEncoder::new(codec.dim, codec.nbits, centroids, cutoffs)?,
+                angular_pole: Some(pole),
+                dim: codec.dim,
+            }),
+            (BuildDevice::Cpu { num_threads }, None) => Ok(Self::Cpu {
+                assigner: CpuCentroidAssigner::new(codec.dim, &centroids, num_threads)?,
+                encoder: ResidualEncoder::new(codec.dim, codec.nbits, centroids, cutoffs)?,
+                angular_pole: None,
+                dim: codec.dim,
+            }),
             #[cfg(feature = "cuda")]
-            BuildDevice::Cuda { ordinal } => {
-                Ok(Self::Cuda(crate::backend::cuda::CudaResidualEncoder::new(
+            (BuildDevice::Cuda { ordinal }, Some((ang_centroids, pole))) => Ok(Self::Cuda {
+                assigner: Some(crate::backend::cuda::CudaCentroidAssigner::new(
+                    ordinal,
+                    codec.dim,
+                    &ang_centroids,
+                )?),
+                encoder: crate::backend::cuda::CudaResidualEncoder::new(
                     ordinal,
                     codec.dim,
                     codec.nbits,
                     &centroids,
                     &cutoffs,
-                )?))
-            },
+                )?,
+                angular_pole: Some(pole),
+                dim: codec.dim,
+            }),
+            #[cfg(feature = "cuda")]
+            (BuildDevice::Cuda { ordinal }, None) => Ok(Self::Cuda {
+                assigner: None,
+                encoder: crate::backend::cuda::CudaResidualEncoder::new(
+                    ordinal,
+                    codec.dim,
+                    codec.nbits,
+                    &centroids,
+                    &cutoffs,
+                )?,
+                angular_pole: None,
+                dim: codec.dim,
+            }),
         }
     }
 
@@ -104,13 +161,37 @@ impl Encoder {
         collect_norms: bool,
     ) -> Result<(Vec<i64>, EncodedResiduals)> {
         let (codes, residuals) = match self {
-            Self::Cpu(assignment, encoder) => {
-                let codes = assignment.assign(values)?;
+            Self::Cpu {
+                assigner,
+                encoder,
+                angular_pole,
+                dim,
+            } => {
+                let codes = if let Some(pole) = angular_pole.as_deref() {
+                    let tangent = project_tangent_rows_f16(values, *dim, pole);
+                    assigner.assign(&tangent)?
+                } else {
+                    assigner.assign(values)?
+                };
                 let encoded = encoder.encode(values, &codes, collect_norms)?;
                 (codes, encoded)
             },
             #[cfg(feature = "cuda")]
-            Self::Cuda(encoder) => encoder.assign_and_encode(values, collect_norms)?,
+            Self::Cuda {
+                assigner,
+                encoder,
+                angular_pole,
+                dim,
+            } => {
+                if let (Some(assigner), Some(pole)) = (assigner.as_mut(), angular_pole.as_deref()) {
+                    let tangent = project_tangent_rows_f16(values, *dim, pole);
+                    let codes = assigner.assign(&tangent)?;
+                    let encoded = encoder.encode(values, &codes, collect_norms)?;
+                    (codes, encoded)
+                } else {
+                    encoder.assign_and_encode(values, collect_norms)?
+                }
+            },
         };
         Ok((codes, residuals))
     }
@@ -141,6 +222,8 @@ struct BuildInputs {
     device: BuildDevice,
     indexing_chunk_size: usize,
     compression_batch_size: usize,
+    #[serde(default)]
+    polar_prune: Option<PolarPruneConfig>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,6 +261,7 @@ impl BuildInputs {
             },
             indexing_chunk_size: options.indexing_chunk_size,
             compression_batch_size: options.compression_batch_size,
+            polar_prune: options.polar_prune,
         })
     }
 }
@@ -281,6 +365,9 @@ fn build(
         options.partition_bytes > 0,
         "Partition byte budget must be positive"
     );
+    if let Some(prune) = options.polar_prune {
+        validate_polar_prune_config(prune)?;
+    }
     match options.device {
         BuildDevice::Cpu { num_threads } => {
             ensure!(num_threads > 0, "Assignment thread count must be positive")
@@ -359,6 +446,7 @@ fn build(
     let num_chunks = docs.div_ceil(chunk_size);
     let mut doc_offset = 0usize;
     let mut row_offset = 0usize;
+    let mut unpruned_row_offset = 0usize;
     let mut completed = 0usize;
     let mut total_embedding_sum: Option<Vec<f64>> = Some(vec![0.0; codec.dim]);
     for chunk in 0..num_chunks {
@@ -374,7 +462,8 @@ fn build(
         else {
             break;
         };
-        if stats.num_embeddings > 0 {
+        let chunk_unpruned = stats.unpruned_embeddings.unwrap_or(stats.num_embeddings);
+        if chunk_unpruned > 0 {
             if let (Some(total), Some(chunk_sum)) =
                 (total_embedding_sum.as_mut(), stats.embedding_sum.as_deref())
             {
@@ -393,14 +482,28 @@ fn build(
         row_offset = row_offset
             .checked_add(stats.num_embeddings)
             .context("Embedding offset overflow")?;
+        unpruned_row_offset = unpruned_row_offset
+            .checked_add(chunk_unpruned)
+            .context("Unpruned embedding offset overflow")?;
         completed += 1;
     }
     discard_chunk_markers(&checkpoint, completed..num_chunks)?;
+    let checkpoint_pole = if options.polar_prune.is_some()
+        && checkpoint.join(POLE_FILE).try_exists()?
+    {
+        Some(read_floats(&checkpoint.join(POLE_FILE), &[i64::try_from(codec.dim)?])?)
+    } else {
+        None
+    };
     if completed < num_chunks {
         let mut encoder = Encoder::new(&codec, &checkpoint, options.device)?;
         for (chunk, blocks) in
             (completed..num_chunks).zip(source.chunk_ranges(chunk_size, doc_offset)?)
         {
+            let prune = options
+                .polar_prune
+                .zip(checkpoint_pole.as_deref())
+                .map(|(cfg, pole)| (pole, cfg));
             let stats = write_chunk(
                 &checkpoint,
                 chunk,
@@ -408,9 +511,16 @@ fn build(
                 &mut encoder,
                 &codec,
                 options.compression_batch_size,
-                ChunkOutput::sequential(doc_offset, row_offset),
+                ChunkOutput {
+                    doc_offset,
+                    row_offset,
+                    passage_ids: None,
+                    norms: None,
+                    polar_prune: prune,
+                },
             )?;
-            if stats.num_embeddings > 0 {
+            let chunk_unpruned = stats.unpruned_embeddings.unwrap_or(stats.num_embeddings);
+            if chunk_unpruned > 0 {
                 if let (Some(total), Some(chunk_sum)) =
                     (total_embedding_sum.as_mut(), stats.embedding_sum.as_deref())
                 {
@@ -431,6 +541,9 @@ fn build(
             row_offset = row_offset
                 .checked_add(stats.num_embeddings)
                 .context("Embedding offset overflow")?;
+            unpruned_row_offset = unpruned_row_offset
+                .checked_add(chunk_unpruned)
+                .context("Unpruned embedding offset overflow")?;
         }
     }
     ensure!(
@@ -442,6 +555,13 @@ fn build(
     let stage_path = stage.path().to_path_buf();
     for name in CODEC_FILES {
         stage_file(&checkpoint.join(name), &stage_path.join(name))?;
+    }
+    let has_angular = checkpoint.join(ANGULAR_CENTROIDS_FILE).try_exists()?;
+    if has_angular {
+        stage_file(
+            &checkpoint.join(ANGULAR_CENTROIDS_FILE),
+            &stage_path.join(ANGULAR_CENTROIDS_FILE),
+        )?;
     }
     for chunk in 0..num_chunks {
         for name in chunk_files(chunk) {
@@ -467,9 +587,10 @@ fn build(
             && usize::try_from(stats.total_embeddings)? == row_offset,
         "Posting counts do not match encoded chunks"
     );
-    let (pole_u1, doc_mean_norm) = if let Some(sum) = total_embedding_sum.filter(|_| row_offset > 0)
+    let (pole_u1, doc_mean_norm) = if let Some(sum) =
+        total_embedding_sum.filter(|_| unpruned_row_offset > 0)
     {
-        pole_from_sum(&sum, row_offset)
+        pole_from_sum(&sum, unpruned_row_offset)
     } else {
         let centroids = read_floats(
             &stage_path.join("centroids.npy"),
@@ -492,6 +613,8 @@ fn build(
         dim: codec.dim,
         created_at: plan.created_at,
         doc_mean_norm: Some(doc_mean_norm),
+        angular_kmeans: has_angular,
+        polar_prune: options.polar_prune,
     };
     prepared.publish(
         &writer,
@@ -500,6 +623,7 @@ fn build(
             incremental_start: Some(0),
             publish_codec: true,
             pole: true,
+            angular_centroids: has_angular,
             ..MaintenanceFiles::default()
         },
     )?;
@@ -516,8 +640,20 @@ fn prepare_checkpoint(
     let snapshot = new_stage(index_path)?;
     let codec = if let Some(training) = inputs.training {
         if let Some(options) = inputs.clustering {
-            let centers = kmeans::train(source, options, device, training.seed)?;
-            codec::fit(source, centers, snapshot.path(), training, device)?
+            let trained = kmeans::train(source, options, device, training.seed)?;
+            write_pole(snapshot.path(), &trained.pole_u1)?;
+            let angular = trained
+                .angular_centroids
+                .as_deref()
+                .map(|ang| (ang, trained.pole_u1.as_slice()));
+            codec::fit(
+                source,
+                trained.centroids,
+                angular,
+                snapshot.path(),
+                training,
+                device,
+            )?
         } else {
             let metadata = codec::train(
                 source,
@@ -531,6 +667,18 @@ fn prepare_checkpoint(
                     == Some(&SourceFileStamp::read(&inputs.codec_source)?),
                 "Centroid source changed during training"
             );
+            if inputs.polar_prune.is_some() {
+                let centroids = read_floats(
+                    &snapshot.path().join("centroids.npy"),
+                    &[
+                        i64::try_from(metadata.num_centroids)?,
+                        i64::try_from(metadata.dim)?,
+                    ],
+                )?;
+                let (pole_u1, _) =
+                    estimate_pole_from_centroids(&centroids, &[], metadata.dim);
+                write_pole(snapshot.path(), &pole_u1)?;
+            }
             metadata
         }
     } else {
@@ -545,10 +693,23 @@ fn prepare_checkpoint(
             fs::copy(inputs.codec_source.join(name), snapshot.path().join(name))
                 .with_context(|| format!("Copying saved codec {name}"))?;
         }
+        for optional in [POLE_FILE, ANGULAR_CENTROIDS_FILE] {
+            let src = inputs.codec_source.join(optional);
+            if src.try_exists()? {
+                fs::copy(&src, snapshot.path().join(optional))
+                    .with_context(|| format!("Copying saved codec {optional}"))?;
+            }
+        }
         metadata
     };
     for name in CODEC_FILES {
         sync_file(&snapshot.path().join(name))?;
+    }
+    for optional in [POLE_FILE, ANGULAR_CENTROIDS_FILE] {
+        let path = snapshot.path().join(optional);
+        if path.try_exists()? {
+            sync_file(&path)?;
+        }
     }
     let file = File::create(snapshot.path().join(PLAN))?;
     serde_json::to_writer(
@@ -587,8 +748,10 @@ struct ChunkOutput<'a> {
     row_offset: usize,
     passage_ids: Option<&'a [i64]>,
     norms: Option<&'a mut dyn Write>,
+    polar_prune: Option<(&'a [f32], PolarPruneConfig)>,
 }
 
+#[cfg(test)]
 impl ChunkOutput<'_> {
     fn sequential(doc_offset: usize, row_offset: usize) -> Self {
         Self {
@@ -596,6 +759,7 @@ impl ChunkOutput<'_> {
             row_offset,
             passage_ids: None,
             norms: None,
+            polar_prune: None,
         }
     }
 }
@@ -612,7 +776,7 @@ fn write_chunk(
     let packed_dim = packed_width(codec.dim, codec.nbits)?;
     let dim = i64::try_from(codec.dim)?;
     let mut documents = 0usize;
-    let mut rows = 0usize;
+    let mut unpruned_rows = 0usize;
     for block in &blocks {
         ensure!(
             block.shape[1] == dim,
@@ -621,20 +785,13 @@ fn write_chunk(
         documents = documents
             .checked_add(block.doclens.len())
             .context("Document count overflow")?;
-        rows = rows
+        unpruned_rows = unpruned_rows
             .checked_add(usize::try_from(block.shape[0])?)
             .context("Embedding count overflow")?;
     }
     let paths = chunk_files(chunk).map(|name| stage.join(name));
-    let mut codes = BufWriter::new(File::create(&paths[0])?);
-    let mut residuals = BufWriter::new(File::create(&paths[1])?);
-    let mut doclens = BufWriter::new(File::create(&paths[2])?);
     let mut pids = BufWriter::new(File::create(&paths[3])?);
-    write_header(&mut codes, Dtype::I64, &[rows])?;
-    write_header(&mut residuals, Dtype::U8, &[rows, packed_dim])?;
-    write_header(&mut doclens, Dtype::I64, &[documents])?;
     write_header(&mut pids, Dtype::I64, &[documents])?;
-
     let end = output
         .doc_offset
         .checked_add(documents)
@@ -651,17 +808,54 @@ fn write_chunk(
             pids.write_all(&i64::try_from(pid)?.to_le_bytes())?;
         }
     }
+    pids.flush()?;
+
     let mut embedding_sum = vec![0.0f64; codec.dim];
-    for block in blocks {
-        for &len in &block.doclens {
+    let (rows, unpruned_opt) = if let Some((pole_u1, prune_cfg)) = output.polar_prune {
+        // Polar-Core Document Token Pruning: prune per document within this chunk
+        // before writing final headers and encoding residuals.
+        let mut pruned_doclens = Vec::with_capacity(documents);
+        let mut kept_values: Vec<f16> = Vec::new();
+        for block in blocks {
+            let dtype = block.dtype();
+            let mut block_row = 0usize;
+            for &len_i64 in &block.doclens {
+                let len = usize::try_from(len_i64)?;
+                if len == 0 {
+                    pruned_doclens.push(0i64);
+                    continue;
+                }
+                let raw = block.read_rows(block_row, len)?;
+                block_row += len;
+                accumulate_f64_sum(dtype, &raw, codec.dim, &mut embedding_sum);
+                let doc_f32 = decode_f32(dtype, &raw);
+                if let Some(kept) = prune_document_tokens(&doc_f32, codec.dim, pole_u1, prune_cfg) {
+                    pruned_doclens.push(i64::try_from(kept.len())?);
+                    for j in kept {
+                        let slice = &doc_f32[j * codec.dim..(j + 1) * codec.dim];
+                        kept_values.extend(slice.iter().map(|&v| f16::from_f32(v)));
+                    }
+                } else {
+                    pruned_doclens.push(len_i64);
+                    kept_values.extend(doc_f32.into_iter().map(f16::from_f32));
+                }
+            }
+        }
+        let kept_rows = kept_values.len() / codec.dim;
+        let mut codes = BufWriter::new(File::create(&paths[0])?);
+        let mut residuals = BufWriter::new(File::create(&paths[1])?);
+        let mut doclens = BufWriter::new(File::create(&paths[2])?);
+        write_header(&mut codes, Dtype::I64, &[kept_rows])?;
+        write_header(&mut residuals, Dtype::U8, &[kept_rows, packed_dim])?;
+        write_header(&mut doclens, Dtype::I64, &[documents])?;
+        for &len in &pruned_doclens {
             doclens.write_all(&len.to_le_bytes())?;
         }
-        let dtype = block.dtype();
-        for bytes in block.batches(compression_batch_size)? {
-            let bytes = bytes?;
-            accumulate_f64_sum(dtype, &bytes, codec.dim, &mut embedding_sum);
-            let values = decode_half_values(dtype, &bytes);
-            let (batch_codes, encoded) = encoder.encode(&values, output.norms.is_some())?;
+        let batch_elems = compression_batch_size
+            .checked_mul(codec.dim)
+            .context("Compression batch size overflow")?;
+        for batch in kept_values.chunks(batch_elems) {
+            let (batch_codes, encoded) = encoder.encode(batch, output.norms.is_some())?;
             for code in batch_codes {
                 codes.write_all(&code.to_le_bytes())?;
             }
@@ -672,16 +866,50 @@ fn write_chunk(
                 }
             }
         }
-    }
-    for file in [&mut codes, &mut residuals, &mut doclens, &mut pids] {
-        file.flush()?;
-    }
+        for file in [&mut codes, &mut residuals, &mut doclens] {
+            file.flush()?;
+        }
+        (kept_rows, Some(unpruned_rows))
+    } else {
+        let mut codes = BufWriter::new(File::create(&paths[0])?);
+        let mut residuals = BufWriter::new(File::create(&paths[1])?);
+        let mut doclens = BufWriter::new(File::create(&paths[2])?);
+        write_header(&mut codes, Dtype::I64, &[unpruned_rows])?;
+        write_header(&mut residuals, Dtype::U8, &[unpruned_rows, packed_dim])?;
+        write_header(&mut doclens, Dtype::I64, &[documents])?;
+        for block in blocks {
+            for &len in &block.doclens {
+                doclens.write_all(&len.to_le_bytes())?;
+            }
+            let dtype = block.dtype();
+            for bytes in block.batches(compression_batch_size)? {
+                let bytes = bytes?;
+                accumulate_f64_sum(dtype, &bytes, codec.dim, &mut embedding_sum);
+                let values = decode_half_values(dtype, &bytes);
+                let (batch_codes, encoded) = encoder.encode(&values, output.norms.is_some())?;
+                for code in batch_codes {
+                    codes.write_all(&code.to_le_bytes())?;
+                }
+                residuals.write_all(&encoded.packed)?;
+                if let (Some(sink), Some(norms)) = (output.norms.as_mut(), encoded.norms) {
+                    for norm in norms {
+                        sink.write_all(&norm.to_le_bytes())?;
+                    }
+                }
+            }
+        }
+        for file in [&mut codes, &mut residuals, &mut doclens] {
+            file.flush()?;
+        }
+        (unpruned_rows, None)
+    };
     let metadata = ChunkMetadata {
         passage_offset: output.doc_offset,
         num_passages: documents,
         num_embeddings: rows,
         embedding_offset: output.row_offset,
-        embedding_sum: (rows > 0).then_some(embedding_sum),
+        embedding_sum: (unpruned_rows > 0).then_some(embedding_sum),
+        unpruned_embeddings: unpruned_opt,
     };
     metadata.commit(stage, &paths)?;
     Ok(metadata)
@@ -790,6 +1018,8 @@ mod tests {
             dim: 8,
             created_at: String::new(),
             doc_mean_norm: None,
+            angular_kmeans: false,
+            polar_prune: None,
         };
         metadata.save(&codec)?;
         let mut centers = [0f32; 16];

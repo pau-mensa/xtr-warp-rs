@@ -1,8 +1,10 @@
 //! Disk-backed encoding and incremental publication using a saved codec.
 
 use super::{
-    codec::write_f32, maintenance::stage_centroid_table, write_chunk, BuildDevice, ChunkOutput,
-    Encoder, FrozenBuildOptions,
+    anisotropy::{project_tangent_rows_f32, prune_document_tokens, ANGULAR_CENTROIDS_FILE},
+    codec::write_f32,
+    maintenance::{stage_centroid_file, stage_centroid_table},
+    write_chunk, BuildDevice, ChunkOutput, Encoder, FrozenBuildOptions,
 };
 use crate::backend::cpu::{encoding::packed_width, kmeans::LloydOptions};
 use crate::storage::{
@@ -10,8 +12,9 @@ use crate::storage::{
     compaction::{prepare_postings, CompactionOptions},
     compaction_merge::prepare_staged_incremental_postings,
     embedding_source::NpyEmbeddingSource,
-    metadata::IndexMetadata,
-    npy::{decode_f32, read_integer_vector, write_header, Dtype, NpyHeader},
+    metadata::{IndexMetadata, PolarPruneConfig},
+    npy::{decode_f32, read_floats, read_integer_vector, write_header, Dtype, NpyHeader},
+    pole::{load_or_estimate_pole, POLE_FILE},
     posting_publish::{new_stage, IndexWriter, MaintenanceFiles},
     tombstones::load_tombstones,
 };
@@ -140,6 +143,38 @@ fn mutate(
         };
     let mut norms = norm_file.map(BufWriter::new);
     let num_chunks = num_docs.div_ceil(options.indexing_chunk_size);
+    let pole_u1 = if meta.polar_prune.is_some()
+        || index_path.join(ANGULAR_CENTROIDS_FILE).try_exists()?
+    {
+        if index_path.join(POLE_FILE).try_exists()? {
+            Some(read_floats(
+                &index_path.join(POLE_FILE),
+                &[i64::try_from(meta.dim)?],
+            )?)
+        } else {
+            let centroids = read_floats(
+                &index_path.join("centroids.npy"),
+                &[
+                    i64::try_from(meta.num_centroids)?,
+                    i64::try_from(meta.dim)?,
+                ],
+            )?;
+            let sizes = read_integer_vector(&index_path.join("sizes.compacted.npy"))?;
+            Some(
+                load_or_estimate_pole(
+                    index_path,
+                    &centroids,
+                    &sizes,
+                    meta.dim,
+                    meta.doc_mean_norm,
+                )?
+                .0,
+            )
+        }
+    } else {
+        None
+    };
+    let prune_active = meta.polar_prune.zip(pole_u1.as_deref()).map(|(c, p)| (p, c));
     let mut encoder = Encoder::new(&meta, index_path, options.device)?;
     let mut doc_offset = 0usize;
     let mut row_offset = 0usize;
@@ -159,6 +194,7 @@ fn mutate(
                 row_offset,
                 passage_ids: Some(replacement.unwrap_or(&assigned)),
                 norms: norms.as_mut().map(|sink| sink as &mut dyn Write),
+                polar_prune: prune_active,
             },
         )?;
         doc_offset += counts.num_passages;
@@ -203,6 +239,7 @@ fn mutate(
                 old_threshold as f32,
                 &meta,
                 growth,
+                prune_active,
             )?;
             ensure!(
                 source.file_stamps()? == inputs,
@@ -239,19 +276,35 @@ fn mutate(
     let mut prepared =
         prepare_staged_incremental_postings(index_path, stage, delta, &removed, empty_passages)?;
     let centroid_growth = !additional_centroids.is_empty();
+    let mut angular_centroids_updated = false;
     if centroid_growth {
         let added = additional_centroids.len() / meta.dim;
         meta.num_centroids = meta
             .num_centroids
             .checked_add(added)
             .context("Centroid count overflow")?;
+        let stage_dir = prepared.stage_empty_lists(added)?.to_path_buf();
         stage_centroid_table(
             index_path,
-            prepared.stage_empty_lists(added)?,
+            &stage_dir,
             &additional_centroids,
             meta.dim,
             meta.num_centroids,
         )?;
+        if index_path.join(ANGULAR_CENTROIDS_FILE).try_exists()? {
+            if let Some(pole) = pole_u1.as_deref() {
+                let tangent_added = project_tangent_rows_f32(&additional_centroids, meta.dim, pole);
+                stage_centroid_file(
+                    index_path,
+                    &stage_dir,
+                    ANGULAR_CENTROIDS_FILE,
+                    &tangent_added,
+                    meta.dim,
+                    meta.num_centroids,
+                )?;
+                angular_centroids_updated = true;
+            }
+        }
     }
     let stats = prepared.stats();
     meta.num_chunks = start
@@ -273,6 +326,7 @@ fn mutate(
             incremental_start: Some(start),
             threshold,
             centroids: centroid_growth,
+            angular_centroids: angular_centroids_updated,
             clear_tombstones: clear_tombstones.into_iter().collect(),
             ..MaintenanceFiles::default()
         },
@@ -413,6 +467,7 @@ fn append_payload(path: &Path, dtype: Dtype, out: &mut impl Write) -> Result<()>
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn train_outliers(
     source: &NpyEmbeddingSource,
     options: &FrozenBuildOptions,
@@ -420,6 +475,7 @@ fn train_outliers(
     threshold: f32,
     metadata: &IndexMetadata,
     growth: CentroidGrowthOptions,
+    polar_prune: Option<(&[f32], PolarPruneConfig)>,
 ) -> Result<Vec<f32>> {
     let dim = metadata.dim;
     let capacity = OUTLIER_SAMPLE_BYTES / (dim * size_of::<f32>());
@@ -438,40 +494,76 @@ fn train_outliers(
     };
     let mut norm_bytes = Vec::new();
     norms.rewind()?;
+    let mut observe_batch = |values: &[f32]| -> Result<()> {
+        let count = values.len() / dim;
+        if count == 0 {
+            return Ok(());
+        }
+        norm_bytes.resize(count * size_of::<f32>(), 0);
+        norms.read_exact(&mut norm_bytes)?;
+        let outlier_mask: Vec<u8> = match options.device {
+            BuildDevice::Cpu { .. } => norm_bytes
+                .chunks_exact(4)
+                .map(|bytes| {
+                    u8::from(!(f32::from_le_bytes(bytes.try_into().unwrap()) <= threshold))
+                })
+                .collect(),
+            #[cfg(feature = "cuda")]
+            BuildDevice::Cuda { .. } => cuda_mask
+                .as_ref()
+                .context("Missing CUDA outlier selector")?
+                .select(&norm_bytes, threshold)?,
+        };
+        for (outlier, row) in outlier_mask.into_iter().zip(values.chunks_exact(dim)) {
+            if outlier == 0 {
+                continue;
+            }
+            outliers += 1;
+            if outliers <= capacity {
+                sample.extend_from_slice(row);
+            } else {
+                let position = rng.random_range(0..outliers);
+                if position < capacity {
+                    sample[position * dim..(position + 1) * dim].copy_from_slice(row);
+                }
+            }
+        }
+        Ok(())
+    };
     for chunk in source.chunk_ranges(options.indexing_chunk_size, 0)? {
         for block in chunk? {
-            for rows in block.batches(options.compression_batch_size)? {
-                let rows = rows?;
-                let count = rows.len() / (dim * usize::try_from(block.dtype().element_size())?);
-                norm_bytes.resize(count * size_of::<f32>(), 0);
-                norms.read_exact(&mut norm_bytes)?;
-                let values = decode_f32(block.dtype(), &rows);
-                let outlier_mask: Vec<u8> = match options.device {
-                    BuildDevice::Cpu { .. } => norm_bytes
-                        .chunks_exact(4)
-                        .map(|bytes| {
-                            u8::from(!(f32::from_le_bytes(bytes.try_into().unwrap()) <= threshold))
-                        })
-                        .collect(),
-                    #[cfg(feature = "cuda")]
-                    BuildDevice::Cuda { .. } => cuda_mask
-                        .as_ref()
-                        .context("Missing CUDA outlier selector")?
-                        .select(&norm_bytes, threshold)?,
-                };
-                for (outlier, row) in outlier_mask.into_iter().zip(values.chunks_exact(dim)) {
-                    if outlier == 0 {
+            if let Some((pole_u1, prune_cfg)) = polar_prune {
+                let dtype = block.dtype();
+                let mut block_row = 0usize;
+                let mut kept_buf = Vec::new();
+                for &len_i64 in &block.doclens {
+                    let len = usize::try_from(len_i64)?;
+                    if len == 0 {
                         continue;
                     }
-                    outliers += 1;
-                    if outliers <= capacity {
-                        sample.extend_from_slice(row);
-                    } else {
-                        let position = rng.random_range(0..outliers);
-                        if position < capacity {
-                            sample[position * dim..(position + 1) * dim].copy_from_slice(row);
+                    let raw = block.read_rows(block_row, len)?;
+                    block_row += len;
+                    let doc_f32 = decode_f32(dtype, &raw);
+                    if let Some(kept) = prune_document_tokens(&doc_f32, dim, pole_u1, prune_cfg) {
+                        for j in kept {
+                            kept_buf.extend_from_slice(&doc_f32[j * dim..(j + 1) * dim]);
                         }
+                    } else {
+                        kept_buf.extend_from_slice(&doc_f32);
                     }
+                    if kept_buf.len() / dim >= options.compression_batch_size {
+                        observe_batch(&kept_buf)?;
+                        kept_buf.clear();
+                    }
+                }
+                if !kept_buf.is_empty() {
+                    observe_batch(&kept_buf)?;
+                }
+            } else {
+                for rows in block.batches(options.compression_batch_size)? {
+                    let rows = rows?;
+                    let values = decode_f32(block.dtype(), &rows);
+                    observe_batch(&values)?;
                 }
             }
         }

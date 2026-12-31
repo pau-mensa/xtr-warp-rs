@@ -680,6 +680,8 @@ mod tests {
                     dim: 2,
                     created_at: String::new(),
                     doc_mean_norm: None,
+                    angular_kmeans: false,
+                    polar_prune: None,
                 },
                 runtime,
             })

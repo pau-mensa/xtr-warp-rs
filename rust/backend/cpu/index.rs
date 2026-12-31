@@ -265,6 +265,8 @@ mod tests {
             dim: 4,
             created_at: String::new(),
             doc_mean_norm: None,
+            angular_kmeans: false,
+            polar_prune: None,
         }
         .save(path)?;
         let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
@@ -364,6 +366,8 @@ mod tests {
                 dim: 4,
                 created_at: String::new(),
                 doc_mean_norm: None,
+                angular_kmeans: false,
+                polar_prune: None,
             }
             .save(path)?;
             let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {

@@ -116,6 +116,8 @@ pub(crate) struct MaintenanceFiles {
     pub(crate) publish_codec: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) pole: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) angular_centroids: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) clear_tombstones: Vec<i64>,
 }
@@ -208,7 +210,8 @@ impl PendingPublication {
                     && !self.maintenance.codec_stats
                     && !self.maintenance.threshold
                     && !self.maintenance.publish_codec
-                    && !self.maintenance.pole),
+                    && !self.maintenance.pole
+                    && !self.maintenance.angular_centroids),
             "Maintenance publication requires index metadata"
         );
         ensure!(
@@ -376,6 +379,14 @@ impl PendingPublication {
                 )?;
                 files.push(super::pole::POLE_FILE.to_owned());
             }
+            if self.maintenance.angular_centroids {
+                check_npy(
+                    "centroids_angular.npy",
+                    &floats,
+                    &[self.centroids, i64::try_from(meta.dim)?],
+                )?;
+                files.push("centroids_angular.npy".to_owned());
+            }
             files.push("metadata.json".to_owned());
         }
         Ok(files)
@@ -440,6 +451,8 @@ mod tests {
             dim: 8,
             created_at: String::new(),
             doc_mean_norm: None,
+            angular_kmeans: false,
+            polar_prune: None,
         };
         metadata.save(root)?;
         array(root, POSTINGS[0], Dtype::I64, &[1], &pid.to_le_bytes())?;
