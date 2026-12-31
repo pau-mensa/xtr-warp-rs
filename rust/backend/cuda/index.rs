@@ -416,7 +416,7 @@ mod tests {
             created_at: String::new(),
             doc_mean_norm: 0.0,
             angular_kmeans: false,
-            polar_prune: false,
+            prune_beta: 0.0,
             cap_codec: None,
         };
         metadata.save(path)?;

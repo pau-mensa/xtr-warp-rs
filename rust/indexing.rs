@@ -28,10 +28,13 @@ use crate::storage::{
     posting_publish::{new_stage, read_guard, stage_file, IndexWriter, MaintenanceFiles},
     sync_dir, sync_file,
 };
-use anisotropy::prune_document_tokens;
+use anisotropy::{
+    epsilon_cover_threshold, prune_document_tokens, validate_prune_beta, TokenPruneConfig,
+};
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use half::f16;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -55,7 +58,7 @@ pub struct FrozenBuildOptions {
     pub indexing_chunk_size: usize,
     pub compression_batch_size: usize,
     pub partition_bytes: usize,
-    pub polar_prune: bool,
+    pub prune_beta: f32,
 }
 
 impl Default for FrozenBuildOptions {
@@ -65,7 +68,7 @@ impl Default for FrozenBuildOptions {
             indexing_chunk_size: 256,
             compression_batch_size: 32_768,
             partition_bytes: DEFAULT_PARTITION_BYTES,
-            polar_prune: false,
+            prune_beta: 0.0,
         }
     }
 }
@@ -192,7 +195,7 @@ struct BuildInputs {
     indexing_chunk_size: usize,
     compression_batch_size: usize,
     #[serde(default)]
-    polar_prune: bool,
+    prune_beta_bits: u32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -230,7 +233,7 @@ impl BuildInputs {
             },
             indexing_chunk_size: options.indexing_chunk_size,
             compression_batch_size: options.compression_batch_size,
-            polar_prune: options.polar_prune,
+            prune_beta_bits: validate_prune_beta(options.prune_beta)?.to_bits(),
         })
     }
 }
@@ -334,6 +337,7 @@ fn build(
         options.partition_bytes > 0,
         "Partition byte budget must be positive"
     );
+    let prune_beta = validate_prune_beta(options.prune_beta)?;
     match options.device {
         BuildDevice::Cpu { num_threads } => {
             ensure!(num_threads > 0, "Assignment thread count must be positive")
@@ -456,20 +460,20 @@ fn build(
         completed += 1;
     }
     discard_chunk_markers(&checkpoint, completed..num_chunks)?;
-    let checkpoint_pole = if options.polar_prune && checkpoint.join(POLE_FILE).try_exists()? {
-        Some(load_pole(&checkpoint, codec.dim)?)
+    let checkpoint_pole = if prune_beta > 0.0 && checkpoint.join(POLE_FILE).try_exists()? {
+        load_pole(&checkpoint, codec.dim)?
     } else {
-        None
+        Vec::new()
     };
+    let prune_cfg = (prune_beta > 0.0).then(|| TokenPruneConfig {
+        pole_u1: &checkpoint_pole,
+        tau_sim: epsilon_cover_threshold(codec.doc_mean_norm, prune_beta),
+    });
     if completed < num_chunks {
         let mut encoder = Encoder::new(&codec, &checkpoint, options.device)?;
         for (chunk, blocks) in
             (completed..num_chunks).zip(source.chunk_ranges(chunk_size, doc_offset)?)
         {
-            let prune = options
-                .polar_prune
-                .then(|| checkpoint_pole.as_deref())
-                .flatten();
             let stats = write_chunk(
                 &checkpoint,
                 chunk,
@@ -482,7 +486,7 @@ fn build(
                     row_offset,
                     passage_ids: None,
                     norms: None,
-                    polar_prune: prune,
+                    token_prune: prune_cfg,
                 },
             )?;
             let chunk_unpruned = stats.unpruned_embeddings.unwrap_or(stats.num_embeddings);
@@ -580,7 +584,7 @@ fn build(
         created_at: plan.created_at,
         doc_mean_norm,
         angular_kmeans: codec.angular_kmeans,
-        polar_prune: options.polar_prune,
+        prune_beta,
         cap_codec: codec.cap_codec,
     };
     prepared.publish(
@@ -605,6 +609,7 @@ fn prepare_checkpoint(
     device: BuildDevice,
 ) -> Result<TempDir> {
     let snapshot = new_stage(index_path)?;
+    let need_pole = f32::from_bits(inputs.prune_beta_bits) > 0.0;
     let codec = if let Some(training) = inputs.training {
         if let Some(options) = inputs.clustering {
             let trained = kmeans::train(source, options, device, training.seed)?;
@@ -614,9 +619,11 @@ fn prepare_checkpoint(
                 trained.centroids,
                 trained.angular_kmeans,
                 Some(&trained.pole_u1),
+                Some(trained.doc_mean_norm),
                 snapshot.path(),
                 training,
                 device,
+                need_pole,
             )?
         } else {
             let metadata = codec::train(
@@ -625,6 +632,7 @@ fn prepare_checkpoint(
                 snapshot.path(),
                 training,
                 device,
+                need_pole,
             )?;
             ensure!(
                 inputs.centroid_source.as_ref()
@@ -696,7 +704,7 @@ struct ChunkOutput<'a> {
     row_offset: usize,
     passage_ids: Option<&'a [i64]>,
     norms: Option<&'a mut dyn Write>,
-    polar_prune: Option<&'a [f32]>,
+    token_prune: Option<TokenPruneConfig<'a>>,
 }
 
 #[cfg(test)]
@@ -707,7 +715,7 @@ impl ChunkOutput<'_> {
             row_offset,
             passage_ids: None,
             norms: None,
-            polar_prune: None,
+            token_prune: None,
         }
     }
 }
@@ -761,33 +769,70 @@ fn write_chunk(
     let has_cap = codec.cap_codec.is_some();
     let cap_path = has_cap.then(|| stage.join(cap_scales_chunk_file(chunk)));
     let mut embedding_sum = vec![0.0f64; codec.dim];
-    let (rows, unpruned_opt) = if let Some(pole_u1) = output.polar_prune {
-        // Polar-Core Document Token Pruning: prune per document within this chunk
-        // before writing final headers and encoding residuals.
+    let (rows, unpruned_opt) = if let Some(prune_cfg) = output.token_prune {
+        // Anisotropy-scaled intra-document epsilon-cover token pruning:
+        // process each block in bounded doc-aligned batches using rayon.
+        const PRUNE_BATCH_ROWS: usize = 131_072;
         let mut pruned_doclens = Vec::with_capacity(documents);
         let mut kept_values: Vec<f16> = Vec::new();
         for block in blocks {
             let dtype = block.dtype();
+            let mut doc_idx = 0usize;
             let mut block_row = 0usize;
-            for &len_i64 in &block.doclens {
-                let len = usize::try_from(len_i64)?;
-                if len == 0 {
-                    pruned_doclens.push(0i64);
+            while doc_idx < block.doclens.len() {
+                let mut batch_docs: Vec<(usize, usize)> = Vec::new();
+                let mut batch_rows = 0usize;
+                while doc_idx < block.doclens.len() {
+                    let len = usize::try_from(block.doclens[doc_idx])?;
+                    if !batch_docs.is_empty() && batch_rows.saturating_add(len) > PRUNE_BATCH_ROWS {
+                        break;
+                    }
+                    batch_docs.push((batch_rows, len));
+                    batch_rows += len;
+                    doc_idx += 1;
+                }
+                if batch_rows == 0 {
+                    pruned_doclens.extend(std::iter::repeat_n(0i64, batch_docs.len()));
                     continue;
                 }
-                let raw = block.read_rows(block_row, len)?;
-                block_row += len;
+                let raw = block.read_rows(block_row, batch_rows)?;
+                block_row += batch_rows;
                 accumulate_f64_sum(dtype, &raw, codec.dim, &mut embedding_sum);
-                let doc_f32 = decode_f32(dtype, &raw);
-                if let Some(kept) = prune_document_tokens(&doc_f32, codec.dim, pole_u1) {
-                    pruned_doclens.push(i64::try_from(kept.len())?);
-                    for j in kept {
-                        let slice = &doc_f32[j * codec.dim..(j + 1) * codec.dim];
-                        kept_values.extend(slice.iter().map(|&v| f16::from_f32(v)));
+                let batch_f32 = decode_f32(dtype, &raw);
+                let pruned: Vec<Option<Vec<usize>>> = batch_docs
+                    .par_iter()
+                    .map(|&(start, len)| {
+                        if len == 0 {
+                            None
+                        } else {
+                            let doc_slice =
+                                &batch_f32[start * codec.dim..(start + len) * codec.dim];
+                            prune_document_tokens(doc_slice, codec.dim, prune_cfg)
+                        }
+                    })
+                    .collect();
+                for (&(start, len), kept_opt) in batch_docs.iter().zip(pruned) {
+                    if len == 0 {
+                        pruned_doclens.push(0i64);
+                    } else if let Some(kept) = kept_opt {
+                        pruned_doclens.push(i64::try_from(kept.len())?);
+                        for j in kept {
+                            let row_start = (start + j) * codec.dim;
+                            kept_values.extend(
+                                batch_f32[row_start..row_start + codec.dim]
+                                    .iter()
+                                    .map(|&v| f16::from_f32(v)),
+                            );
+                        }
+                    } else {
+                        pruned_doclens.push(i64::try_from(len)?);
+                        let doc_start = start * codec.dim;
+                        kept_values.extend(
+                            batch_f32[doc_start..doc_start + len * codec.dim]
+                                .iter()
+                                .map(|&v| f16::from_f32(v)),
+                        );
                     }
-                } else {
-                    pruned_doclens.push(len_i64);
-                    kept_values.extend(doc_f32.into_iter().map(f16::from_f32));
                 }
             }
         }
@@ -1008,7 +1053,7 @@ mod tests {
             created_at: String::new(),
             doc_mean_norm: 0.0,
             angular_kmeans: false,
-            polar_prune: false,
+            prune_beta: 0.0,
             cap_codec: None,
         };
         metadata.save(&codec)?;

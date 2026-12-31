@@ -48,6 +48,7 @@ pub(super) fn train(
     snapshot: &Path,
     options: CodecTrainingOptions,
     device: BuildDevice,
+    need_pole: bool,
 ) -> Result<IndexMetadata> {
     let header = NpyHeader::open(centroids_path)?;
     let [count, width] = header.shape[..] else {
@@ -62,20 +63,25 @@ pub(super) fn train(
         read_floats(centroids_path, &[count, width])?,
         false,
         None,
+        None,
         snapshot,
         options,
         device,
+        need_pole,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fit(
     source: &NpyEmbeddingSource,
     centroids: Vec<f32>,
     angular_kmeans: bool,
     pole_u1: Option<&[f32]>,
+    doc_mean_norm: Option<f32>,
     snapshot: &Path,
     options: CodecTrainingOptions,
     device: BuildDevice,
+    need_pole: bool,
 ) -> Result<IndexMetadata> {
     let dim = usize::try_from(source.dim())?;
     packed_width(dim, options.nbits)?;
@@ -92,22 +98,27 @@ pub(super) fn fit(
     let heldout = heldout_embeddings(source, options.codec_sample_max_tokens, options.seed)?;
     let use_cap = uses_cap_codec(options.nbits);
     let derived_pole;
-    let effective_pole: Option<&[f32]> = if let Some(p) = pole_u1 {
-        Some(p)
-    } else if use_cap {
-        let mut sum = vec![0.0f64; dim];
-        let rows = heldout.len() / dim;
-        for row in heldout.chunks_exact(dim) {
-            for (acc, &v) in sum.iter_mut().zip(row) {
-                *acc += f64::from(v.to_f32());
+    let (effective_pole, effective_mean_norm): (Option<&[f32]>, f32) =
+        if let (Some(p), Some(mu)) = (pole_u1, doc_mean_norm) {
+            (Some(p), mu)
+        } else if use_cap || need_pole || doc_mean_norm.is_none() {
+            let mut sum = vec![0.0f64; dim];
+            let rows = heldout.len() / dim;
+            for row in heldout.chunks_exact(dim) {
+                for (acc, &v) in sum.iter_mut().zip(row) {
+                    *acc += f64::from(v.to_f32());
+                }
             }
-        }
-        let (p, _) = pole_from_sum(&sum, rows);
-        derived_pole = p;
-        Some(derived_pole.as_slice())
-    } else {
-        None
-    };
+            let (p, mu) = pole_from_sum(&sum, rows);
+            derived_pole = p;
+            let p_ref = pole_u1.unwrap_or(derived_pole.as_slice());
+            if need_pole && !snapshot.join(POLE_FILE).try_exists()? {
+                write_pole(snapshot, p_ref)?;
+            }
+            (Some(p_ref), doc_mean_norm.unwrap_or(mu))
+        } else {
+            (pole_u1, doc_mean_norm.unwrap_or(0.0))
+        };
 
     let (buckets, average, threshold, cap_codec) = if use_cap {
         let pole = effective_pole.context("CapCodec requires a corpus pole")?;
@@ -172,9 +183,9 @@ pub(super) fn fit(
         num_centroids: count,
         dim,
         created_at: String::new(),
-        doc_mean_norm: 0.0,
+        doc_mean_norm: effective_mean_norm,
         angular_kmeans,
-        polar_prune: false,
+        prune_beta: 0.0,
         cap_codec,
     })
 }

@@ -176,7 +176,7 @@ pub(super) fn build_from_centroids(
     kmeans_data_chunk_size=32768, kmeans_centroid_chunk_size=8192,
     codec_sample_max_tokens=1000000, num_threads=1, indexing_chunk_size=256,
     compression_batch_size=32768, resume=false, cuda_kmeans=false,
-    polar_prune=false))]
+    prune_beta=0.0))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_index(
     py: Python<'_>,
@@ -198,13 +198,15 @@ pub(super) fn build_index(
     compression_batch_size: usize,
     resume: bool,
     cuda_kmeans: bool,
-    polar_prune: bool,
+    prune_beta: f32,
 ) -> PyResult<()> {
+    let prune_beta = indexing::anisotropy::validate_prune_beta(prune_beta)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let options = FrozenBuildOptions {
         device: build_device(device, num_threads)?,
         indexing_chunk_size,
         compression_batch_size,
-        polar_prune,
+        prune_beta,
         ..FrozenBuildOptions::default()
     };
     let training = CodecTrainingOptions {

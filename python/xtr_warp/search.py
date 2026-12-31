@@ -103,7 +103,7 @@ class XTRWarp:
         codec_sample_max_tokens: int = 1_000_000,
         resume: bool = False,
         *,
-        polar_prune: bool = False,
+        prune_beta: float = 0.0,
     ) -> "XTRWarp":
         """Train a codebook and encode a NumPy, DLPack, or NPY input.
 
@@ -111,10 +111,29 @@ class XTRWarp:
         token rows in a two-dimensional array with a matching doclens sidecar.
         ``device`` selects the clustering backend. The legacy
         ``use_triton_kmeans`` argument is accepted for compatibility.
+
+        ``prune_beta`` enables anisotropy-scaled intra-document epsilon-cover
+        token pruning when ``0.0 < prune_beta < 1.0`` (default ``0.0``,
+        disabled). Tokens are scanned in ascending order of pole alignment
+        ``v . u_1`` and dropped iff covered by an already-kept token within
+        cosine ``1 - prune_beta * (1 - ||mu_D||^2)``. Higher values drop more
+        redundant tokens for smaller disk/VRAM and higher throughput at a
+        gradual quality trade-off (typical starting range: ``0.05``-``0.08``).
         """
         device = _device_name(device)
         if nbits not in {1, 2, 4}:
             raise ValueError(f"nbits must be 1, 2, or 4, got {nbits!r}")
+        if isinstance(prune_beta, bool):
+            raise ValueError(
+                f"prune_beta must be a float in [0.0, 1.0), got bool {prune_beta!r}"
+            )
+        prune_beta_f = float(prune_beta)
+        if not np.isfinite(prune_beta_f) or not (0.0 <= prune_beta_f < 1.0):
+            raise ValueError(
+                f"prune_beta must be finite and in [0.0, 1.0), got {prune_beta!r}"
+            )
+        if prune_beta_f == 0.0:
+            prune_beta_f = 0.0
         source_signature = self._build_source_signature(
             embeddings_source, resume=resume
         )
@@ -141,7 +160,7 @@ class XTRWarp:
             indexing_chunk_size=indexing_chunk_size,
             compression_batch_size=compression_batch_size,
             cuda_kmeans=bool(use_triton_kmeans and device.startswith("cuda")),
-            polar_prune=bool(polar_prune),
+            prune_beta=prune_beta_f,
         )
         with embedding_path(embeddings_source, indexing_chunk_size) as source:
             if source is None:
