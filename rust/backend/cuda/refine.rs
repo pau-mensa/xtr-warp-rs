@@ -14,8 +14,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 const LANES: u32 = 256;
+const REFINE_LANES: u32 = 128;
 const TILE: u32 = 256;
-const CANDS_PER_BLOCK: u32 = 8;
+const CANDS_PER_BLOCK: u32 = 4;
 const INV_NORM_BATCH: usize = 65_536;
 
 pub(super) struct RefineKernels {
@@ -30,6 +31,7 @@ pub(super) struct RefineKernels {
     refine_4bit_d96: Function,
     refine_4bit_d128: Function,
     refine_4bit_generic: Function,
+    epilogue_fused: Function,
     #[cfg(feature = "native-python")]
     combine_maxima: Function,
     reduce_maxima: Function,
@@ -52,6 +54,7 @@ impl RefineKernels {
             refine_4bit_d96: module.load_function("xtr_refine_4bit_d96")?,
             refine_4bit_d128: module.load_function("xtr_refine_4bit_d128")?,
             refine_4bit_generic: module.load_function("xtr_refine_4bit_generic")?,
+            epilogue_fused: module.load_function("xtr_refine_epilogue_fused")?,
             #[cfg(feature = "native-python")]
             combine_maxima: module.load_function("xtr_combine_refine_maxima")?,
             reduce_maxima: module.load_function("xtr_reduce_refine_maxima")?,
@@ -61,17 +64,17 @@ impl RefineKernels {
         })
     }
 
-    fn refine_kernel(&self, nbits: u8, dim: usize) -> Result<&Function> {
+    fn refine_kernel(&self, nbits: u8, dim: usize) -> Result<(&Function, usize)> {
         match (nbits, dim) {
-            (1, 96) => Ok(&self.refine_1bit_nib_d96),
-            (1, 128) => Ok(&self.refine_1bit_nib_d128),
-            (1, _) => Ok(&self.refine_4bit_generic),
-            (2, 96) => Ok(&self.refine_2bit_d96),
-            (2, 128) => Ok(&self.refine_2bit_d128),
-            (2, _) => Ok(&self.refine_2bit_generic),
-            (4, 96) => Ok(&self.refine_4bit_d96),
-            (4, 128) => Ok(&self.refine_4bit_d128),
-            (4, _) => Ok(&self.refine_4bit_generic),
+            (1, 96) => Ok((&self.refine_1bit_nib_d96, 8)),
+            (1, 128) => Ok((&self.refine_1bit_nib_d128, 8)),
+            (1, _) => Ok((&self.refine_4bit_generic, 1)),
+            (2, 96) => Ok((&self.refine_2bit_d96, 8)),
+            (2, 128) => Ok((&self.refine_2bit_d128, 8)),
+            (2, _) => Ok((&self.refine_2bit_generic, 1)),
+            (4, 96) => Ok((&self.refine_4bit_d96, 4)),
+            (4, 128) => Ok((&self.refine_4bit_d128, 4)),
+            (4, _) => Ok((&self.refine_4bit_generic, 1)),
             _ => anyhow::bail!("Unsupported residual width {nbits} for CUDA refinement"),
         }
     }
@@ -319,7 +322,7 @@ fn sample_device_inv_norms(
     Ok(dev_sample.to_host_vec(stream)?)
 }
 
-/// Scratch buffers for Stage-2 packed refinement of one query at a time.
+/// Scratch buffers for Stage-2 packed refinement (batched or single-query).
 pub(super) struct RefineWorkspace {
     pub(super) candidate_slots: DeviceBuffer<u32>,
     pub(super) token_maxima: DeviceBuffer<f32>,
@@ -338,6 +341,7 @@ impl RefineWorkspace {
         refine_depth: usize,
         k: usize,
         maxima_tokens: usize,
+        batch: usize,
         tiled: bool,
     ) -> Result<Self> {
         let depth = u32::try_from(refine_depth)?;
@@ -347,13 +351,16 @@ impl RefineWorkspace {
             width: keep.min(TILE),
         };
         let [first, second] = runs.capacity(keep, 1)?;
-        let maxima_len = refine_depth
+        let slots_len = refine_depth
+            .checked_mul(batch)
+            .context("Refine slots buffer overflow")?;
+        let maxima_len = slots_len
             .checked_mul(maxima_tokens)
             .context("Refine maxima buffer overflow")?;
         // SAFETY: every element is initialized by the Stage-2 kernels before readback.
         unsafe {
             Ok(Self {
-                candidate_slots: DeviceBuffer::uninitialized_async(stream, refine_depth)?,
+                candidate_slots: DeviceBuffer::uninitialized_async(stream, slots_len)?,
                 token_maxima: DeviceBuffer::uninitialized_async(stream, maxima_len)?,
                 keys_in: DeviceBuffer::uninitialized_async(stream, refine_depth)?,
                 sort_first: DeviceBuffer::uninitialized_async(stream, first)?,
@@ -378,6 +385,7 @@ impl RefineWorkspace {
         refine_depth: usize,
         k: usize,
         maxima_tokens: usize,
+        batch: usize,
         tiled: bool,
     ) -> Result<usize> {
         let depth = u32::try_from(refine_depth)?;
@@ -387,9 +395,10 @@ impl RefineWorkspace {
             width: keep.min(TILE),
         };
         let [first, second] = runs.capacity(keep, 1)?;
-        let mut bytes = refine_depth
+        let slots_len = refine_depth.saturating_mul(batch);
+        let mut bytes = slots_len
             .saturating_mul(4)
-            .saturating_add(refine_depth.saturating_mul(maxima_tokens).saturating_mul(4))
+            .saturating_add(slots_len.saturating_mul(maxima_tokens).saturating_mul(4))
             .saturating_add(refine_depth.saturating_mul(8))
             .saturating_add(first.saturating_add(second).saturating_mul(8));
         if tiled {
@@ -443,18 +452,18 @@ impl RefineWorkspace {
 }
 
 impl CudaIndex {
-    pub(super) fn select_refine_slots(
+    pub(super) fn select_refine_slots_ptr(
         &self,
         ranked: &DeviceBuffer<i64>,
         deleted: &DeviceBuffer<i64>,
-        out_slots: &DeviceBuffer<u32>,
+        out_slots_ptr: u64,
         stage1_candidates: u32,
         refine_depth: u32,
     ) -> Result<()> {
         let mut ranked_ptr = ranked.cu_deviceptr();
         let mut ids_ptr = self.documents.pointer();
         let mut deleted_ptr = deleted.cu_deviceptr();
-        let mut out_ptr = out_slots.cu_deviceptr();
+        let mut out_ptr = out_slots_ptr;
         let mut stage1 = stage1_candidates;
         let mut deleted_count = deleted.len() as u64;
         let mut depth = refine_depth;
@@ -481,6 +490,23 @@ impl CudaIndex {
         .context("Selecting live Stage-2 candidate slots")
     }
 
+    pub(super) fn select_refine_slots(
+        &self,
+        ranked: &DeviceBuffer<i64>,
+        deleted: &DeviceBuffer<i64>,
+        out_slots: &DeviceBuffer<u32>,
+        stage1_candidates: u32,
+        refine_depth: u32,
+    ) -> Result<()> {
+        self.select_refine_slots_ptr(
+            ranked,
+            deleted,
+            out_slots.cu_deviceptr(),
+            stage1_candidates,
+            refine_depth,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_refine_maxima(
         &self,
@@ -493,15 +519,33 @@ impl CudaIndex {
         token_maxima_ptr: u64,
         tokens: usize,
         refine_depth: usize,
+        num_queries: usize,
     ) -> Result<()> {
-        if tokens == 0 || refine_depth == 0 {
+        if tokens == 0 || refine_depth == 0 || num_queries == 0 {
             return Ok(());
         }
-        let function = self
+        let (function, max_token_tile) = self
             .runtime
             .refine
             .refine_kernel(self.metadata.nbits, self.metadata.dim)?;
         let packed_dim = self.metadata.dim / (8 / usize::from(self.metadata.nbits));
+        let grid_y = u32::try_from(refine_depth)?.div_ceil(CANDS_PER_BLOCK);
+        // For tiny single-query launches where tiling would under-fill SMs,
+        // dispatch 1 token per block so all SMs run in parallel; otherwise tile
+        // across `max_token_tile` tokens to cut residual DRAM reads 4x-8x.
+        let (token_tile, fourth_u32) = if max_token_tile > 1 {
+            let single_blocks = num_queries
+                .saturating_mul(tokens)
+                .saturating_mul(grid_y as usize);
+            let step = if num_queries == 1 && single_blocks <= self.runtime.sm_count as usize * 2 {
+                1usize
+            } else {
+                max_token_tile
+            };
+            (step, u32::try_from(step)?)
+        } else {
+            (1usize, u32::try_from(packed_dim)?)
+        };
         let (
             cap_scales_ptr,
             centroid_alphas_ptr,
@@ -546,7 +590,7 @@ impl CudaIndex {
             u32::try_from(tokens)?,
             u32::try_from(refine_depth)?,
             u32::try_from(self.metadata.num_centroids)?,
-            u32::try_from(packed_dim)?,
+            fourth_u32,
         ];
         let mut args = ptrs
             .iter_mut()
@@ -559,14 +603,14 @@ impl CudaIndex {
                 arg(&mut alpha_step),
             ])
             .collect::<Vec<_>>();
-        let grid_x = u32::try_from(tokens)?;
-        let grid_y = u32::try_from(refine_depth)?.div_ceil(CANDS_PER_BLOCK);
+        let grid_x = u32::try_from(tokens.div_ceil(token_tile))?;
+        let grid_z = u32::try_from(num_queries)?;
         // SAFETY: all buffers belong to this snapshot/stream and satisfy kernel bounds.
         unsafe {
             launch_kernel_on_stream(
                 function,
-                (grid_x, grid_y, 1),
-                (LANES, 1, 1),
+                (grid_x, grid_y, grid_z),
+                (REFINE_LANES, 1, 1),
                 0,
                 &self.runtime.compute_stream,
                 &mut args,
@@ -576,28 +620,19 @@ impl CudaIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn refine_query_from_batch(
+    pub(super) fn refine_batch(
         &self,
         map: &CudaPostingMap,
         refine_ws: &RefineWorkspace,
-        ranked: &DeviceBuffer<i64>,
-        deleted: &DeviceBuffer<i64>,
-        stage1_candidates: u32,
         dense_ptr: u64,
         lut_ptr: u64,
         query_alphas_ptr: u64,
         mask_ptr: u64,
         tokens: usize,
-        output_ptr: u64,
+        num_queries: usize,
+        output: &DeviceBuffer<i64>,
     ) -> Result<()> {
         let depth = refine_ws.refine_depth;
-        self.select_refine_slots(
-            ranked,
-            deleted,
-            &refine_ws.candidate_slots,
-            stage1_candidates,
-            depth,
-        )?;
         self.launch_refine_maxima(
             map,
             dense_ptr,
@@ -608,41 +643,83 @@ impl CudaIndex {
             refine_ws.token_maxima.cu_deviceptr(),
             tokens,
             depth as usize,
+            num_queries,
         )?;
-        let mut maxima_ptr = refine_ws.token_maxima.cu_deviceptr();
-        let mut mask = mask_ptr;
-        let mut slots_ptr = refine_ws.candidate_slots.cu_deviceptr();
-        let mut keys_ptr = refine_ws.keys_in.cu_deviceptr();
-        let mut depth_u32 = depth;
-        let mut tokens_u32 = u32::try_from(tokens)?;
-        let mut args = [
-            arg(&mut maxima_ptr),
-            arg(&mut mask),
-            arg(&mut slots_ptr),
-            arg(&mut keys_ptr),
-            arg(&mut depth_u32),
-            arg(&mut tokens_u32),
-        ];
-        // SAFETY: token_maxima and candidate_slots were initialized on this stream.
-        unsafe {
-            launch_1d(
-                &self.runtime,
-                &self.runtime.refine.reduce_maxima,
-                depth as usize,
-                &mut args,
-            )?;
-        }
-        let sorted = refine_ws.sort_keys(&self.runtime)?;
-        // SAFETY: deleted docs were already filtered by xtr_select_refine_slots.
-        unsafe {
-            self.runtime.write_ranked_results(
-                sorted,
-                self.documents.pointer(),
-                None,
-                output_ptr,
-                refine_ws.k,
-                refine_ws.k,
-            )
+        if depth <= TILE {
+            let mut maxima_ptr = refine_ws.token_maxima.cu_deviceptr();
+            let mut mask = mask_ptr;
+            let mut slots_ptr = refine_ws.candidate_slots.cu_deviceptr();
+            let mut ids_ptr = self.documents.pointer();
+            let mut out_ptr = output.cu_deviceptr();
+            let mut depth_u32 = depth;
+            let mut tokens_u32 = u32::try_from(tokens)?;
+            let mut k_u32 = refine_ws.k;
+            let mut args = [
+                arg(&mut maxima_ptr),
+                arg(&mut mask),
+                arg(&mut slots_ptr),
+                arg(&mut ids_ptr),
+                arg(&mut out_ptr),
+                arg(&mut depth_u32),
+                arg(&mut tokens_u32),
+                arg(&mut k_u32),
+            ];
+            // SAFETY: candidate_slots and token_maxima cover all num_queries on this stream.
+            unsafe {
+                launch_kernel_on_stream(
+                    &self.runtime.refine.epilogue_fused,
+                    (u32::try_from(num_queries)?, 1, 1),
+                    (TILE, 1, 1),
+                    0,
+                    &self.runtime.compute_stream,
+                    &mut args,
+                )
+            }
+            .context("Running fused Stage-2 refinement epilogue")
+        } else {
+            let depth_usize = depth as usize;
+            let k_usize = refine_ws.k as usize;
+            for q in 0..num_queries {
+                let mut maxima_ptr = refine_ws.token_maxima.cu_deviceptr()
+                    + (q * tokens * depth_usize * size_of::<f32>()) as u64;
+                let mut mask = mask_ptr + (q * tokens) as u64;
+                let mut slots_ptr = refine_ws.candidate_slots.cu_deviceptr()
+                    + (q * depth_usize * size_of::<u32>()) as u64;
+                let mut keys_ptr = refine_ws.keys_in.cu_deviceptr();
+                let mut depth_u32 = depth;
+                let mut tokens_u32 = u32::try_from(tokens)?;
+                let mut args = [
+                    arg(&mut maxima_ptr),
+                    arg(&mut mask),
+                    arg(&mut slots_ptr),
+                    arg(&mut keys_ptr),
+                    arg(&mut depth_u32),
+                    arg(&mut tokens_u32),
+                ];
+                // SAFETY: token_maxima and candidate_slots were initialized on this stream.
+                unsafe {
+                    launch_1d(
+                        &self.runtime,
+                        &self.runtime.refine.reduce_maxima,
+                        depth_usize,
+                        &mut args,
+                    )?;
+                }
+                let sorted = refine_ws.sort_keys(&self.runtime)?;
+                let result = output.slice(q * k_usize * 2..(q + 1) * k_usize * 2)?;
+                // SAFETY: tombstones were already filtered when populating candidate_slots.
+                unsafe {
+                    self.runtime.write_ranked_results(
+                        sorted,
+                        self.documents.pointer(),
+                        None,
+                        result.cu_deviceptr(),
+                        refine_ws.k,
+                        refine_ws.k,
+                    )?;
+                }
+            }
+            Ok(())
         }
     }
 
@@ -724,6 +801,7 @@ impl CudaIndex {
                 refine_ws.token_maxima.cu_deviceptr(),
                 count,
                 depth as usize,
+                1,
             )?;
             let mut maxima_ptr = refine_ws.token_maxima.cu_deviceptr();
             let mut mask_ptr = token_ws.ranges.selection.mask.cu_deviceptr();
@@ -854,6 +932,7 @@ impl CudaIndex {
             maxima.cu_deviceptr(),
             tokens,
             num_cands,
+            1,
         )?;
         Ok((maxima, mask))
     }

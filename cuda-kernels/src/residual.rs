@@ -106,7 +106,7 @@ unsafe fn byte_score_4bit(lut: *const f32, byte: u8, i: usize) -> f32 {
 }
 
 #[inline(always)]
-unsafe fn byte_score<const NBITS: u8>(lut: *const f32, byte: u8, i: usize) -> f32 {
+pub(crate) unsafe fn byte_score<const NBITS: u8>(lut: *const f32, byte: u8, i: usize) -> f32 {
     if NBITS == 1 {
         unsafe { byte_score_1bit(lut, byte, i) }
     } else if NBITS == 2 {
@@ -559,19 +559,41 @@ macro_rules! scatter_kernel {
                 (unsafe { *tile_ends.add(first - 1) }) as u64
             };
             let end_tile = (unsafe { *tile_ends.add(end - 1) }) as u64;
-            let mut tile = start_tile + thread::blockIdx_x() as u64;
+            let total_tiles = end_tile - start_tile;
+            if total_tiles == 0 {
+                return;
+            }
+            let grid = thread::gridDim_x() as u64;
+            let bid = thread::blockIdx_x() as u64;
+            let chunk = (total_tiles + grid - 1) / grid;
+            let mut tile = start_tile + bid * chunk;
+            let tile_stop = (tile + chunk).min(end_tile);
+            if tile >= tile_stop {
+                return;
+            }
             let dim = packed_width as usize;
             let lut_len = dim * $lut_per_byte;
             let lane = thread::threadIdx_x() as usize;
             let is_cap = !cap_scales.is_null();
-            while tile < end_tile {
-                let cell = unsafe { cell_for_tile(tile_ends, first, end, tile) };
-                let begin = if cell == 0 {
-                    0
-                } else {
-                    (unsafe { *tile_ends.add(cell - 1) }) as u64
-                };
-                let offset = (tile - begin) * 256 + lane as u64;
+            let mut cell = unsafe { cell_for_tile(tile_ends, first, end, tile) };
+            let mut cell_begin_tile = if cell == 0 {
+                0
+            } else {
+                (unsafe { *tile_ends.add(cell - 1) }) as u64
+            };
+            let mut cell_end_tile = (unsafe { *tile_ends.add(cell) }) as u64;
+            let mut prev_token = usize::MAX;
+            while tile < tile_stop {
+                if tile >= cell_end_tile {
+                    cell = unsafe { cell_for_tile(tile_ends, cell + 1, end, tile) };
+                    cell_begin_tile = if cell == 0 {
+                        0
+                    } else {
+                        (unsafe { *tile_ends.add(cell - 1) }) as u64
+                    };
+                    cell_end_tile = (unsafe { *tile_ends.add(cell) }) as u64;
+                }
+                let offset = (tile - cell_begin_tile) * 256 + lane as u64;
                 let token = if adaptive {
                     (unsafe { *cell_tokens.add(cell) } - token_base) as usize
                 } else {
@@ -580,7 +602,13 @@ macro_rules! scatter_kernel {
                 let lut = if $shared_len != 0 {
                     static mut LUT: SharedArray<f32, $shared_len> = SharedArray::UNINIT;
                     let shared = unsafe { SharedArray::as_raw_mut_ptr(&raw mut LUT) };
-                    unsafe { stage_lut(luts, shared, token as u32, lut_len) };
+                    if token != prev_token {
+                        if prev_token != usize::MAX {
+                            thread::sync_threads();
+                        }
+                        unsafe { stage_lut(luts, shared, token as u32, lut_len) };
+                        prev_token = token;
+                    }
                     shared.cast_const()
                 } else {
                     unsafe { luts.add(token * lut_len) }
@@ -619,10 +647,7 @@ macro_rules! scatter_kernel {
                         }
                     }
                 }
-                if $shared_len != 0 {
-                    thread::sync_threads();
-                }
-                tile += thread::gridDim_x() as u64;
+                tile += 1;
             }
         }
     };

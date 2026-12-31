@@ -10,9 +10,11 @@ use cuda_core::{
     launch_kernel_on_stream, CudaContext, CudaStream, DeviceBuffer, Function, IntoResult, Module,
 };
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const BLOCK_SIZE: u32 = 256;
+const FREE_BYTES_CACHE_TTL: Duration = Duration::from_millis(100);
 const PACKED_KERNELS: &[u8] = include_bytes!("artifacts/packed.ptx");
 
 /// Query the CUDA driver lazily, so CPU-only callers need no driver.
@@ -34,6 +36,28 @@ fn free_bytes(context: &CudaContext) -> Result<usize> {
     // SAFETY: the CUDA context is current and both size outputs are valid.
     unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) }.result()?;
     Ok(free)
+}
+
+fn query_sm_count(context: &CudaContext) -> u32 {
+    if context.bind_to_thread().is_err() {
+        return 64;
+    }
+    let mut dev: cuda_core::sys::CUdevice = 0;
+    let mut sms: i32 = 0;
+    // SAFETY: context is current; cuCtxGetDevice and cuDeviceGetAttribute write valid scalar outputs.
+    unsafe {
+        if cuda_core::sys::cuCtxGetDevice(&mut dev) == cuda_core::sys::cudaError_enum_CUDA_SUCCESS
+            && cuda_core::sys::cuDeviceGetAttribute(
+                &mut sms,
+                cuda_core::sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                dev,
+            ) == cuda_core::sys::cudaError_enum_CUDA_SUCCESS
+            && sms > 0
+        {
+            return sms as u32;
+        }
+    }
+    64
 }
 
 pub fn cuda_device_name(ordinal: usize) -> Result<String> {
@@ -58,6 +82,8 @@ pub(super) fn load_packed_module(ordinal: usize) -> Result<(Arc<CudaContext>, Ar
 /// their compiled module alive until the runtime and all work have completed.
 pub struct CudaRuntime {
     pub(super) context: Arc<CudaContext>,
+    pub(super) sm_count: u32,
+    free_bytes_cache: Mutex<Option<(Instant, usize)>>,
     pub(super) compute_stream: Arc<CudaStream>,
     pub(super) copy_stream: Arc<CudaStream>,
     decode_1bit: Function,
@@ -100,8 +126,11 @@ impl CudaRuntime {
         let maxsim = module.load_function("xtr_rerank_maxsim")?;
         let compute_stream = context.new_stream()?;
         let copy_stream = context.new_stream()?;
+        let sm_count = query_sm_count(&context);
         Ok(Self {
             context,
+            sm_count,
+            free_bytes_cache: Mutex::new(None),
             compute_stream,
             copy_stream,
             decode_1bit,
@@ -125,7 +154,24 @@ impl CudaRuntime {
     }
 
     pub(super) fn free_bytes(&self) -> Result<usize> {
-        free_bytes(&self.context)
+        let free = free_bytes(&self.context)?;
+        if let Ok(mut guard) = self.free_bytes_cache.lock() {
+            *guard = Some((Instant::now(), free));
+        }
+        Ok(free)
+    }
+
+    /// Return a briefly cached `cuMemGetInfo_v2` estimate to avoid the ~300us
+    /// driver ioctl on every low-latency search; OOM retry refreshes uncached.
+    pub(super) fn cached_free_bytes(&self) -> Result<usize> {
+        if let Ok(guard) = self.free_bytes_cache.lock() {
+            if let Some((at, free)) = *guard {
+                if at.elapsed() < FREE_BYTES_CACHE_TTL {
+                    return Ok(free);
+                }
+            }
+        }
+        self.free_bytes()
     }
 
     /// Borrow the native consumption stream handle for an interop producer.
