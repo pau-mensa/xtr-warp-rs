@@ -50,6 +50,7 @@ pub(super) struct WorkspaceBudget<'a> {
     probe_budget: ProbeBudget,
     dim: usize,
     lut_per_token: usize,
+    cap_per_token: usize,
     documents: u32,
     k: usize,
     refine_depth: usize,
@@ -88,12 +89,20 @@ impl<'a> WorkspaceBudget<'a> {
             effective_refine_depth(search.refine_candidates, k).min(documents as usize);
         let centroids = primary.metadata.num_centroids;
         let dim = primary.metadata.dim;
+        let cap_per_token = if primary.metadata.cap_codec.is_some() {
+            (dim + 1) * size_of::<f32>()
+        } else {
+            0
+        };
         Ok(Self {
             devices,
             selection,
             probe_budget,
             dim,
-            lut_per_token: dim * primary.weights.len() * size_of::<f32>(),
+            lut_per_token: primary
+                .lut_floats_per_token(primary.resolve_nibble_lut(search.nibble_lut))
+                * size_of::<f32>(),
+            cap_per_token,
             documents,
             k,
             refine_depth,
@@ -262,6 +271,7 @@ impl<'a> WorkspaceBudget<'a> {
         let token_scratch = [
             maxima,
             lut_tokens.saturating_mul(self.lut_per_token),
+            lut_tokens.saturating_mul(self.cap_per_token),
             selection_bytes,
             selection_batch.saturating_mul(16),
             self.filter_ids

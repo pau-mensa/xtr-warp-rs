@@ -107,6 +107,8 @@ class XTRWarp:
         polar_prune: bool = False,
         polar_alpha_thresh: float = 0.988,
         polar_max_drop_frac: float = 0.25,
+        codec: str = "auto",
+        residual_dim_scales: bool = False,
     ) -> "XTRWarp":
         """Train a codebook and encode a NumPy, DLPack, or NPY input.
 
@@ -120,6 +122,12 @@ class XTRWarp:
             raise ValueError(
                 f"angular_kmeans must be 'auto', 'always', or 'never', got {angular_kmeans!r}"
             )
+        if codec not in {"auto", "cap", "standard"}:
+            raise ValueError(
+                f"codec must be 'auto', 'cap', or 'standard', got {codec!r}"
+            )
+        if nbits not in {1, 2, 4}:
+            raise ValueError(f"nbits must be 1, 2, or 4, got {nbits!r}")
         if not math.isfinite(polar_alpha_thresh) or not (-1.0 <= polar_alpha_thresh <= 1.0):
             raise ValueError("polar_alpha_thresh must be finite and in [-1.0, 1.0]")
         if not math.isfinite(polar_max_drop_frac) or not (0.0 <= polar_max_drop_frac < 1.0):
@@ -154,6 +162,8 @@ class XTRWarp:
             polar_prune=bool(polar_prune),
             polar_alpha_thresh=float(polar_alpha_thresh),
             polar_max_drop_frac=float(polar_max_drop_frac),
+            codec=codec,
+            residual_dim_scales=bool(residual_dim_scales),
         )
         with embedding_path(embeddings_source, indexing_chunk_size) as source:
             if source is None:

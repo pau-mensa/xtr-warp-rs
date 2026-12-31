@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 pub(super) struct QueryKernels {
     mask: Function,
+    householder: Function,
     #[cfg(feature = "native-python")]
     pole_stats: Function,
     #[cfg(feature = "native-python")]
@@ -21,11 +22,52 @@ impl QueryKernels {
     pub(super) fn load(module: &Arc<Module>) -> Result<Self> {
         Ok(Self {
             mask: module.load_function("xtr_mask_query_tokens")?,
+            householder: module.load_function("xtr_householder_query")?,
             #[cfg(feature = "native-python")]
             pole_stats: module.load_function("xtr_query_pole_stats")?,
             #[cfg(feature = "native-python")]
             convert: module.load_function("xtr_convert_query")?,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn householder(
+        &self,
+        stream: &Arc<Stream>,
+        input_ptr: u64,
+        w: &DeviceBuffer<f32>,
+        out_tan: &DeviceBuffer<f32>,
+        out_alpha: &DeviceBuffer<f32>,
+        tokens: u32,
+        mut dim: u32,
+        mut sign: f32,
+    ) -> Result<()> {
+        if tokens == 0 {
+            return Ok(());
+        }
+        let mut src = input_ptr;
+        let mut w_ptr = w.cu_deviceptr();
+        let mut tan_ptr = out_tan.cu_deviceptr();
+        let mut alpha_ptr = out_alpha.cu_deviceptr();
+        let mut args = [
+            arg(&mut src),
+            arg(&mut w_ptr),
+            arg(&mut tan_ptr),
+            arg(&mut alpha_ptr),
+            arg(&mut dim),
+            arg(&mut sign),
+        ];
+        unsafe {
+            launch_kernel_on_stream(
+                &self.householder,
+                (tokens, 1, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )?
+        };
+        Ok(())
     }
 
     #[cfg(feature = "native-python")]

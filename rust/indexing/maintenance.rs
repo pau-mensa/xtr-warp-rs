@@ -4,6 +4,7 @@ use super::anisotropy::{project_tangent_rows_f32, ANGULAR_CENTROIDS_FILE};
 use super::codec::write_f32;
 use crate::backend::cpu::{codec_stats::nearest_rank_75, residual::decode_packed_bytes};
 use crate::storage::{
+    cap_codec::{cap_scales_chunk_file, load_dim_scales},
     chunk::{chunk_files, ChunkMetadata},
     compacted::CompactedLayout,
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
@@ -157,7 +158,7 @@ fn compact_with_progress(
     let writer = IndexWriter::lock(index_path)?;
     let mut metadata = IndexMetadata::load(index_path)?;
     ensure!(
-        matches!(metadata.nbits, 2 | 4),
+        matches!(metadata.nbits, 1 | 2 | 4),
         "Unsupported residual width"
     );
     let values_per_byte = 8 / usize::from(metadata.nbits);
@@ -166,6 +167,7 @@ fn compact_with_progress(
         "Invalid residual dimension"
     );
     let packed_dim = i64::try_from(metadata.dim / values_per_byte)?;
+    let has_cap = metadata.cap_codec.is_some();
     let deleted = load_tombstones(index_path)?;
     let stage = new_stage(index_path)?;
     let staged_path = stage.path().to_path_buf();
@@ -176,6 +178,7 @@ fn compact_with_progress(
         previous_chunks,
         &deleted,
         packed_dim,
+        has_cap,
     )?;
     let (pruned, angular_pruned) = prune_centroids(index_path, stage.path(), &metadata)?;
     if let Some(count) = pruned {
@@ -191,6 +194,7 @@ fn compact_with_progress(
             dim: metadata.dim,
             nbits: usize::from(metadata.nbits),
             partition_bytes: DEFAULT_PARTITION_BYTES,
+            cap_codec: has_cap,
         },
         &HashSet::new(),
         || on_chunk(metadata.num_chunks),
@@ -211,6 +215,7 @@ fn compact_with_progress(
             centroids: pruned.is_some(),
             angular_centroids: angular_pruned,
             codec_stats,
+            cap_scales: has_cap,
             clear_tombstones: deleted.into_iter().collect(),
             ..MaintenanceFiles::default()
         },
@@ -224,6 +229,7 @@ fn filter_chunks(
     num_chunks: usize,
     deleted: &HashSet<i64>,
     packed_dim: i64,
+    has_cap: bool,
 ) -> Result<usize> {
     let mut seen = HashSet::new();
     let mut removed = vec![Vec::new(); num_chunks];
@@ -295,6 +301,12 @@ fn filter_chunks(
         if kept_rows == row {
             stage_file(&input[0], &output[0])?;
             stage_file(&input[1], &output[1])?;
+            if has_cap {
+                stage_file(
+                    &root.join(cap_scales_chunk_file(old)),
+                    &stage.join(cap_scales_chunk_file(written)),
+                )?;
+            }
         } else {
             copy_ranges(&input[0], &output[0], &codes, &[rows], &keep)?;
             copy_ranges(
@@ -304,6 +316,16 @@ fn filter_chunks(
                 &[rows, usize::try_from(packed_dim)?],
                 &keep,
             )?;
+            if has_cap {
+                let cap_in = root.join(cap_scales_chunk_file(old));
+                let cap_out = stage.join(cap_scales_chunk_file(written));
+                let cap_header = NpyHeader::open(&cap_in)?;
+                ensure!(
+                    cap_header.dtype == Dtype::U8 && cap_header.shape == [row, 2],
+                    "Invalid cap_scales layout in chunk {old}"
+                );
+                copy_ranges(&cap_in, &cap_out, &cap_header, &[rows, 2], &keep)?;
+            }
         }
         if unfiltered {
             stage_file(&input[2], &output[2])?;
@@ -481,10 +503,17 @@ fn recalibrate(
         return Ok(false);
     }
     let weights = read_floats(&weights_path, &[1 << metadata.nbits])?;
-    let stats = match device {
-        super::BuildDevice::Cpu { .. } => cpu_recalibrate(stage, metadata, packed_dim, &weights)?,
+    let dim_scales = load_dim_scales(root, metadata.dim, metadata.residual_dim_scales)?;
+    let stats = match (device, dim_scales.as_deref()) {
+        (super::BuildDevice::Cpu { .. }, scales) => {
+            cpu_recalibrate(stage, metadata, packed_dim, &weights, scales)?
+        },
         #[cfg(feature = "cuda")]
-        super::BuildDevice::Cuda { ordinal } => {
+        (super::BuildDevice::Cuda { .. }, Some(scales)) => {
+            cpu_recalibrate(stage, metadata, packed_dim, &weights, Some(scales))?
+        },
+        #[cfg(feature = "cuda")]
+        (super::BuildDevice::Cuda { ordinal }, None) => {
             let mut stats = crate::backend::cuda::codec::PackedStatistics::new(
                 ordinal,
                 metadata.dim,
@@ -542,6 +571,7 @@ fn cpu_recalibrate(
     metadata: &IndexMetadata,
     packed_dim: i64,
     weights: &[f32],
+    dim_scales: Option<&[f32]>,
 ) -> Result<Option<(Vec<f32>, f32)>> {
     let mut norms = Vec::new();
     let mut absolute_sums = vec![0.0f64; metadata.dim];
@@ -549,8 +579,9 @@ fn cpu_recalibrate(
         let buckets = decode_packed_bytes(packed, metadata.nbits)?;
         for row in buckets.chunks_exact(metadata.dim) {
             let mut squared = 0.0f32;
-            for (&bucket, mean) in row.iter().zip(&mut absolute_sums) {
-                let residual = weights[usize::from(bucket)];
+            for (d, (&bucket, mean)) in row.iter().zip(&mut absolute_sums).enumerate() {
+                let scale = dim_scales.map_or(1.0, |s| s[d]);
+                let residual = weights[usize::from(bucket)] * scale;
                 squared += residual * residual;
                 *mean += f64::from(residual.abs());
             }

@@ -1,3 +1,4 @@
+pub mod cap_codec;
 pub(crate) mod chunk;
 pub mod compacted;
 pub mod compaction;

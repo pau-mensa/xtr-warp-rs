@@ -2,6 +2,62 @@ use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+/// Residual codec family selected at index creation time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodecMode {
+    /// Automatically choose `Cap` for `nbits <= 2` and `Standard` for `nbits == 4`.
+    #[default]
+    Auto,
+    /// Spherical-Cap residual codec (`Householder` pole alignment + signed `alpha_u8` + `s_u8`).
+    Cap,
+    /// Legacy element-wise residual codec.
+    Standard,
+}
+
+impl CodecMode {
+    pub fn uses_cap(self, nbits: u8) -> bool {
+        match self {
+            Self::Auto => nbits <= 2,
+            Self::Cap => true,
+            Self::Standard => false,
+        }
+    }
+}
+
+impl FromStr for CodecMode {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "cap" => Ok(Self::Cap),
+            "standard" => Ok(Self::Standard),
+            _ => bail!("codec must be 'auto', 'cap', or 'standard', got {value:?}"),
+        }
+    }
+}
+
+/// Persisted auto-range bounds for the Spherical-Cap residual codec (`CapCodec`).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct CapCodecConfig {
+    pub alpha_min: f32,
+    pub alpha_max: f32,
+    pub scale_min: f32,
+    pub scale_max: f32,
+}
+
+impl PartialEq for CapCodecConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.alpha_min.to_bits() == other.alpha_min.to_bits()
+            && self.alpha_max.to_bits() == other.alpha_max.to_bits()
+            && self.scale_min.to_bits() == other.scale_min.to_bits()
+            && self.scale_max.to_bits() == other.scale_max.to_bits()
+    }
+}
+
+impl Eq for CapCodecConfig {}
+
 /// Mode for build-time Decoupled Angular Tangent K-Means.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -75,6 +131,14 @@ pub struct IndexMetadata {
     /// incremental `add`/`update` matches initial build density.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polar_prune: Option<PolarPruneConfig>,
+    /// Optional Spherical-Cap codec quantization ranges. Present iff the index
+    /// stores `cap_scales.compacted.npy` and uses Householder pole alignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_codec: Option<CapCodecConfig>,
+    /// Whether `residual_dim_scales.npy` (`[f32; D]`) is stored and folded into
+    /// residual encoding and query LUT construction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub residual_dim_scales: bool,
 }
 
 impl IndexMetadata {

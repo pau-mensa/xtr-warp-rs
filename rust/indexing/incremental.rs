@@ -8,6 +8,7 @@ use super::{
 };
 use crate::backend::cpu::{encoding::packed_width, kmeans::LloydOptions};
 use crate::storage::{
+    cap_codec::cap_scales_chunk_file,
     chunk::{chunk_files, ChunkMetadata},
     compaction::{prepare_postings, CompactionOptions},
     compaction_merge::prepare_staged_incremental_postings,
@@ -208,6 +209,7 @@ fn mutate(
         "Embedding source changed while encoding"
     );
 
+    let has_cap = meta.cap_codec.is_some();
     let delta = prepare_postings(
         encoded.path(),
         new_stage(index_path)?,
@@ -217,6 +219,7 @@ fn mutate(
             dim: meta.dim,
             nbits: usize::from(meta.nbits),
             partition_bytes: options.partition_bytes,
+            cap_codec: has_cap,
         },
         &HashSet::new(),
         || (),
@@ -327,6 +330,7 @@ fn mutate(
             threshold,
             centroids: centroid_growth,
             angular_centroids: angular_centroids_updated,
+            cap_scales: has_cap,
             clear_tombstones: clear_tombstones.into_iter().collect(),
             ..MaintenanceFiles::default()
         },
@@ -378,6 +382,7 @@ fn stage_chunks(
     packed_dim: usize,
     add: bool,
 ) -> Result<usize> {
+    let has_cap = meta.cap_codec.is_some();
     let mut start = meta.num_chunks;
     let mut tail = None;
     if add && start > 0 {
@@ -386,8 +391,15 @@ fn stage_chunks(
             let old = ChunkMetadata::load(&paths[4])?;
             if old.num_passages < COALESCE_THRESHOLD {
                 old.validate_payloads(&paths[..4], i64::try_from(packed_dim)?)?;
+                let old_cap = if has_cap {
+                    let p = root.join(cap_scales_chunk_file(start - 1));
+                    old.validate_cap_scales(&p)?;
+                    Some(p)
+                } else {
+                    None
+                };
                 start -= 1;
-                tail = Some((paths, old));
+                tail = Some((paths, old_cap, old));
             }
         }
     }
@@ -396,10 +408,10 @@ fn stage_chunks(
     let mut row_offset = 0usize;
     for chunk in 0..num_chunks {
         let source = chunk_files(chunk).map(|name| encoded.join(name));
-        let target = chunk_files(start.checked_add(chunk).context("Chunk count overflow")?)
-            .map(|name| stage.join(name));
+        let dst_chunk = start.checked_add(chunk).context("Chunk count overflow")?;
+        let target = chunk_files(dst_chunk).map(|name| stage.join(name));
         let mut counts = ChunkMetadata::load(&source[4])?;
-        if let Some((old, previous)) = tail.take() {
+        if let Some((old, old_cap, previous)) = tail.take() {
             counts.num_passages = counts
                 .num_passages
                 .checked_add(previous.num_passages)
@@ -422,9 +434,24 @@ fn stage_chunks(
                 append_payload(&source[file], dtype, &mut out)?;
                 out.flush()?;
             }
+            if let Some(old_cap_path) = old_cap {
+                let src_cap = encoded.join(cap_scales_chunk_file(chunk));
+                let dst_cap = stage.join(cap_scales_chunk_file(dst_chunk));
+                let mut out = BufWriter::with_capacity(BLOCK_BYTES, File::create(&dst_cap)?);
+                write_header(&mut out, Dtype::U8, &[counts.num_embeddings, 2])?;
+                append_payload(&old_cap_path, Dtype::U8, &mut out)?;
+                append_payload(&src_cap, Dtype::U8, &mut out)?;
+                out.flush()?;
+            }
         } else {
             for (source, target) in source[..4].iter().zip(&target) {
                 fs::rename(source, target)?;
+            }
+            if has_cap {
+                fs::rename(
+                    encoded.join(cap_scales_chunk_file(chunk)),
+                    stage.join(cap_scales_chunk_file(dst_chunk)),
+                )?;
             }
         }
         counts.passage_offset = doc_offset;

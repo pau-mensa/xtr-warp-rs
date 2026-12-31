@@ -219,6 +219,40 @@ speed and caching. The NumPy modes stage a temporary copy and their peak RSS
 includes any resident input pages.
 [Benchmark method and raw results](benchmark/baselines/pre-release-ee01b1e.md#streamed-index-creation)
 
+### Residual compression (`nbits={1, 2, 4}` & `CapCodec`)
+
+XTR-WARP supports 1-bit, 2-bit, and 4-bit residual quantization end-to-end on
+CPU and CUDA (including Stage-2 packed exact refinement, incremental mutations,
+compaction, filtering, and sharding). With `codec="auto"` (default), 4-bit uses
+the standard element-wise codec while 1-bit and 2-bit use the Householder
+pole-aligned **Spherical-Cap codec (`CapCodec`)**, which stores `[alpha_u8, s_u8]`
+per token (`18 B/tok` at 1-bit and `34 B/tok` at 2-bit for `D=128`) and omits
+the Stage-2 inverse-norm scale table because reconstructed vectors already have
+exact unit norm.
+
+Measured on an RTX 5090 (batch 128, `probe_weighting="rq2"`, `t_prime=2000`):
+
+| Dataset | Codec (`nbits`) | Resident index (MB) | `p=4` nDCG@10 | `p=4+R64` nDCG@10 | `p=16` nDCG@10 | `p=4+R64` QPS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| NFCorpus (`D=96`, 0.85M tok) | `standard` (`nbits=4`) | 47.8 | 0.3729 | 0.3724 | 0.3701 | 12,042 |
+| NFCorpus (`D=96`, 0.85M tok) | `cap` (`nbits=2`) | 28.9 | 0.3664 | 0.3703 | 0.3675 | 13,679 |
+| NFCorpus (`D=96`, 0.85M tok) | `cap` (`nbits=2`, `dim_scales`) | 28.9 | 0.3667 | 0.3706 | 0.3690 | 13,862 |
+| NFCorpus (`D=96`, 0.85M tok) | `standard` (`nbits=2`) | 27.2 | 0.3639 | 0.3656 | 0.3481 | 14,770 |
+| NFCorpus (`D=96`, 0.85M tok) | `cap` (`nbits=1`) | 18.7 | 0.3607 | 0.3578 | 0.3630 | 14,552 |
+| FiQA (`D=96`, 7.31M tok) | `standard` (`nbits=4`) | 393.4 | 0.3412 | 0.3952 | 0.3500 | 8,979 |
+| FiQA (`D=96`, 7.31M tok) | `cap` (`nbits=2`) | 232.5 | 0.3373 | 0.3906 | 0.3503 | 9,567 |
+| FiQA (`D=96`, 7.31M tok) | `standard` (`nbits=2`) | 217.9 | 0.3280 | 0.3920 | 0.3417 | 9,788 |
+| FiQA (`D=96`, 7.31M tok) | `cap` (`nbits=1`) | 144.8 | 0.3295 | 0.3856 | 0.3406 | 9,871 |
+| LoTTE shard 0 (`D=128`, 10.8M tok) | `standard` (`nbits=4`) | 750.5 | — | — | — | 7,300+ |
+| LoTTE shard 0 (`D=128`, 10.8M tok) | `cap` (`nbits=2`) | 427.0 | — | — | — | 7,861 |
+| LoTTE shard 0 (`D=128`, 10.8M tok) | `cap` (`nbits=1`) | 254.5 | — | — | — | 8,565 |
+
+Nibble-grouped 16-entry LUTs accelerate CPU SIMD `nbits={1, 2}` by **+20% to +358%**
+(up to 4.6× on `D=128` 1-bit) and CUDA `nbits=1` by **+3% to +15%** across all
+corpus sizes; on CUDA `nbits=2`, nibble LUTs activate automatically when average
+posting length is at least 256 rows/centroid (`+6.5%` on LoTTE `D=128`, avoiding
+shared-memory staging overhead on shorter lists).
+
 ## Usage
 
 ### Automatic Hyperparameter Optimization
@@ -246,6 +280,9 @@ num_threads                 1           Upper bound for CPU parallelism during s
 subset                      None        List of passage IDs to restrict search to (from filter())
 cuda_streams                None        Accepted for compatibility and ignored by native search
 cuda_workspace_bytes        None        Optional per-device limit on CUDA retrieval scratch, in bytes
+refine_candidates           None        Optional Stage-2 packed exact MaxSim shortlist depth (e.g. 64; 0/None disables)
+probe_weighting             "rq2"       Per-token Stage-1 probe weighting ("rq2" or "uniform")
+stage1_skip_frac            0.0         Fraction of lowest-r_q tokens skipped in Stage 1 when Stage-2 refinement is active
 ```
 
 CPU search uses int8 residual lookup tables by default. Set
@@ -265,7 +302,11 @@ embeddings_source          required    Source of document embeddings (see above)
 device                     required    Device to use for index creation (e.g., "cpu", "cuda")
 kmeans_niters              4           K-means iterations for clustering
 max_points_per_centroid    256         Maximum points per centroid during K-means
-nbits                      4           Product quantization bits for compression
+nbits                      4           Residual quantization bits per coordinate: 1, 2, or 4
+codec                      "auto"      Residual codec: "auto" ("cap" for nbits <= 2, "standard" for nbits == 4), "cap", or "standard"
+residual_dim_scales        False       Persist per-coordinate residual std scaling (residual_dim_scales.npy), folded into query LUTs
+angular_kmeans             "auto"      Build-time Decoupled Angular Tangent K-Means ("auto" when ||mu_D|| >= 0.75, "always", or "never")
+polar_prune                False       Self-controlling Polar-Core Document Token Pruning (alpha_thresh=0.988, max_drop_frac=0.25)
 n_samples_kmeans           None        Samples for K-means clustering
 seed                       42          Random seed for reproducibility
 use_triton_kmeans          None        Accepted for compatibility. The device selects the native K-means backend

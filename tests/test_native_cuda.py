@@ -111,7 +111,7 @@ def test_small_cuda_workspace_preserves_filtered_results(tmp_path):
         index.free()
         index.load(placement)
         actual = index.search(
-            queries, subset=subsets, cuda_workspace_bytes=3_370, **options
+            queries, subset=subsets, cuda_workspace_bytes=3_850, **options
         )
         _assert_equal(expected, actual)
 

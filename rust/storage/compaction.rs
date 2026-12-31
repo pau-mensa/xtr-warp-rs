@@ -1,6 +1,7 @@
 //! Bounded compaction of encoded chunk rows into centroid posting lists.
 
 use super::{
+    cap_codec::{cap_scales_chunk_file, CAP_SCALES_COMPACTED},
     compacted::{pid_dtype_for_range, pid_fits_i32},
     metadata::IndexMetadata,
     npy::{read_integer_vector, write_header, Dtype, NpyHeader},
@@ -27,6 +28,7 @@ pub struct CompactionOptions {
     pub dim: usize,
     pub nbits: usize,
     pub partition_bytes: usize,
+    pub cap_codec: bool,
 }
 
 pub(crate) struct PreparedPostings {
@@ -35,6 +37,7 @@ pub(crate) struct PreparedPostings {
     pub(super) centroids: i64,
     pub(super) packed_dim: i64,
     pub(super) pid_dtype: Dtype,
+    pub(super) cap_codec: bool,
 }
 
 impl PreparedPostings {
@@ -89,7 +92,10 @@ pub fn compact_postings(
     prepare_postings(index_path, stage, options, deleted, on_chunk)?.publish(
         &writer,
         None,
-        MaintenanceFiles::default(),
+        MaintenanceFiles {
+            cap_scales: options.cap_codec,
+            ..MaintenanceFiles::default()
+        },
     )
 }
 
@@ -100,7 +106,10 @@ pub(crate) fn prepare_postings(
     deleted: &HashSet<i64>,
     mut on_chunk: impl FnMut(),
 ) -> Result<PreparedPostings> {
-    ensure!(matches!(options.nbits, 2 | 4), "Unsupported residual width");
+    ensure!(
+        matches!(options.nbits, 1 | 2 | 4),
+        "Unsupported residual width"
+    );
     ensure!(
         options.partition_bytes > 0,
         "Partition byte budget must be positive"
@@ -111,8 +120,12 @@ pub(crate) fn prepare_postings(
         "Invalid residual dimension"
     );
     let width = options.dim / values_per_byte;
+    let cap_width = if options.cap_codec { 2 } else { 0 };
+    let payload_width = width
+        .checked_add(cap_width)
+        .context("Compaction payload size overflow")?;
     let record_size = RECORD_HEADER_BYTES
-        .checked_add(width)
+        .checked_add(payload_width)
         .context("Compaction record size overflow")?;
     let records_per_partition = (options.partition_bytes / record_size).max(1);
     let mut counts = vec![0usize; options.num_centroids];
@@ -125,11 +138,12 @@ pub(crate) fn prepare_postings(
             chunk,
             options.num_centroids,
             None,
+            false,
             |pid| deleted.contains(&pid),
             |pid| {
                 active.insert(pid);
             },
-            |pid, cell, _| {
+            |pid, cell, _, _| {
                 all_fit_i32 &= pid_fits_i32(pid);
                 counts[cell] = counts[cell]
                     .checked_add(1)
@@ -168,16 +182,17 @@ pub(crate) fn prepare_postings(
             chunk,
             options.num_centroids,
             Some(width),
+            options.cap_codec,
             |pid| deleted.contains(&pid),
             |_| {},
-            |pid, cell, residual| {
+            |pid, cell, residual, cap| {
                 let ordinal = next[cell];
                 ensure!(
                     ordinal < offsets[cell + 1],
                     "Posting counts changed during compaction"
                 );
                 next[cell] += 1;
-                partitions.push(ordinal, pid, residual)
+                partitions.push(ordinal, pid, residual, cap)
             },
         )?;
         on_chunk();
@@ -190,17 +205,30 @@ pub(crate) fn prepare_postings(
     let mut residuals = BufWriter::new(File::create(stage.path().join(FILES[1]))?);
     write_header(&mut pids, pid_dtype, &[rows])?;
     write_header(&mut residuals, Dtype::U8, &[rows, width])?;
+    let mut cap_scales = if options.cap_codec {
+        let mut writer = BufWriter::new(File::create(stage.path().join(CAP_SCALES_COMPACTED))?);
+        write_header(&mut writer, Dtype::U8, &[rows, 2])?;
+        Some(writer)
+    } else {
+        None
+    };
     for (partition, first) in (0..rows).step_by(records_per_partition).enumerate() {
         let count = records_per_partition.min(rows - first);
         let path = partition_path(stage.path(), partition);
-        let (pid_bytes, residual_bytes) =
-            scatter_partition(&path, first, count, record_size, pid_dtype)?;
+        let (pid_bytes, residual_bytes, cap_bytes) =
+            scatter_partition(&path, first, count, width, cap_width, pid_dtype)?;
         pids.write_all(&pid_bytes)?;
         residuals.write_all(&residual_bytes)?;
+        if let Some(writer) = cap_scales.as_mut() {
+            writer.write_all(&cap_bytes)?;
+        }
         fs::remove_file(path)?;
     }
     pids.flush()?;
     residuals.flush()?;
+    if let Some(mut writer) = cap_scales {
+        writer.flush()?;
+    }
     write_array(&stage.path().join(FILES[2]), &counts)?;
     write_array(&stage.path().join(FILES[3]), &offsets)?;
 
@@ -213,17 +241,20 @@ pub(crate) fn prepare_postings(
         centroids: i64::try_from(options.num_centroids)?,
         packed_dim: i64::try_from(width)?,
         pid_dtype,
+        cap_codec: options.cap_codec,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn visit_chunk(
     index_path: &Path,
     chunk: usize,
     centroids: usize,
     residual_width: Option<usize>,
+    read_cap_scales: bool,
     mut skip_pid: impl FnMut(i64) -> bool,
     mut visit_document: impl FnMut(i64),
-    mut visit_row: impl FnMut(i64, usize, &[u8]) -> Result<()>,
+    mut visit_row: impl FnMut(i64, usize, &[u8], Option<&[u8; 2]>) -> Result<()>,
 ) -> Result<()> {
     let doclens = read_integer_vector(&index_path.join(format!("doclens.{chunk}.npy")))?;
     let pids = read_integer_vector(&index_path.join(format!("{chunk}.passage_ids.npy")))?;
@@ -265,9 +296,23 @@ pub(super) fn visit_chunk(
     } else {
         None
     };
+    let mut cap_scales = if read_cap_scales {
+        let path = index_path.join(cap_scales_chunk_file(chunk));
+        let mut file = File::open(&path).with_context(|| format!("Opening {}", path.display()))?;
+        let header =
+            NpyHeader::read(&mut file).with_context(|| format!("Reading {}", path.display()))?;
+        ensure!(
+            header.dtype == Dtype::U8 && header.shape == [num_rows, 2],
+            "Invalid cap_scales layout in chunk {chunk}"
+        );
+        Some(BufReader::new(file))
+    } else {
+        None
+    };
 
     let mut code = [0; 8];
     let mut residual = vec![0; residual_width.unwrap_or(0)];
+    let mut cap = [0u8; 2];
     for (pid, len) in pids.into_iter().zip(doclens) {
         if skip_pid(pid) {
             codes.seek_relative(
@@ -279,6 +324,9 @@ pub(super) fn visit_chunk(
                     len.checked_mul(i64::try_from(residual.len())?)
                         .context("Residual skip overflow")?,
                 )?;
+            }
+            if let Some(reader) = cap_scales.as_mut() {
+                reader.seek_relative(len.checked_mul(2).context("Cap scales skip overflow")?)?;
             }
             continue;
         }
@@ -298,7 +346,13 @@ pub(super) fn visit_chunk(
             if let Some(reader) = residuals.as_mut() {
                 reader.read_exact(&mut residual)?;
             }
-            visit_row(pid, cell, &residual)?;
+            let cap_ref = if let Some(reader) = cap_scales.as_mut() {
+                reader.read_exact(&mut cap)?;
+                Some(&cap)
+            } else {
+                None
+            };
+            visit_row(pid, cell, &residual, cap_ref)?;
         }
     }
     Ok(())
@@ -313,12 +367,22 @@ struct PartitionWriter<'a> {
 }
 
 impl PartitionWriter<'_> {
-    fn push(&mut self, ordinal: usize, pid: i64, residual: &[u8]) -> Result<()> {
+    fn push(
+        &mut self,
+        ordinal: usize,
+        pid: i64,
+        residual: &[u8],
+        cap: Option<&[u8; 2]>,
+    ) -> Result<()> {
         let partition = ordinal / self.records_per_partition;
         let buffer = self.pending.entry(partition).or_default();
         buffer.extend_from_slice(&(ordinal as u64).to_le_bytes());
         buffer.extend_from_slice(&pid.to_le_bytes());
         buffer.extend_from_slice(residual);
+        if let Some(cap) = cap {
+            buffer.extend_from_slice(cap);
+            self.bytes += 2;
+        }
         self.bytes += RECORD_HEADER_BYTES + residual.len();
         if self.bytes >= self.flush_bytes {
             self.flush()?;
@@ -350,9 +414,11 @@ fn scatter_partition(
     path: &Path,
     first: usize,
     count: usize,
-    record_size: usize,
+    width: usize,
+    cap_width: usize,
     pid_dtype: Dtype,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let record_size = RECORD_HEADER_BYTES + width + cap_width;
     let file = File::open(path)?;
     let bytes = count
         .checked_mul(record_size)
@@ -361,10 +427,10 @@ fn scatter_partition(
         file.metadata()?.len() == bytes as u64,
         "Compaction partition count mismatch"
     );
-    let width = record_size - RECORD_HEADER_BYTES;
     let pid_width = usize::try_from(pid_dtype.element_size())?;
     let mut pids = vec![0; count * pid_width];
     let mut residuals = vec![0; count * width];
+    let mut cap_scales = vec![0; count * cap_width];
     let mut seen = vec![false; count];
     let mut reader = BufReader::new(file);
     let mut record = vec![0; record_size];
@@ -391,10 +457,15 @@ fn scatter_partition(
             },
             _ => anyhow::bail!("Unsupported compacted PID dtype"),
         }
+        let res_end = RECORD_HEADER_BYTES + width;
         residuals[local * width..(local + 1) * width]
-            .copy_from_slice(&record[RECORD_HEADER_BYTES..]);
+            .copy_from_slice(&record[RECORD_HEADER_BYTES..res_end]);
+        if cap_width > 0 {
+            cap_scales[local * cap_width..(local + 1) * cap_width]
+                .copy_from_slice(&record[res_end..]);
+        }
     }
-    Ok((pids, residuals))
+    Ok((pids, residuals, cap_scales))
 }
 
 pub(super) fn write_array<T: Copy + TryInto<i64>>(path: &Path, entries: &[T]) -> Result<()> {
@@ -490,6 +561,7 @@ mod tests {
             dim: 8,
             nbits: 2,
             partition_bytes: 36,
+            cap_codec: false,
         };
         let mut ticks = 0;
         let stats = compact_postings(root, &options, &HashSet::from([9]), || ticks += 1)?;
@@ -536,10 +608,10 @@ mod tests {
                 file.write_all(&ordinal.to_le_bytes())?;
                 file.write_all(&[0; 10])?;
             }
-            assert!(scatter_partition(file.path(), 5, 2, 18, Dtype::I64).is_err());
+            assert!(scatter_partition(file.path(), 5, 2, 2, 0, Dtype::I64).is_err());
         }
         file.as_file_mut().set_len(35)?;
-        assert!(scatter_partition(file.path(), 5, 2, 18, Dtype::I64).is_err());
+        assert!(scatter_partition(file.path(), 5, 2, 2, 0, Dtype::I64).is_err());
 
         // Out-of-range PIDs are rejected when scattering as i32.
         file.as_file_mut().set_len(0)?;
@@ -547,7 +619,7 @@ mod tests {
         file.write_all(&5u64.to_le_bytes())?;
         file.write_all(&(i64::from(i32::MAX) + 1).to_le_bytes())?;
         file.write_all(&[0; 2])?;
-        assert!(scatter_partition(file.path(), 5, 1, 18, Dtype::I32).is_err());
+        assert!(scatter_partition(file.path(), 5, 1, 2, 0, Dtype::I32).is_err());
         Ok(())
     }
 
@@ -561,6 +633,7 @@ mod tests {
             dim: 8,
             nbits: 2,
             partition_bytes: 36,
+            cap_codec: false,
         };
 
         // Zero rows -> narrowed to i32 with empty payload.

@@ -137,7 +137,9 @@ def test_stage2_numerical_parity_against_fp32_reference(tmp_path, nbits, dim):
     index_dir = tmp_path / f"idx_{nbits}b_d{dim}"
 
     idx = XTRWarp(str(index_dir))
-    idx.create(docs, device="cpu", num_partitions=8, nbits=nbits, seed=42)
+    idx.create(
+        docs, device="cpu", num_partitions=8, nbits=nbits, codec="standard", seed=42
+    )
 
     # Mix padded trailing tokens and interior zero-norm masked tokens.
     queries = np.zeros((4, 10, dim), dtype=np.float32)

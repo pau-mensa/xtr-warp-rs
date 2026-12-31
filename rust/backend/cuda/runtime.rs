@@ -60,6 +60,7 @@ pub struct CudaRuntime {
     pub(super) context: Arc<CudaContext>,
     pub(super) compute_stream: Arc<CudaStream>,
     pub(super) copy_stream: Arc<CudaStream>,
+    decode_1bit: Function,
     decode_2bit: Function,
     decode_4bit: Function,
     pub(super) scoring: ScoringKernels,
@@ -77,6 +78,9 @@ pub struct CudaRuntime {
 impl CudaRuntime {
     pub fn new(ordinal: usize) -> Result<Self> {
         let (context, module) = load_packed_module(ordinal)?;
+        let decode_1bit = module
+            .load_function("xtr_decode_1bit")
+            .context("Resolving 1-bit decode kernel")?;
         let decode_2bit = module
             .load_function("xtr_decode_2bit")
             .context("Resolving 2-bit decode kernel")?;
@@ -100,6 +104,7 @@ impl CudaRuntime {
             context,
             compute_stream,
             copy_stream,
+            decode_1bit,
             decode_2bit,
             decode_4bit,
             scoring,
@@ -147,9 +152,10 @@ impl CudaRuntime {
     /// through the event-ordered device-to-host copy before returning.
     pub fn decode_packed_bytes(&mut self, packed: &[u8], nbits: u8) -> Result<Vec<u8>> {
         let function = match nbits {
+            1 => &self.decode_1bit,
             2 => &self.decode_2bit,
             4 => &self.decode_4bit,
-            _ => anyhow::bail!("nbits must be 2 or 4"),
+            _ => anyhow::bail!("nbits must be 1, 2, or 4"),
         };
         if packed.is_empty() {
             return Ok(Vec::new());
@@ -218,7 +224,7 @@ mod tests {
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
     fn decode_matches_cpu_for_every_byte() -> Result<()> {
         let mut runtime = CudaRuntime::new(0)?;
-        for nbits in [2, 4] {
+        for nbits in [1, 2, 4] {
             for len in [0, 1, 255, 256, 257, 1025] {
                 let packed: Vec<u8> = (0..len).map(|i| i as u8).collect();
                 assert_eq!(

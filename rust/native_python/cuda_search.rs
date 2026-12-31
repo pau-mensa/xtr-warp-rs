@@ -229,7 +229,8 @@ impl CudaSearcher {
     #[pyo3(signature = (queries, top_k, nprobe=4, bound=128, t_prime=8000,
         centroid_score_threshold=0.4, max_candidates=256, batch_size=32,
         max_rows_per_query=4000000, subsets=None, cuda_workspace_bytes=None,
-        refine_candidates=None, probe_weighting="uniform", stage1_skip_frac=0.0))]
+        refine_candidates=None, probe_weighting="uniform", stage1_skip_frac=0.0,
+        nibble_lut=None))]
     #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
@@ -248,6 +249,7 @@ impl CudaSearcher {
         refine_candidates: Option<usize>,
         probe_weighting: &str,
         stage1_skip_frac: f32,
+        nibble_lut: Option<bool>,
     ) -> PyResult<Vec<Vec<(i64, f32)>>> {
         let probe_weighting = probe_weighting
             .parse::<ProbeWeighting>()
@@ -269,6 +271,7 @@ impl CudaSearcher {
             refine_candidates,
             probe_weighting,
             stage1_skip_frac,
+            nibble_lut,
         };
         let result = if let Ok(prepared) = queries.extract::<PyRef<'_, CudaQueryBatch>>() {
             if prepared.dim != self.dim() {

@@ -251,7 +251,9 @@ pub unsafe fn xtr_compacted_residual_statistics(
         if i < dim {
             let byte = unsafe { *bytes.add(i / per_byte) };
             let code = (byte >> ((per_byte - 1 - i % per_byte) * nbits as usize)) & mask;
-            let bucket = if nbits == 2 {
+            let bucket = if nbits == 1 {
+                code
+            } else if nbits == 2 {
                 crate::reverse_2bit(code)
             } else {
                 crate::reverse_4bit(code)

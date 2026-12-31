@@ -32,7 +32,7 @@ pub(crate) fn fit(
             && centroids.len() % dim == 0,
         "Invalid CUDA codec sample layout"
     );
-    ensure!(matches!(nbits, 2 | 4), "nbits must be 2 or 4");
+    ensure!(matches!(nbits, 1 | 2 | 4), "nbits must be 1, 2, or 4");
     let rows = samples.len() / dim;
     let elements =
         u32::try_from(samples.len()).context("CUDA codec sample exceeds the element limit")?;
@@ -327,7 +327,7 @@ impl PackedStatistics {
         capacity: usize,
     ) -> Result<Self> {
         ensure!(
-            matches!(nbits, 2 | 4) && weights.len() == 1 << nbits,
+            matches!(nbits, 1 | 2 | 4) && weights.len() == 1 << nbits,
             "Invalid residual weights"
         );
         ensure!(
@@ -479,7 +479,7 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]
     fn device_recalibration_matches_chunked_cpu_statistics() -> Result<()> {
-        for nbits in [2, 4] {
+        for nbits in [1, 2, 4] {
             let dim = 136;
             let width = dim / (8 / usize::from(nbits));
             let rows = 33;

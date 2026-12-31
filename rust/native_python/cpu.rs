@@ -4,7 +4,7 @@ use crate::indexing::{
     self, anisotropy::validate_polar_prune_config, BuildDevice, CentroidGrowthOptions,
     CodecTrainingOptions, FrozenBuildOptions, KMeansOptions,
 };
-use crate::storage::metadata::{AngularKMeansMode, PolarPruneConfig};
+use crate::storage::metadata::{AngularKMeansMode, CodecMode, PolarPruneConfig};
 use crate::storage::tombstones::delete_from_index;
 use crate::storage::{
     compacted::CompactedLayout, embedding_source::NpyEmbeddingSource, npy::NpyHeader,
@@ -47,6 +47,12 @@ pub(super) fn estimate_index_memory(
             ),
             ("sizes_and_offsets", (2 * cells + 1) * 8),
         ]);
+        if let Some(cap_path) = &layout.cap_scales_path {
+            bytes.insert("cap_scales", NpyHeader::open(cap_path)?.data_len);
+        }
+        if let Some(dim_path) = &layout.dim_scales_path {
+            bytes.insert("residual_dim_scales", NpyHeader::open(dim_path)?.data_len);
+        }
         bytes.insert("total", bytes.values().sum());
         Ok(bytes)
     };
@@ -126,7 +132,8 @@ pub(super) fn build_from_codec(
 #[pyfunction]
 #[pyo3(signature = (embeddings_path, centroids_path, index_path, device="cpu",
     nbits=4, codec_sample_max_tokens=1000000, seed=None, num_threads=1,
-    indexing_chunk_size=256, compression_batch_size=32768, resume=false))]
+    indexing_chunk_size=256, compression_batch_size=32768, resume=false,
+    codec="auto", residual_dim_scales=false))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_from_centroids(
     py: Python<'_>,
@@ -141,7 +148,12 @@ pub(super) fn build_from_centroids(
     indexing_chunk_size: usize,
     compression_batch_size: usize,
     resume: bool,
+    codec: &str,
+    residual_dim_scales: bool,
 ) -> PyResult<()> {
+    let codec = codec
+        .parse::<CodecMode>()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
     let options = FrozenBuildOptions {
         device: build_device(device, num_threads)?,
         indexing_chunk_size,
@@ -152,6 +164,8 @@ pub(super) fn build_from_centroids(
         nbits,
         codec_sample_max_tokens,
         seed,
+        codec,
+        residual_dim_scales,
     };
     py.detach(move || {
         indexing::build_from_centroids(
@@ -176,7 +190,7 @@ pub(super) fn build_from_centroids(
     codec_sample_max_tokens=1000000, num_threads=1, indexing_chunk_size=256,
     compression_batch_size=32768, resume=false, cuda_kmeans=false,
     angular_kmeans="auto", polar_prune=false, polar_alpha_thresh=0.988,
-    polar_max_drop_frac=0.25))]
+    polar_max_drop_frac=0.25, codec="auto", residual_dim_scales=false))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_index(
     py: Python<'_>,
@@ -202,9 +216,14 @@ pub(super) fn build_index(
     polar_prune: bool,
     polar_alpha_thresh: f32,
     polar_max_drop_frac: f32,
+    codec: &str,
+    residual_dim_scales: bool,
 ) -> PyResult<()> {
     let angular_kmeans = angular_kmeans
         .parse::<AngularKMeansMode>()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let codec = codec
+        .parse::<CodecMode>()
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     let polar_prune = if polar_prune {
         let cfg = PolarPruneConfig {
@@ -228,6 +247,8 @@ pub(super) fn build_index(
         nbits,
         codec_sample_max_tokens,
         seed,
+        codec,
+        residual_dim_scales,
     };
     let clustering = KMeansOptions {
         num_partitions,
@@ -411,7 +432,7 @@ impl CpuSearcher {
     #[pyo3(signature = (queries, top_k, nprobe=4, bound=128, t_prime=None,
         centroid_score_threshold=0.4, max_candidates=256, num_threads=1, int8=true,
         subsets=None, refine_candidates=None, probe_weighting="uniform",
-        stage1_skip_frac=0.0))]
+        stage1_skip_frac=0.0, nibble_lut=true))]
     #[allow(clippy::too_many_arguments)]
     fn search(
         &mut self,
@@ -429,6 +450,7 @@ impl CpuSearcher {
         refine_candidates: Option<usize>,
         probe_weighting: &str,
         stage1_skip_frac: f32,
+        nibble_lut: bool,
     ) -> PyResult<Vec<Vec<(i64, f32)>>> {
         let probe_weighting = probe_weighting
             .parse::<ProbeWeighting>()
@@ -470,6 +492,7 @@ impl CpuSearcher {
             refine_candidates,
             probe_weighting,
             stage1_skip_frac,
+            nibble_lut,
         };
         // Own the query values before releasing the GIL, so a concurrent
         // Python writer cannot mutate the buffer during Rayon processing.

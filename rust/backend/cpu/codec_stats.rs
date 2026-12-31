@@ -11,7 +11,7 @@ pub struct BucketParameters {
 /// Compute the interleaved cutoff and midpoint quantiles of held-out residuals.
 /// The input is reordered by selection, without allocating a second sample.
 pub fn residual_buckets(samples: &mut [f32], nbits: u8) -> Result<BucketParameters> {
-    ensure!(matches!(nbits, 2 | 4), "nbits must be 2 or 4");
+    ensure!(matches!(nbits, 1 | 2 | 4), "nbits must be 1, 2, or 4");
     let count = 1 << nbits;
     let quantiles: Vec<_> = (1..2 * count)
         .map(|index| index as f32 / (2 * count) as f32)
@@ -19,6 +19,49 @@ pub fn residual_buckets(samples: &mut [f32], nbits: u8) -> Result<BucketParamete
     let values = linear_quantiles(samples, &quantiles)?;
     let cutoffs = values.iter().copied().skip(1).step_by(2).collect();
     let weights = values.into_iter().step_by(2).collect();
+    Ok(BucketParameters { cutoffs, weights })
+}
+
+/// Fit residual bucket cutoffs and conditional bucket means `w_b = E[r | r in b]`.
+///
+/// - For `nbits == 1`, uses the 1-bit Lloyd-Max split at `0.0` with negative
+///   (`r <= 0.0`) and positive (`r > 0.0`) conditional means.
+/// - For `nbits in {2, 4}`, fits equal-mass quantile cutoffs and computes each
+///   bucket's conditional mean over the held-out sample.
+pub fn conditional_bucket_means(samples: &mut [f32], nbits: u8) -> Result<BucketParameters> {
+    ensure!(matches!(nbits, 1 | 2 | 4), "nbits must be 1, 2, or 4");
+    ensure!(!samples.is_empty(), "Quantiles require a nonempty sample");
+    let count = 1usize << nbits;
+    let (cutoffs, fallback_weights) = if nbits == 1 {
+        (vec![0.0f32], vec![0.0f32, 0.0f32])
+    } else {
+        let quantiles: Vec<f32> = (1..2 * count)
+            .map(|index| index as f32 / (2 * count) as f32)
+            .collect();
+        let values = linear_quantiles(samples, &quantiles)?;
+        let cutoffs: Vec<f32> = values.iter().copied().skip(1).step_by(2).collect();
+        let mids: Vec<f32> = values.into_iter().step_by(2).collect();
+        (cutoffs, mids)
+    };
+    let mut sums = vec![0.0f64; count];
+    let mut counts = vec![0usize; count];
+    for &value in samples.iter() {
+        if !value.is_finite() {
+            continue;
+        }
+        let bucket = cutoffs.partition_point(|&c| c < value);
+        sums[bucket] += f64::from(value);
+        counts[bucket] += 1;
+    }
+    let weights = (0..count)
+        .map(|b| {
+            if counts[b] > 0 {
+                (sums[b] / counts[b] as f64) as f32
+            } else {
+                fallback_weights[b]
+            }
+        })
+        .collect();
     Ok(BucketParameters { cutoffs, weights })
 }
 

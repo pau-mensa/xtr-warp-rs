@@ -5,6 +5,7 @@ use super::{
     PreparedPostingRanges, SelectionOptions,
 };
 use crate::storage::{
+    cap_codec::{load_dim_scales, HouseholderTransform},
     compacted::{open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
@@ -33,6 +34,11 @@ pub struct CudaIndex {
     pub(super) pids: DeviceBuffer<u8>,
     pub(super) pid_width: u32,
     pub(super) residuals: DeviceBuffer<u8>,
+    pub(super) cap_scales: Option<DeviceBuffer<u8>>,
+    pub(super) cap_w_device: Option<DeviceBuffer<f32>>,
+    pub(super) cap_sign: f32,
+    pub(super) centroid_alphas: Option<DeviceBuffer<f32>>,
+    pub(super) dim_scales: Option<DeviceBuffer<f32>>,
     pub(super) weights: DeviceBuffer<f32>,
     pub(super) deleted: HashSet<i64>,
     pub(super) pole_u1: Vec<f32>,
@@ -148,6 +154,19 @@ impl CudaIndex {
         )?;
         #[cfg(feature = "native-python")]
         let pole_device = DeviceBuffer::from_host(&runtime.compute_stream, &pole_u1)?;
+        let (cap_w_device, cap_sign, centroid_alphas) = if metadata.cap_codec.is_some() {
+            let h = HouseholderTransform::from_pole(&pole_u1);
+            let alphas = h.centroid_alphas(&centroids);
+            let w_dev = DeviceBuffer::from_host(&runtime.compute_stream, &h.w)?;
+            let a_dev = DeviceBuffer::from_host(&runtime.compute_stream, &alphas)?;
+            (Some(w_dev), h.sign, Some(a_dev))
+        } else {
+            (None, 1.0f32, None)
+        };
+        let dim_scales = match load_dim_scales(index_path, metadata.dim, metadata.residual_dim_scales)? {
+            Some(scales) => Some(DeviceBuffer::from_host(&runtime.compute_stream, &scales)?),
+            None => None,
+        };
         let centroids = runtime.upload_centroids(&centroids, metadata.dim)?;
         let sizes = runtime.upload_posting_sizes(&layout.sizes)?;
         let (local_sizes, local_cell_sizes) = if cells == (0..layout.sizes.len()) {
@@ -187,9 +206,33 @@ impl CudaIndex {
         let (pids, staging) = runtime
             .upload_payload(&mut pid_file, pid_bytes, staging)
             .context("Uploading compacted passage IDs")?;
-        let (residuals, _) = runtime
+        let (residuals, staging) = runtime
             .upload_payload(&mut residual_file, residual_bytes, staging)
             .context("Uploading packed residuals")?;
+        let cap_scales = match &layout.cap_scales_path {
+            Some(path) => {
+                let mut cap_file = File::open(path)?;
+                let cap_header = NpyHeader::read(&mut cap_file)?;
+                ensure!(
+                    cap_header.dtype == Dtype::U8
+                        && cap_header.shape == [metadata.num_embeddings, 2],
+                    "Compacted cap_scales layout changed during load"
+                );
+                let cap_range = cap_header.row_range(start, rows)?;
+                cap_file.seek(SeekFrom::Start(cap_range.start))?;
+                let cap_bytes = usize::try_from(cap_range.end - cap_range.start)?;
+                let staging = if staging.len() < UPLOAD_BYTES.min(cap_bytes) {
+                    PinnedHostBuffer::zeroed(&runtime.context, UPLOAD_BYTES.min(cap_bytes))?
+                } else {
+                    staging
+                };
+                let (buf, _) = runtime
+                    .upload_payload(&mut cap_file, cap_bytes, staging)
+                    .context("Uploading compacted cap_scales")?;
+                Some(buf)
+            },
+            None => None,
+        };
         let deleted = load_tombstones(index_path)?;
         let device_documents = documents.upload(&runtime)?;
         Ok(Self {
@@ -202,6 +245,11 @@ impl CudaIndex {
             pids,
             pid_width: u32::try_from(pid_header.dtype.element_size())?,
             residuals,
+            cap_scales,
+            cap_w_device,
+            cap_sign,
+            centroid_alphas,
+            dim_scales,
             weights,
             deleted,
             pole_u1,
@@ -281,13 +329,21 @@ impl CudaIndex {
     }
 
     pub fn posting_bytes(&self) -> usize {
-        self.pids.len() + self.residuals.len()
+        self.pids.len()
+            + self.residuals.len()
+            + self.cap_scales.as_ref().map_or(0, DeviceBuffer::len)
     }
 
     pub fn resident_bytes(&self) -> usize {
         self.posting_bytes()
             + self.centroids.centroids.num_bytes()
             + self.weights.num_bytes()
+            + self.cap_w_device.as_ref().map_or(0, DeviceBuffer::num_bytes)
+            + self
+                .centroid_alphas
+                .as_ref()
+                .map_or(0, DeviceBuffer::num_bytes)
+            + self.dim_scales.as_ref().map_or(0, DeviceBuffer::num_bytes)
             + self.sizes.offsets.num_bytes()
             + self.metadata.num_centroids * size_of::<i64>()
             + self
@@ -376,6 +432,8 @@ mod tests {
                 doc_mean_norm: None,
                 angular_kmeans: false,
                 polar_prune: None,
+                cap_codec: None,
+                residual_dim_scales: false,
             };
             metadata.save(path)?;
             let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {

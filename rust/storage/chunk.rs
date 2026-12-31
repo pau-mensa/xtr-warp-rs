@@ -1,3 +1,4 @@
+use super::cap_codec::cap_scales_chunk_file;
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
 use super::sync_dir;
 use anyhow::{ensure, Context, Result};
@@ -35,9 +36,12 @@ impl ChunkMetadata {
             .with_context(|| format!("Reading {}", path.display()))
     }
 
-    pub(crate) fn commit(&self, root: &Path, paths: &[PathBuf; 5]) -> Result<()> {
+    pub(crate) fn commit(&self, root: &Path, paths: &[PathBuf; 5], cap_scales: Option<&Path>) -> Result<()> {
         for path in &paths[..4] {
             OpenOptions::new().write(true).open(path)?.sync_all()?;
+        }
+        if let Some(cap_path) = cap_scales {
+            OpenOptions::new().write(true).open(cap_path)?.sync_all()?;
         }
         let marker = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(marker.as_file(), self)?;
@@ -53,6 +57,7 @@ impl ChunkMetadata {
         (doc_offset, row_offset): (usize, usize),
         packed_dim: i64,
         passage_ids: Option<&[i64]>,
+        cap_codec: bool,
     ) -> Result<Option<Self>> {
         let paths = chunk_files(chunk).map(|name| root.join(name));
         let Ok(metadata) = Self::load(&paths[4]) else {
@@ -67,6 +72,12 @@ impl ChunkMetadata {
         );
         if metadata.validate_payloads(&paths[..4], packed_dim).is_err() {
             return Ok(None);
+        }
+        if cap_codec {
+            let cap_path = root.join(cap_scales_chunk_file(chunk));
+            if metadata.validate_cap_scales(&cap_path).is_err() {
+                return Ok(None);
+            }
         }
         let end = doc_offset
             .checked_add(expected_docs)
@@ -107,6 +118,17 @@ impl ChunkMetadata {
             sum.checked_add(len).context("Document lengths overflow")
         })?;
         ensure!(actual_rows == rows, "Document lengths do not cover chunk");
+        Ok(())
+    }
+
+    pub(crate) fn validate_cap_scales(&self, path: &Path) -> Result<()> {
+        let rows = i64::try_from(self.num_embeddings)?;
+        let header = NpyHeader::open(path)?;
+        ensure!(
+            header.dtype == Dtype::U8 && header.shape == [rows, 2],
+            "Invalid chunk cap_scales layout in {}",
+            path.display()
+        );
         Ok(())
     }
 }

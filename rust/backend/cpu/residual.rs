@@ -10,7 +10,7 @@ pub(crate) fn reverse_code(code: usize, nbits: u8) -> usize {
 
 /// Decode packed residual bytes into bucket IDs in index dimension order.
 pub fn decode_packed_bytes(packed: &[u8], nbits: u8) -> Result<Vec<u8>> {
-    ensure!(matches!(nbits, 2 | 4), "nbits must be 2 or 4");
+    ensure!(matches!(nbits, 1 | 2 | 4), "nbits must be 1, 2, or 4");
     let values_per_byte = 8 / nbits as usize;
     let mut decoded = Vec::with_capacity(
         packed
@@ -46,17 +46,38 @@ pub(crate) fn reverse_lut_codes(lut: &mut [f32], nbits: u8) {
 pub struct PackedResidualScorer {
     nbits: u8,
     packed_dim: usize,
+    nibble_lut: bool,
     lut: Vec<f32>,
 }
 
 impl PackedResidualScorer {
     pub fn new(query: &[f32], bucket_weights: &[f32], nbits: u8) -> Result<Self> {
+        Self::with_options(query, bucket_weights, nbits, None, false)
+    }
+
+    pub fn with_options(
+        query: &[f32],
+        bucket_weights: &[f32],
+        nbits: u8,
+        dim_scales: Option<&[f32]>,
+        nibble_lut: bool,
+    ) -> Result<Self> {
         let packed_dim = validate_dimensions(query, bucket_weights, nbits)?;
-        let mut lut = bucket_scores(query, bucket_weights);
-        reverse_lut_codes(&mut lut, nbits);
+        if let Some(scales) = dim_scales {
+            ensure!(scales.len() == query.len(), "Invalid residual_dim_scales length");
+        }
+        let mut raw_lut = bucket_scores_scaled(query, bucket_weights, dim_scales);
+        reverse_lut_codes(&mut raw_lut, nbits);
+        let use_nibble = nibble_lut && nbits < 4;
+        let lut = if use_nibble {
+            build_f32_nibble_lut(&raw_lut, query.len(), nbits)
+        } else {
+            raw_lut
+        };
         Ok(Self {
             nbits,
             packed_dim,
+            nibble_lut: use_nibble,
             lut,
         })
     }
@@ -66,10 +87,14 @@ impl PackedResidualScorer {
             packed.len() == self.packed_dim,
             "Invalid packed residual row width"
         );
-        let residual_score = match self.nbits {
-            2 => score_2bit(packed, &self.lut),
-            4 => score_4bit(packed, &self.lut),
-            _ => unreachable!("Validated quantization width"),
+        let residual_score = if self.nibble_lut || self.nbits == 4 {
+            score_4bit(packed, &self.lut)
+        } else {
+            match self.nbits {
+                1 => score_1bit(packed, &self.lut),
+                2 => score_2bit(packed, &self.lut),
+                _ => unreachable!("Validated quantization width"),
+            }
         };
         Ok(centroid_score + residual_score)
     }
@@ -81,7 +106,7 @@ impl PackedResidualScorer {
 }
 
 fn validate_dimensions(query: &[f32], weights: &[f32], nbits: u8) -> Result<usize> {
-    ensure!(matches!(nbits, 2 | 4), "nbits must be 2 or 4");
+    ensure!(matches!(nbits, 1 | 2 | 4), "nbits must be 1, 2, or 4");
     let values_per_byte = 8 / nbits as usize;
     ensure!(
         !query.is_empty() && query.len() % values_per_byte == 0,
@@ -91,43 +116,126 @@ fn validate_dimensions(query: &[f32], weights: &[f32], nbits: u8) -> Result<usiz
     Ok(query.len() / values_per_byte)
 }
 
-fn bucket_scores(query: &[f32], weights: &[f32]) -> Vec<f32> {
-    query
-        .iter()
-        .flat_map(|&q| weights.iter().map(move |&w| q * w))
-        .collect()
+fn bucket_scores_scaled(query: &[f32], weights: &[f32], dim_scales: Option<&[f32]>) -> Vec<f32> {
+    match dim_scales {
+        Some(scales) => query
+            .iter()
+            .zip(scales)
+            .flat_map(|(&q, &s)| {
+                let qs = q * s;
+                weights.iter().map(move |&w| qs * w)
+            })
+            .collect(),
+        None => query
+            .iter()
+            .flat_map(|&q| weights.iter().map(move |&w| q * w))
+            .collect(),
+    }
+}
+
+/// Group an already raw-code-ordered FP32 LUT (`dim * (1 << nbits)`) into
+/// 16-entry nibble tables (`2 * packed_dim * 16`) for 1-bit (4 dims/nibble)
+/// or 2-bit (2 dims/nibble).
+pub(crate) fn build_f32_nibble_lut(raw_lut: &[f32], dim: usize, nbits: u8) -> Vec<f32> {
+    match nbits {
+        2 => {
+            let nibbles = dim / 2;
+            let mut out = vec![0.0f32; nibbles * 16];
+            for g in 0..nibbles {
+                let l0 = &raw_lut[2 * g * 4..(2 * g + 1) * 4];
+                let l1 = &raw_lut[(2 * g + 1) * 4..(2 * g + 2) * 4];
+                let dst = &mut out[g * 16..(g + 1) * 16];
+                for c0 in 0..4 {
+                    let v0 = l0[c0];
+                    let base = c0 << 2;
+                    for c1 in 0..4 {
+                        dst[base | c1] = v0 + l1[c1];
+                    }
+                }
+            }
+            out
+        },
+        1 => {
+            let nibbles = dim / 4;
+            let mut out = vec![0.0f32; nibbles * 16];
+            for g in 0..nibbles {
+                let l0 = &raw_lut[4 * g * 2..(4 * g + 1) * 2];
+                let l1 = &raw_lut[(4 * g + 1) * 2..(4 * g + 2) * 2];
+                let l2 = &raw_lut[(4 * g + 2) * 2..(4 * g + 3) * 2];
+                let l3 = &raw_lut[(4 * g + 3) * 2..(4 * g + 4) * 2];
+                let dst = &mut out[g * 16..(g + 1) * 16];
+                for b0 in 0..2 {
+                    for b1 in 0..2 {
+                        let s01 = l0[b0] + l1[b1];
+                        for b2 in 0..2 {
+                            let s012 = s01 + l2[b2];
+                            let base = (b0 << 3) | (b1 << 2) | (b2 << 1);
+                            dst[base] = s012 + l3[0];
+                            dst[base | 1] = s012 + l3[1];
+                        }
+                    }
+                }
+            }
+            out
+        },
+        _ => raw_lut.to_vec(),
+    }
 }
 
 /// Prepare the legacy per-token int8 quantization for native slice scoring.
-/// Four-bit batches use SIMD when available, with identical integer sums on
-/// the scalar fallback. The residual sum is restored to FP32 before adding
-/// the centroid score.
+/// Four-bit (and nibble-grouped 1-bit/2-bit) batches use SIMD when available,
+/// with identical integer sums on the scalar fallback. The residual sum is
+/// restored to FP32 before adding the centroid score.
 pub struct QuantizedResidualScorer {
     nbits: u8,
     packed_dim: usize,
+    nibble_lut: bool,
     lut: Vec<i8>,
     scale: f32,
 }
 
 impl QuantizedResidualScorer {
     pub fn new(query: &[f32], weights: &[f32], nbits: u8) -> Result<Self> {
+        Self::with_options(query, weights, nbits, None, false)
+    }
+
+    pub fn with_options(
+        query: &[f32],
+        weights: &[f32],
+        nbits: u8,
+        dim_scales: Option<&[f32]>,
+        nibble_lut: bool,
+    ) -> Result<Self> {
         let packed_dim = validate_dimensions(query, weights, nbits)?;
+        if let Some(scales) = dim_scales {
+            ensure!(scales.len() == query.len(), "Invalid residual_dim_scales length");
+        }
         ensure!(
             query.len() <= i32::MAX as usize / 127,
             "Int8 accumulator overflow"
         );
-        let (lut, scales) = int8_simd::build_int8_lut(
-            &bucket_scores(query, weights),
-            1,
-            query.len(),
-            weights.len(),
-            nbits,
-        );
+        let use_nibble = nibble_lut && nbits < 4;
+        let (lut, scale) = if use_nibble {
+            let mut raw = bucket_scores_scaled(query, weights, dim_scales);
+            reverse_lut_codes(&mut raw, nbits);
+            let nib = build_f32_nibble_lut(&raw, query.len(), nbits);
+            int8_simd::build_int8_nibble_lut(&nib)
+        } else {
+            let (lut, scales) = int8_simd::build_int8_lut(
+                &bucket_scores_scaled(query, weights, dim_scales),
+                1,
+                query.len(),
+                weights.len(),
+                nbits,
+            );
+            (lut, scales[0])
+        };
         Ok(Self {
             nbits,
             packed_dim,
+            nibble_lut: use_nibble,
             lut,
-            scale: scales[0],
+            scale,
         })
     }
 
@@ -136,10 +244,14 @@ impl QuantizedResidualScorer {
             packed.len() == self.packed_dim,
             "Invalid packed residual row width"
         );
-        let sum = match self.nbits {
-            2 => int8_simd::score_2bit(packed, &self.lut),
-            4 => int8_simd::score_one(packed, &self.lut),
-            _ => unreachable!("Validated quantization width"),
+        let sum = if self.nibble_lut || self.nbits == 4 {
+            int8_simd::score_one(packed, &self.lut)
+        } else {
+            match self.nbits {
+                1 => int8_simd::score_1bit(packed, &self.lut),
+                2 => int8_simd::score_2bit(packed, &self.lut),
+                _ => unreachable!("Validated quantization width"),
+            }
         };
         Ok(centroid_score + sum as f32 * self.scale)
     }
@@ -149,7 +261,7 @@ impl QuantizedResidualScorer {
             packed.len() % self.packed_dim == 0,
             "Invalid packed residual batch width"
         );
-        if self.nbits == 4 {
+        if self.nibble_lut || self.nbits == 4 {
             let sums = int8_simd::score_batch_4bit(
                 packed,
                 packed.len() / self.packed_dim,
@@ -167,6 +279,22 @@ impl QuantizedResidualScorer {
                 .collect()
         }
     }
+}
+
+pub(crate) fn score_1bit(residual: &[u8], lut: &[f32]) -> f32 {
+    let mut score = 0.0;
+    for (i, &packed) in residual.iter().enumerate() {
+        let offset = i * 16;
+        score += lut[offset + (packed >> 7) as usize]
+            + lut[offset + 2 + ((packed >> 6) & 1) as usize]
+            + lut[offset + 4 + ((packed >> 5) & 1) as usize]
+            + lut[offset + 6 + ((packed >> 4) & 1) as usize]
+            + lut[offset + 8 + ((packed >> 3) & 1) as usize]
+            + lut[offset + 10 + ((packed >> 2) & 1) as usize]
+            + lut[offset + 12 + ((packed >> 1) & 1) as usize]
+            + lut[offset + 14 + (packed & 1) as usize];
+    }
+    score
 }
 
 // Keep the legacy FP32 accumulation order (one sum per packed byte).
@@ -197,25 +325,33 @@ mod tests {
 
     #[test]
     fn quantized_native_batches_match_scalar() -> Result<()> {
-        for dim in [12, 96, 128, 260] {
-            for nbits in [2, 4] {
+        for dim in [16, 96, 128, 264] {
+            for nbits in [1, 2, 4] {
                 let query: Vec<f32> = (0..dim).map(|d| (d as f32 * 0.125).sin()).collect();
                 for weight_scale in [0.0, 0.125] {
                     let weights: Vec<f32> = (0..1 << nbits)
                         .map(|b| (b as f32 - 3.0) * weight_scale)
                         .collect();
-                    let scorer = QuantizedResidualScorer::new(&query, &weights, nbits)?;
-                    let packed: Vec<u8> = (0..scorer.packed_dim * 35)
-                        .map(|i| (i * 13 + i / 7) as u8)
-                        .collect();
-                    let expected: Vec<f32> = packed
-                        .chunks_exact(scorer.packed_dim)
-                        .map(|row| scorer.score(row, -0.5).unwrap())
-                        .collect();
-                    assert_eq!(scorer.score_rows(&packed, -0.5)?, expected);
-                    assert!(scorer.score_rows(&packed[1..], 0.0).is_err());
-                    assert!(scorer.score(&[], 0.0).is_err());
-                    assert!(scorer.score_rows(&[], 0.0)?.is_empty());
+                    for nibble in [false, true] {
+                        let scorer = QuantizedResidualScorer::with_options(
+                            &query,
+                            &weights,
+                            nbits,
+                            None,
+                            nibble,
+                        )?;
+                        let packed: Vec<u8> = (0..scorer.packed_dim * 35)
+                            .map(|i| (i * 13 + i / 7) as u8)
+                            .collect();
+                        let expected: Vec<f32> = packed
+                            .chunks_exact(scorer.packed_dim)
+                            .map(|row| scorer.score(row, -0.5).unwrap())
+                            .collect();
+                        assert_eq!(scorer.score_rows(&packed, -0.5)?, expected);
+                        assert!(scorer.score_rows(&packed[1..], 0.0).is_err());
+                        assert!(scorer.score(&[], 0.0).is_err());
+                        assert!(scorer.score_rows(&[], 0.0)?.is_empty());
+                    }
                 }
             }
         }
@@ -224,11 +360,13 @@ mod tests {
 
     #[test]
     fn packed_scores_match_explicit_bit_decode() -> Result<()> {
-        for dim in [128, 96, 12] {
+        for dim in [128, 96, 16] {
             let query: Vec<f32> = (0..dim).map(|d| (d as f32 * 0.125).sin()).collect();
-            for nbits in [2, 4] {
+            for nbits in [1, 2, 4] {
                 let weights: Vec<f32> = (0..1 << nbits).map(|b| b as f32 * 0.0625 - 0.5).collect();
                 let scorer = PackedResidualScorer::new(&query, &weights, nbits)?;
+                let nib_scorer =
+                    PackedResidualScorer::with_options(&query, &weights, nbits, None, true)?;
                 let values_per_byte = 8 / nbits as usize;
                 // Cover every possible stored byte, including asymmetric codes.
                 for byte in 0..=255u8 {
@@ -251,6 +389,7 @@ mod tests {
                         })
                         .sum();
                     assert!((scorer.score(&packed, 0.25)? - (reference + 0.25)).abs() < 1e-5);
+                    assert!((nib_scorer.score(&packed, 0.25)? - (reference + 0.25)).abs() < 1e-5);
                 }
                 assert!(scorer.score(&[], 0.0).is_err());
             }

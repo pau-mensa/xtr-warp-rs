@@ -3,6 +3,7 @@
 use super::dense::{CentroidLayout, CentroidTable};
 use super::posting_map::CpuPostingMap;
 use crate::storage::{
+    cap_codec::{load_dim_scales, HouseholderTransform},
     compacted::{open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
     npy::{read_floats, Dtype, NpyHeader},
@@ -26,6 +27,10 @@ pub struct CpuIndex {
     pub(super) weights: Vec<f32>,
     pub(super) pids: PidRows,
     pub(super) residuals: PostingBytes,
+    pub(super) cap_scales: Option<PostingBytes>,
+    pub(super) cap_householder: Option<HouseholderTransform>,
+    pub(super) centroid_alphas: Option<Vec<f32>>,
+    pub(super) dim_scales: Option<Vec<f32>>,
     pub(super) deleted: HashSet<i64>,
     pub(super) pole_u1: Vec<f32>,
     pub(super) doc_mean_norm: f32,
@@ -150,7 +155,20 @@ impl CpuIndex {
                 && header.shape == [metadata.num_embeddings, layout.packed_dim],
             "Compacted residual layout changed during load"
         );
-        let residuals = PostingBytes::load(&mut residual_file, &header, rows, mmap)?;
+        let residuals = PostingBytes::load(&mut residual_file, &header, rows.clone(), mmap)?;
+        let cap_scales = match &layout.cap_scales_path {
+            Some(path) => {
+                let mut cap_file = File::open(path)?;
+                let cap_header = NpyHeader::read(&mut cap_file)?;
+                ensure!(
+                    cap_header.dtype == Dtype::U8
+                        && cap_header.shape == [metadata.num_embeddings, 2],
+                    "Compacted cap_scales layout changed during load"
+                );
+                Some(PostingBytes::load(&mut cap_file, &cap_header, rows, mmap)?)
+            },
+            None => None,
+        };
         let centroids = read_floats(
             &index_path.join("centroids.npy"),
             &[metadata.num_centroids as i64, metadata.dim as i64],
@@ -162,6 +180,14 @@ impl CpuIndex {
             metadata.dim,
             metadata.doc_mean_norm,
         )?;
+        let (cap_householder, centroid_alphas) = if metadata.cap_codec.is_some() {
+            let h = HouseholderTransform::from_pole(&pole_u1);
+            let alphas = h.centroid_alphas(&centroids);
+            (Some(h), Some(alphas))
+        } else {
+            (None, None)
+        };
+        let dim_scales = load_dim_scales(index_path, metadata.dim, metadata.residual_dim_scales)?;
         let centroids = CentroidTable::new(centroids, metadata.dim, centroid_layout)?;
         let weights = read_floats(
             &index_path.join("bucket_weights.npy"),
@@ -177,6 +203,10 @@ impl CpuIndex {
             weights,
             pids,
             residuals,
+            cap_scales,
+            cap_householder,
+            centroid_alphas,
+            dim_scales,
             deleted,
             pole_u1,
             doc_mean_norm,
@@ -267,6 +297,8 @@ mod tests {
             doc_mean_norm: None,
             angular_kmeans: false,
             polar_prune: None,
+            cap_codec: None,
+            residual_dim_scales: false,
         }
         .save(path)?;
         let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
@@ -368,6 +400,8 @@ mod tests {
                 doc_mean_norm: None,
                 angular_kmeans: false,
                 polar_prune: None,
+                cap_codec: None,
+                residual_dim_scales: false,
             }
             .save(path)?;
             let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
