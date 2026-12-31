@@ -289,6 +289,7 @@ fn filter_chunks(
                 num_passages: kept_ids.len(),
                 num_embeddings: rows,
                 embedding_offset: row_offset,
+                embedding_sum: None,
             },
         )?;
         doc_offset = doc_offset

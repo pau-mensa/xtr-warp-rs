@@ -1,7 +1,7 @@
 //! Input conversion and token masking for CUDA retrieval.
 
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
-use cuda_device::{kernel, thread, warp};
+use cuda_device::{float::sqrt_rn_f32, kernel, thread, warp};
 
 #[kernel]
 pub unsafe fn xtr_convert_query(
@@ -47,5 +47,54 @@ pub unsafe fn xtr_mask_query_tokens(input: *const f32, output: *mut u8, dim: u32
     let valid = warp::any(nonzero);
     if lane == 0 {
         unsafe { *output.add(token) = u8::from(valid) };
+    }
+}
+
+#[kernel]
+pub unsafe fn xtr_query_pole_stats(
+    input: *const f32,
+    pole: *const f32,
+    out_rq: *mut f32,
+    out_active: *mut u8,
+    dim: u32,
+) {
+    let token = thread::blockIdx_x() as usize;
+    let lane = thread::threadIdx_x() as usize;
+    let row = unsafe { input.add(token * dim as usize) };
+    let mut nonzero = false;
+    let mut dot = 0.0f32;
+    let mut norm2 = 0.0f32;
+    let mut i = lane;
+    while i < dim as usize {
+        let q = unsafe { *row.add(i) };
+        let u = unsafe { *pole.add(i) };
+        nonzero |= q != 0.0;
+        dot += q * u;
+        norm2 += q * q;
+        i += 32;
+    }
+    let active = warp::any(nonzero);
+    dot += warp::shuffle_down_f32(dot, 16);
+    dot += warp::shuffle_down_f32(dot, 8);
+    dot += warp::shuffle_down_f32(dot, 4);
+    dot += warp::shuffle_down_f32(dot, 2);
+    dot += warp::shuffle_down_f32(dot, 1);
+    norm2 += warp::shuffle_down_f32(norm2, 16);
+    norm2 += warp::shuffle_down_f32(norm2, 8);
+    norm2 += warp::shuffle_down_f32(norm2, 4);
+    norm2 += warp::shuffle_down_f32(norm2, 2);
+    norm2 += warp::shuffle_down_f32(norm2, 1);
+    if lane == 0 {
+        let r_q = if active && norm2 > 0.0 {
+            let cos = (dot / sqrt_rn_f32(norm2)).clamp(-1.0, 1.0);
+            let sin2 = (1.0 - cos * cos).max(0.0);
+            sqrt_rn_f32(sin2)
+        } else {
+            0.0
+        };
+        unsafe {
+            *out_rq.add(token) = r_q;
+            *out_active.add(token) = u8::from(active);
+        }
     }
 }

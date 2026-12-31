@@ -142,6 +142,9 @@ pub unsafe fn xtr_finish_native_selection(
     nprobe: u32,
     t_prime: i64,
     threshold: f32,
+    token_nprobes: *const u32,
+    probe_offsets: *const u32,
+    probe_offset_base: u32,
 ) {
     static mut COUNTS: SharedArray<u32, RANK_BLOCK> = SharedArray::UNINIT;
     static mut SIZES: SharedArray<i64, RANK_BLOCK> = SharedArray::UNINIT;
@@ -150,19 +153,33 @@ pub unsafe fn xtr_finish_native_selection(
     let token = thread::blockIdx_x() as usize;
     let lane = thread::threadIdx_x() as usize;
     let keys = unsafe { top_keys.add(token * prefix as usize) };
-    let active = unsafe { *query_mask.add(token) != 0 && key_score(*keys) >= threshold };
+    let adaptive = !token_nprobes.is_null();
+    let tok_probe = if adaptive {
+        unsafe { *token_nprobes.add(token) as usize }
+    } else {
+        nprobe as usize
+    };
+    let active = (!adaptive || tok_probe > 0)
+        && unsafe { *query_mask.add(token) != 0 && key_score(*keys) >= threshold };
+    let out_base = if adaptive {
+        (unsafe { *probe_offsets.add(token) } - probe_offset_base) as usize
+    } else {
+        token * nprobe as usize
+    };
     let mut i = lane;
-    while i < nprobe as usize {
-        let pos = token * nprobe as usize + i;
+    while i < tok_probe {
+        let pos = out_base + i;
         unsafe {
-            let key = *keys.add(i);
-            *output_ids.add(pos) = if active {
-                (u32::MAX - key as u32) as i32
+            if active {
+                let key = *keys.add(i);
+                *output_ids.add(pos) = (u32::MAX - key as u32) as i32;
+                *output_scores.add(pos) = key_score(key);
+                *output_valid.add(pos) = 1;
             } else {
-                0
-            };
-            *output_scores.add(pos) = if active { key_score(key) } else { 0.0 };
-            *output_valid.add(pos) = u8::from(active);
+                *output_ids.add(pos) = 0;
+                *output_scores.add(pos) = 0.0;
+                *output_valid.add(pos) = 0;
+            }
         }
         i += RANK_BLOCK;
     }

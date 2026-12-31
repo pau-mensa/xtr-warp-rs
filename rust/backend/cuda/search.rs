@@ -4,11 +4,17 @@ use super::{
     query::{upload_prefix, QueryInput},
     ranges::{DevicePostingRanges, RangeShape, SearchRangeScratch},
     refine::{CudaPostingMap, RefineWorkspace},
-    selector::{DeviceSelection, ScoreRanker},
-    workspace::{rank_limits, SearchPlan, WorkspaceBudget, UPLOAD_CHUNK},
+    selector::{AdaptiveSelectionArgs, DeviceSelection, ScoreRanker},
+    workspace::{rank_limits, ProbeBudget, SearchPlan, WorkspaceBudget, UPLOAD_CHUNK},
     CudaIndex, CudaRuntime, DenseKernel, SelectionOptions,
 };
 use crate::backend::cpu::search::CpuSearchResult;
+#[cfg(feature = "native-python")]
+use crate::storage::pole::allocate_query_nprobes_from_rq;
+use crate::storage::pole::{
+    allocate_batch_nprobes, uses_per_token_nprobes, validate_stage1_skip_frac, AdaptiveProbePlan,
+    ProbeWeighting,
+};
 use crate::storage::posting_map::effective_refine_depth;
 use anyhow::{ensure, Context, Result};
 use cuda_core::{
@@ -34,6 +40,11 @@ pub struct CudaSearchOptions {
     /// Optional Stage-2 packed exact refinement shortlist depth.
     /// `None` or `Some(0)` disables refinement; positive values enforce `>= k`.
     pub refine_candidates: Option<usize>,
+    /// Per-token Stage-1 probe weighting (`Uniform` or `Rq2`).
+    pub probe_weighting: ProbeWeighting,
+    /// Optional fraction of lowest-`r_q` query tokens skipped in Stage 1 when
+    /// Stage-2 refinement is active (must be in `[0.0, 1.0)`).
+    pub stage1_skip_frac: f32,
 }
 
 impl Default for CudaSearchOptions {
@@ -51,6 +62,8 @@ impl Default for CudaSearchOptions {
             max_rows_per_query: 4_000_000,
             cuda_workspace_bytes: None,
             refine_candidates: None,
+            probe_weighting: ProbeWeighting::Uniform,
+            stage1_skip_frac: 0.0,
         }
     }
 }
@@ -149,20 +162,59 @@ impl CudaIndex {
         }
         let refine_depth = effective_refine_depth(options.refine_candidates, options.k)
             .min(self.documents.count as usize);
+        let adaptive_plan = self.compute_adaptive_plan(
+            queries,
+            batch,
+            tokens,
+            selection,
+            options,
+            refine_depth > 0,
+        )?;
+        let (probe_budget, adaptive) = match adaptive_plan {
+            Some(plan) => {
+                if plan.cells_per_query == 0 {
+                    return Ok(vec![CpuSearchResult::default(); batch]);
+                }
+                let budget = ProbeBudget {
+                    cells_per_query: Some(plan.cells_per_query),
+                    max_token_nprobe: plan.max_token_nprobe,
+                };
+                let dev = DeviceAdaptiveProbes::upload(&self.runtime, plan)?;
+                (budget, Some(dev))
+            },
+            None => (ProbeBudget::uniform(selection.nprobe), None),
+        };
         let posting_map = if refine_depth > 0 {
             Some(self.posting_map()?)
         } else {
             None
         };
-        let budget = WorkspaceBudget::new(self, &[], options, selection, subsets, false)?;
+        let budget = WorkspaceBudget::new(
+            self,
+            &[],
+            options,
+            selection,
+            probe_budget,
+            subsets,
+            false,
+        )?;
         budget.run(batch.min(options.batch_size), tokens, |plan| {
-            let workspace = SearchWorkspace::new(self, tokens, options, selection, plan, subsets)?;
+            let workspace = SearchWorkspace::new(
+                self,
+                tokens,
+                options,
+                selection,
+                probe_budget,
+                plan,
+                subsets,
+            )?;
             if plan.batch_selection {
                 self.search_batches(
                     queries,
                     batch,
                     tokens,
                     selection,
+                    adaptive.as_ref(),
                     &workspace,
                     posting_map.as_deref(),
                     subsets,
@@ -173,6 +225,7 @@ impl CudaIndex {
                     batch,
                     tokens,
                     selection,
+                    adaptive.as_ref(),
                     &workspace,
                     posting_map.as_deref(),
                     subsets,
@@ -182,12 +235,78 @@ impl CudaIndex {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn compute_adaptive_plan(
+        &self,
+        queries: QueryInput<'_>,
+        batch: usize,
+        tokens: usize,
+        selection: SelectionOptions,
+        options: &CudaSearchOptions,
+        stage2_active: bool,
+    ) -> Result<Option<AdaptiveProbePlan>> {
+        if !uses_per_token_nprobes(
+            options.probe_weighting,
+            options.stage1_skip_frac,
+            stage2_active,
+        ) {
+            return Ok(None);
+        }
+        let dim = self.metadata.dim;
+        let host_nprobes = match queries {
+            QueryInput::Host(values) => allocate_batch_nprobes(
+                values,
+                batch,
+                tokens,
+                dim,
+                &self.pole_u1,
+                selection.nprobe,
+                self.metadata.num_centroids,
+                options.probe_weighting,
+                options.stage1_skip_frac,
+                stage2_active,
+            ),
+            #[cfg(feature = "native-python")]
+            QueryInput::Device(buf, _stream) => {
+                let total_tokens = u32::try_from(
+                    batch
+                        .checked_mul(tokens)
+                        .context("CUDA query token count overflow")?,
+                )?;
+                let (r_q, active) = self.runtime.query.pole_stats(
+                    &self.runtime.compute_stream,
+                    buf,
+                    &self.pole_device,
+                    total_tokens,
+                    u32::try_from(dim)?,
+                )?;
+                let mut out = Vec::with_capacity(batch * tokens);
+                for q in 0..batch {
+                    let start = q * tokens;
+                    let end = start + tokens;
+                    out.extend(allocate_query_nprobes_from_rq(
+                        &r_q[start..end],
+                        &active[start..end],
+                        selection.nprobe,
+                        self.metadata.num_centroids,
+                        options.probe_weighting,
+                        options.stage1_skip_frac,
+                        stage2_active,
+                    ));
+                }
+                out
+            },
+        };
+        Ok(Some(AdaptiveProbePlan::build(host_nprobes, batch, tokens)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_batches(
         &self,
         queries: QueryInput<'_>,
         batch: usize,
         tokens: usize,
         selection: SelectionOptions,
+        adaptive: Option<&DeviceAdaptiveProbes>,
         workspace: &SearchWorkspace,
         posting_map: Option<&CudaPostingMap>,
         subsets: Option<&[Vec<i64>]>,
@@ -203,9 +322,18 @@ impl CudaIndex {
         }
         let mut output = Vec::with_capacity(batch);
         for first in (0..batch).step_by(batch_size) {
-            let input = first * width..(first + batch_size).min(batch) * width;
-            let shape =
-                RangeShape::for_queries(input.len(), self.metadata.dim, tokens, selection.nprobe)?;
+            let num_queries = batch_size.min(batch - first);
+            let input = first * width..(first + num_queries) * width;
+            let shape = match adaptive {
+                Some(a) => RangeShape::with_cells(num_queries, a.plan.cells_per_query)?,
+                None => RangeShape::for_queries(
+                    input.len(),
+                    self.metadata.dim,
+                    tokens,
+                    selection.nprobe,
+                )?,
+            };
+            let sel_args = adaptive.map(|a| a.batch_selection_args(first, num_queries, tokens));
             let results = self.runtime.with_posting_ranges(
                 &self.centroids,
                 &self.sizes,
@@ -215,6 +343,7 @@ impl CudaIndex {
                 tokens,
                 DenseKernel::Tile32x64,
                 selection,
+                sel_args,
                 &shape,
                 Some(&workspace.token.ranges),
                 |_, queries, selected, ranges| {
@@ -231,12 +360,15 @@ impl CudaIndex {
                             cells,
                             i * tokens,
                             tokens,
+                            selection.nprobe,
                         )?;
+                        let scatter_args = adaptive.map(|a| a.batch_scatter_args(first + i, tokens));
                         for start in (0..tokens).step_by(workspace.token.tile) {
                             let count = workspace.token.tile.min(tokens - start);
                             self.scatter_maxima(
                                 &workspace.token,
                                 &view,
+                                scatter_args,
                                 documents,
                                 subsets.is_some(),
                                 start,
@@ -297,6 +429,7 @@ impl CudaIndex {
         batch: usize,
         tokens: usize,
         selection: SelectionOptions,
+        adaptive: Option<&DeviceAdaptiveProbes>,
         workspace: &SearchWorkspace,
         posting_map: Option<&CudaPostingMap>,
         subsets: Option<&[Vec<i64>]>,
@@ -318,6 +451,7 @@ impl CudaIndex {
                         queries,
                         offset..offset + count * dim,
                         selection,
+                        adaptive.map(|a| (a, i, start, tokens)),
                         documents,
                         filter.is_some(),
                         |_, _, ranges| {
@@ -367,14 +501,26 @@ impl CudaIndex {
         query: QueryInput<'_>,
         span: Range<usize>,
         options: SelectionOptions,
+        adaptive_tile: Option<(&DeviceAdaptiveProbes, usize, usize, usize)>,
         documents: DocumentRange,
         filtered: bool,
         consume: impl FnOnce(&DeviceBuffer<f32>, &DeviceSelection, &QueryRanges) -> Result<T>,
     ) -> Result<T> {
         let dim = self.metadata.dim;
         let len = span.len();
-        let tokens = len / dim;
-        let shape = RangeShape::for_queries(len, dim, tokens, options.nprobe)?;
+        let tile_tokens = len / dim;
+        let (shape, sel_args, scatter_args) = match adaptive_tile {
+            Some((a, q_idx, start_tok, total_tokens)) => {
+                let (sel, tile_cells) = a.tile_selection_args(q_idx, start_tok, tile_tokens, total_tokens);
+                let sc = a.tile_scatter_args(q_idx, start_tok, total_tokens);
+                (RangeShape::with_cells(1, tile_cells)?, Some(sel), Some(sc))
+            },
+            None => (
+                RangeShape::for_queries(len, dim, tile_tokens, options.nprobe)?,
+                None,
+                None,
+            ),
+        };
         self.runtime
             .with_posting_ranges(
                 &self.centroids,
@@ -382,9 +528,10 @@ impl CudaIndex {
                 self.local_sizes.as_ref().unwrap_or(&self.sizes),
                 query,
                 span,
-                tokens,
+                tile_tokens,
                 DenseKernel::Tile32x64,
                 options,
+                sel_args,
                 &shape,
                 Some(&workspace.ranges),
                 |_, queries, selected, postings| {
@@ -394,10 +541,19 @@ impl CudaIndex {
                         0,
                         shape.cells_per_query as usize,
                         0,
-                        tokens,
+                        tile_tokens,
+                        options.nprobe,
                     )?;
                     self.enqueue_query_lut(queries, &workspace.lut, 0, len)?;
-                    self.scatter_maxima(workspace, &ranges, documents, filtered, 0, tokens)?;
+                    self.scatter_maxima(
+                        workspace,
+                        &ranges,
+                        scatter_args,
+                        documents,
+                        filtered,
+                        0,
+                        tile_tokens,
+                    )?;
                     consume(queries, selected, &ranges)
                 },
             )?
@@ -423,6 +579,7 @@ impl CudaIndex {
             options.selection.threshold.is_finite(),
             "Centroid threshold must be finite"
         );
+        validate_stage1_skip_frac(options.stage1_skip_frac)?;
         if let Some(subsets) = subsets {
             ensure!(
                 subsets.len() == 1 || subsets.len() == batch,
@@ -482,10 +639,12 @@ impl CudaIndex {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn scatter_maxima(
         &self,
         workspace: &TokenWorkspace,
         ranges: &QueryRanges,
+        adaptive: Option<AdaptiveScatterArgs>,
         documents: DocumentRange,
         filtered: bool,
         start: usize,
@@ -512,6 +671,8 @@ impl CudaIndex {
                 0
             },
             workspace.maxima.cu_deviceptr(),
+            adaptive.map_or(0, |a| a.token_cell_offsets),
+            adaptive.map_or(0, |a| a.cell_tokens),
         ];
         let packed_width = self.metadata.dim / (8 / usize::from(self.metadata.nbits));
         let mut values = [
@@ -522,6 +683,8 @@ impl CudaIndex {
             self.pid_width,
             documents.first,
             documents.count,
+            adaptive.map_or(0, |a| a.cell_offset_base),
+            adaptive.map_or(0, |a| a.token_base),
         ];
         let mut args = ptrs
             .iter_mut()
@@ -724,11 +887,13 @@ pub(super) struct SearchWorkspace {
 }
 
 impl SearchWorkspace {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         index: &CudaIndex,
         tokens: usize,
         options: &CudaSearchOptions,
         selection: SelectionOptions,
+        probe_budget: ProbeBudget,
         plan: SearchPlan,
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<Self> {
@@ -764,7 +929,15 @@ impl SearchWorkspace {
         // and used only on this allocation stream.
         unsafe {
             Ok(Self {
-                token: TokenWorkspace::new(index, tokens, options, selection, plan, subsets)?,
+                token: TokenWorkspace::new(
+                    index,
+                    tokens,
+                    options,
+                    selection,
+                    probe_budget,
+                    plan,
+                    subsets,
+                )?,
                 totals: DeviceBuffer::uninitialized_async(stream, docs + 1)?,
                 output: DeviceBuffer::uninitialized_async(stream, output_len)?,
                 deleted,
@@ -902,11 +1075,13 @@ pub(super) struct TokenWorkspace {
 }
 
 impl TokenWorkspace {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         index: &CudaIndex,
         tokens: usize,
         options: &CudaSearchOptions,
         selection: SelectionOptions,
+        probe_budget: ProbeBudget,
         plan: SearchPlan,
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<Self> {
@@ -924,6 +1099,7 @@ impl TokenWorkspace {
         let stream = &index.runtime.compute_stream;
         let filter_len = subsets.map_or(0, |sets| sets.iter().map(Vec::len).max().unwrap_or(0));
         let filter_upload = DeviceBuffer::zeroed(stream, filter_len.min(docs).min(UPLOAD_CHUNK))?;
+        let cells_per_query = probe_budget.cells_for(lut_tokens, selection.nprobe);
         // SAFETY: the scatter and LUT kernels use only initialized regions
         // and all work uses the allocation stream.
         unsafe {
@@ -942,6 +1118,8 @@ impl TokenWorkspace {
                     lut_tokens,
                     if plan.batch_selection { plan.batch } else { 1 },
                     selection,
+                    probe_budget.max_token_nprobe,
+                    cells_per_query,
                 )?,
                 tile,
                 score_grid,
@@ -963,6 +1141,122 @@ impl DocumentRange {
             0
         } else {
             ptr + u64::from(self.first) * size_of::<i64>() as u64
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdaptiveScatterArgs {
+    pub(super) token_cell_offsets: u64,
+    pub(super) cell_tokens: u64,
+    pub(super) cell_offset_base: u32,
+    pub(super) token_base: u32,
+}
+
+pub(super) struct DeviceAdaptiveProbes {
+    pub(super) plan: AdaptiveProbePlan,
+    token_nprobes: DeviceBuffer<u32>,
+    batch_probe_offsets: DeviceBuffer<u32>,
+    local_offsets: DeviceBuffer<u32>,
+    cell_tokens: DeviceBuffer<u32>,
+}
+
+impl DeviceAdaptiveProbes {
+    pub(super) fn upload(runtime: &CudaRuntime, plan: AdaptiveProbePlan) -> Result<Self> {
+        let stream = &runtime.compute_stream;
+        let token_nprobes = DeviceBuffer::from_host(stream, &plan.token_nprobes)?;
+        let batch_probe_offsets = DeviceBuffer::from_host(stream, &plan.batch_probe_offsets)?;
+        let local_offsets = DeviceBuffer::from_host(stream, &plan.local_offsets)?;
+        let cell_tokens = DeviceBuffer::from_host(stream, &plan.cell_tokens)?;
+        Ok(Self {
+            plan,
+            token_nprobes,
+            batch_probe_offsets,
+            local_offsets,
+            cell_tokens,
+        })
+    }
+
+    #[cfg(feature = "native-python")]
+    pub(super) fn upload_ref(runtime: &CudaRuntime, plan: &AdaptiveProbePlan) -> Result<Self> {
+        Self::upload(
+            runtime,
+            AdaptiveProbePlan {
+                token_nprobes: plan.token_nprobes.clone(),
+                max_token_nprobe: plan.max_token_nprobe,
+                cells_per_query: plan.cells_per_query,
+                local_offsets: plan.local_offsets.clone(),
+                batch_probe_offsets: plan.batch_probe_offsets.clone(),
+                cell_tokens: plan.cell_tokens.clone(),
+            },
+        )
+    }
+
+    pub(super) fn batch_selection_args(
+        &self,
+        first_query: usize,
+        num_queries: usize,
+        tokens: usize,
+    ) -> AdaptiveSelectionArgs {
+        let tok_off = (first_query * tokens * size_of::<u32>()) as u64;
+        AdaptiveSelectionArgs {
+            token_nprobes: self.token_nprobes.cu_deviceptr() + tok_off,
+            probe_offsets: self.batch_probe_offsets.cu_deviceptr() + tok_off,
+            probe_offset_base: (first_query * self.plan.cells_per_query) as u32,
+            max_token_nprobe: self.plan.max_token_nprobe,
+            total_cells: num_queries * self.plan.cells_per_query,
+        }
+    }
+
+    pub(super) fn tile_selection_args(
+        &self,
+        query: usize,
+        start_token: usize,
+        count_tokens: usize,
+        tokens: usize,
+    ) -> (AdaptiveSelectionArgs, usize) {
+        let tok_off = ((query * tokens + start_token) * size_of::<u32>()) as u64;
+        let q_off_base = query * (tokens + 1);
+        let tile_cell_base = self.plan.local_offsets[q_off_base + start_token];
+        let tile_cell_end = self.plan.local_offsets[q_off_base + start_token + count_tokens];
+        let tile_cells = (tile_cell_end - tile_cell_base) as usize;
+        let args = AdaptiveSelectionArgs {
+            token_nprobes: self.token_nprobes.cu_deviceptr() + tok_off,
+            probe_offsets: self.batch_probe_offsets.cu_deviceptr() + tok_off,
+            probe_offset_base: (query * self.plan.cells_per_query) as u32 + tile_cell_base,
+            max_token_nprobe: self.plan.max_token_nprobe,
+            total_cells: tile_cells,
+        };
+        (args, tile_cells)
+    }
+
+    pub(super) fn batch_scatter_args(&self, query: usize, tokens: usize) -> AdaptiveScatterArgs {
+        AdaptiveScatterArgs {
+            token_cell_offsets: self.local_offsets.cu_deviceptr()
+                + (query * (tokens + 1) * size_of::<u32>()) as u64,
+            cell_tokens: self.cell_tokens.cu_deviceptr()
+                + (query * self.plan.cells_per_query * size_of::<u32>()) as u64,
+            cell_offset_base: 0,
+            token_base: 0,
+        }
+    }
+
+    pub(super) fn tile_scatter_args(
+        &self,
+        query: usize,
+        start_token: usize,
+        tokens: usize,
+    ) -> AdaptiveScatterArgs {
+        let q_off_base = query * (tokens + 1);
+        let tile_cell_base = self.plan.local_offsets[q_off_base + start_token];
+        AdaptiveScatterArgs {
+            token_cell_offsets: self.local_offsets.cu_deviceptr()
+                + ((q_off_base + start_token) * size_of::<u32>()) as u64,
+            cell_tokens: self.cell_tokens.cu_deviceptr()
+                + ((query * self.plan.cells_per_query + tile_cell_base as usize)
+                    * size_of::<u32>()) as u64,
+            cell_offset_base: tile_cell_base,
+            token_base: start_token as u32,
         }
     }
 }
@@ -992,6 +1286,7 @@ impl QueryRanges {
         cells: usize,
         first_token: usize,
         tokens: usize,
+        nprobe: usize,
     ) -> Result<Self> {
         let range = first_cell..first_cell + cells;
         Ok(Self {
@@ -1003,7 +1298,7 @@ impl QueryRanges {
                 .mse
                 .slice(first_token..first_token + tokens)?
                 .cu_deviceptr(),
-            nprobe: u32::try_from(cells / tokens)?,
+            nprobe: u32::try_from(nprobe)?,
         })
     }
 }

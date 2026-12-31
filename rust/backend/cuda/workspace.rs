@@ -2,7 +2,7 @@
 
 use super::{
     refine::RefineWorkspace,
-    selector::{selection_scratch_per_token, ScoreRanker},
+    selector::{selection_scratch_bytes, ScoreRanker},
     CudaIndex, CudaRuntime, CudaSearchOptions, SelectionOptions,
 };
 use crate::storage::posting_map::effective_refine_depth;
@@ -22,9 +22,33 @@ pub(super) struct SearchPlan {
     pub(super) batch_selection: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProbeBudget {
+    pub(super) cells_per_query: Option<usize>,
+    pub(super) max_token_nprobe: usize,
+}
+
+impl ProbeBudget {
+    pub(super) fn uniform(nprobe: usize) -> Self {
+        Self {
+            cells_per_query: None,
+            max_token_nprobe: nprobe,
+        }
+    }
+
+    pub(super) fn cells_for(self, tokens: usize, nprobe: usize) -> usize {
+        match self.cells_per_query {
+            Some(total) => total.min(tokens.saturating_mul(self.max_token_nprobe)),
+            None => tokens.saturating_mul(nprobe),
+        }
+    }
+}
+
 pub(super) struct WorkspaceBudget<'a> {
     devices: Vec<(&'a CudaRuntime, usize)>,
-    selection_per_token: usize,
+    selection: SelectionOptions,
+    probe_budget: ProbeBudget,
+    dim: usize,
     lut_per_token: usize,
     documents: u32,
     k: usize,
@@ -37,11 +61,13 @@ pub(super) struct WorkspaceBudget<'a> {
 }
 
 impl<'a> WorkspaceBudget<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         primary: &'a CudaIndex,
         secondary: &'a [CudaIndex],
         search: &CudaSearchOptions,
         selection: SelectionOptions,
+        probe_budget: ProbeBudget,
         subsets: Option<&[Vec<i64>]>,
         hybrid: bool,
     ) -> Result<Self> {
@@ -64,11 +90,9 @@ impl<'a> WorkspaceBudget<'a> {
         let dim = primary.metadata.dim;
         Ok(Self {
             devices,
-            // Posting descriptors, including their two per-query i64 scalars
-            // (accounted for separately), and one possible FP32 query upload.
-            selection_per_token: selection_scratch_per_token(u32::try_from(centroids)?, selection)?
-                + selection.nprobe * 32
-                + dim * size_of::<f32>(),
+            selection,
+            probe_budget,
+            dim,
             lut_per_token: dim * primary.weights.len() * size_of::<f32>(),
             documents,
             k,
@@ -223,11 +247,22 @@ impl<'a> WorkspaceBudget<'a> {
         } else {
             (plan.tokens, 1, plan.tokens)
         };
+        let cells_per_query = self.probe_budget.cells_for(lut_tokens, self.selection.nprobe);
+        let total_cells = selection_batch.saturating_mul(cells_per_query);
+        let selection_bytes = selection_scratch_bytes(
+            u32::try_from(self.centroids)?,
+            self.selection,
+            self.probe_budget.max_token_nprobe,
+            query_rows,
+            total_cells,
+        )?
+        .saturating_add(total_cells.saturating_mul(32))
+        .saturating_add(query_rows.saturating_mul(self.dim * size_of::<f32>()));
         let maxima = docs.saturating_mul(plan.tokens).saturating_mul(4);
         let token_scratch = [
             maxima,
             lut_tokens.saturating_mul(self.lut_per_token),
-            query_rows.saturating_mul(self.selection_per_token),
+            selection_bytes,
             selection_batch.saturating_mul(16),
             self.filter_ids
                 .map_or(0, |ids| docs + ids.min(docs).min(UPLOAD_CHUNK) * 8),

@@ -594,6 +594,8 @@ class XTRWarp:
         *,
         cuda_workspace_bytes: int | None = None,
         refine_candidates: int | None = None,
+        probe_weighting: str = "rq2",
+        stage1_skip_frac: float = 0.0,
     ) -> list[list[tuple[int, float]]]:
         """Search with a padded array or a list of variable-length queries.
 
@@ -616,6 +618,12 @@ class XTRWarp:
             raise ValueError(message)
         if refine_candidates is not None and refine_candidates < 0:
             message = "refine_candidates must be nonnegative"
+            raise ValueError(message)
+        if probe_weighting not in {"uniform", "rq2"}:
+            message = f"probe_weighting must be 'uniform' or 'rq2', got {probe_weighting!r}"
+            raise ValueError(message)
+        if not math.isfinite(stage1_skip_frac) or not (0.0 <= stage1_skip_frac < 1.0):
+            message = "stage1_skip_frac must be finite and in [0.0, 1.0)"
             raise ValueError(message)
         round_half = self._precision == "float16"
         ragged = isinstance(queries_embeddings, (list, tuple))
@@ -663,6 +671,8 @@ class XTRWarp:
             max_candidates=max_candidates,
             subsets=subsets,
             refine_candidates=refine_candidates,
+            probe_weighting=probe_weighting,
+            stage1_skip_frac=float(stage1_skip_frac),
         )
         if self.device == "cpu":
             return self._searcher.search(

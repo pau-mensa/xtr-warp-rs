@@ -122,6 +122,7 @@ pub(super) fn fit(
         num_centroids: count,
         dim,
         created_at: String::new(),
+        doc_mean_norm: None,
     })
 }
 

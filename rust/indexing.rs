@@ -21,7 +21,8 @@ use crate::storage::{
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
     embedding_source::{EmbeddingRange, NpyEmbeddingSource, SourceFileStamp},
     metadata::IndexMetadata,
-    npy::{read_floats, write_header, Dtype},
+    npy::{read_floats, read_integer_vector, write_header, Dtype},
+    pole::{estimate_pole_from_centroids, pole_from_sum, write_pole},
     posting_publish::{new_stage, read_guard, stage_file, IndexWriter, MaintenanceFiles},
     sync_dir, sync_file,
 };
@@ -359,6 +360,7 @@ fn build(
     let mut doc_offset = 0usize;
     let mut row_offset = 0usize;
     let mut completed = 0usize;
+    let mut total_embedding_sum: Option<Vec<f64>> = Some(vec![0.0; codec.dim]);
     for chunk in 0..num_chunks {
         let expected_docs = chunk_size.min(docs - doc_offset);
         let Some(stats) = ChunkMetadata::verified(
@@ -372,6 +374,21 @@ fn build(
         else {
             break;
         };
+        if stats.num_embeddings > 0 {
+            if let (Some(total), Some(chunk_sum)) =
+                (total_embedding_sum.as_mut(), stats.embedding_sum.as_deref())
+            {
+                if chunk_sum.len() == codec.dim {
+                    for (acc, &val) in total.iter_mut().zip(chunk_sum) {
+                        *acc += val;
+                    }
+                } else {
+                    total_embedding_sum = None;
+                }
+            } else {
+                total_embedding_sum = None;
+            }
+        }
         doc_offset += stats.num_passages;
         row_offset = row_offset
             .checked_add(stats.num_embeddings)
@@ -393,6 +410,21 @@ fn build(
                 options.compression_batch_size,
                 ChunkOutput::sequential(doc_offset, row_offset),
             )?;
+            if stats.num_embeddings > 0 {
+                if let (Some(total), Some(chunk_sum)) =
+                    (total_embedding_sum.as_mut(), stats.embedding_sum.as_deref())
+                {
+                    if chunk_sum.len() == codec.dim {
+                        for (acc, &val) in total.iter_mut().zip(chunk_sum) {
+                            *acc += val;
+                        }
+                    } else {
+                        total_embedding_sum = None;
+                    }
+                } else {
+                    total_embedding_sum = None;
+                }
+            }
             doc_offset = doc_offset
                 .checked_add(stats.num_passages)
                 .context("Document offset overflow")?;
@@ -435,6 +467,19 @@ fn build(
             && usize::try_from(stats.total_embeddings)? == row_offset,
         "Posting counts do not match encoded chunks"
     );
+    let (pole_u1, doc_mean_norm) = if let Some(sum) = total_embedding_sum.filter(|_| row_offset > 0)
+    {
+        pole_from_sum(&sum, row_offset)
+    } else {
+        let centroids = read_floats(
+            &stage_path.join("centroids.npy"),
+            &[i64::try_from(codec.num_centroids)?, i64::try_from(codec.dim)?],
+        )?;
+        let sizes = read_integer_vector(&stage_path.join("sizes.compacted.npy"))?;
+        estimate_pole_from_centroids(&centroids, &sizes, codec.dim)
+    };
+    write_pole(&stage_path, &pole_u1)?;
+
     let metadata = IndexMetadata {
         num_chunks,
         nbits: codec.nbits,
@@ -446,6 +491,7 @@ fn build(
         num_centroids: codec.num_centroids,
         dim: codec.dim,
         created_at: plan.created_at,
+        doc_mean_norm: Some(doc_mean_norm),
     };
     prepared.publish(
         &writer,
@@ -453,6 +499,7 @@ fn build(
         MaintenanceFiles {
             incremental_start: Some(0),
             publish_codec: true,
+            pole: true,
             ..MaintenanceFiles::default()
         },
     )?;
@@ -604,13 +651,16 @@ fn write_chunk(
             pids.write_all(&i64::try_from(pid)?.to_le_bytes())?;
         }
     }
+    let mut embedding_sum = vec![0.0f64; codec.dim];
     for block in blocks {
         for &len in &block.doclens {
             doclens.write_all(&len.to_le_bytes())?;
         }
         let dtype = block.dtype();
         for bytes in block.batches(compression_batch_size)? {
-            let values = decode_half_values(dtype, &bytes?);
+            let bytes = bytes?;
+            accumulate_f64_sum(dtype, &bytes, codec.dim, &mut embedding_sum);
+            let values = decode_half_values(dtype, &bytes);
             let (batch_codes, encoded) = encoder.encode(&values, output.norms.is_some())?;
             for code in batch_codes {
                 codes.write_all(&code.to_le_bytes())?;
@@ -631,9 +681,60 @@ fn write_chunk(
         num_passages: documents,
         num_embeddings: rows,
         embedding_offset: output.row_offset,
+        embedding_sum: (rows > 0).then_some(embedding_sum),
     };
     metadata.commit(stage, &paths)?;
     Ok(metadata)
+}
+
+fn accumulate_f64_sum(dtype: Dtype, bytes: &[u8], dim: usize, sum: &mut [f64]) {
+    if dim == 0 {
+        return;
+    }
+    match dtype {
+        Dtype::U8 => {
+            for row in bytes.chunks_exact(dim) {
+                for (acc, &v) in sum.iter_mut().zip(row) {
+                    *acc += f64::from(v);
+                }
+            }
+        },
+        Dtype::I32 => {
+            for row in bytes.chunks_exact(dim * 4) {
+                for (acc, chunk) in sum.iter_mut().zip(row.chunks_exact(4)) {
+                    *acc += f64::from(i32::from_ne_bytes(chunk.try_into().unwrap()));
+                }
+            }
+        },
+        Dtype::I64 => {
+            for row in bytes.chunks_exact(dim * 8) {
+                for (acc, chunk) in sum.iter_mut().zip(row.chunks_exact(8)) {
+                    *acc += i64::from_ne_bytes(chunk.try_into().unwrap()) as f64;
+                }
+            }
+        },
+        Dtype::F16 => {
+            for row in bytes.chunks_exact(dim * 2) {
+                for (acc, chunk) in sum.iter_mut().zip(row.chunks_exact(2)) {
+                    *acc += f64::from(f16::from_bits(u16::from_ne_bytes(chunk.try_into().unwrap())).to_f32());
+                }
+            }
+        },
+        Dtype::F32 => {
+            for row in bytes.chunks_exact(dim * 4) {
+                for (acc, chunk) in sum.iter_mut().zip(row.chunks_exact(4)) {
+                    *acc += f64::from(f32::from_ne_bytes(chunk.try_into().unwrap()));
+                }
+            }
+        },
+        Dtype::F64 => {
+            for row in bytes.chunks_exact(dim * 8) {
+                for (acc, chunk) in sum.iter_mut().zip(row.chunks_exact(8)) {
+                    *acc += f64::from_ne_bytes(chunk.try_into().unwrap());
+                }
+            }
+        },
+    }
 }
 
 fn decode_half_values(dtype: Dtype, bytes: &[u8]) -> Vec<f16> {
@@ -665,7 +766,6 @@ fn decode_half_values(dtype: Dtype, bytes: &[u8]) -> Vec<f16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::npy::read_integer_vector;
     use std::fs::OpenOptions;
 
     fn array(root: &Path, name: &str, dtype: Dtype, shape: &[usize], bytes: &[u8]) -> Result<()> {
@@ -689,6 +789,7 @@ mod tests {
             num_centroids: 2,
             dim: 8,
             created_at: String::new(),
+            doc_mean_norm: None,
         };
         metadata.save(&codec)?;
         let mut centers = [0f32; 16];

@@ -4,11 +4,12 @@ use super::{
     index::DocumentIds,
     query::QueryInput,
     search::{
-        query_subset, CpuPosting, DocumentRange, QueryRanges, SearchWorkspace, TokenWorkspace,
+        query_subset, CpuPosting, DeviceAdaptiveProbes, DocumentRange, QueryRanges,
+        SearchWorkspace, TokenWorkspace,
     },
     selector::DeviceSelection,
     transfer::copy_device_prefix,
-    workspace::{SearchPlan, WorkspaceBudget, UPLOAD_CHUNK},
+    workspace::{ProbeBudget, SearchPlan, WorkspaceBudget, UPLOAD_CHUNK},
     CudaIndex, CudaSearchOptions, SelectionOptions,
 };
 use crate::backend::cpu::{
@@ -161,6 +162,37 @@ impl ShardedIndex {
         }
         let refine_depth = effective_refine_depth(options.refine_candidates, options.k)
             .min(primary.documents.count as usize);
+        let stage2_active = refine_depth > 0;
+        let adaptive_plan = primary.compute_adaptive_plan(
+            queries,
+            batch,
+            tokens,
+            selection,
+            options,
+            stage2_active,
+        )?;
+        let (probe_budget, primary_adaptive, secondary_adaptive) = match adaptive_plan {
+            Some(plan) => {
+                if plan.cells_per_query == 0 {
+                    return Ok(vec![CpuSearchResult::default(); batch]);
+                }
+                let budget = ProbeBudget {
+                    cells_per_query: Some(plan.cells_per_query),
+                    max_token_nprobe: plan.max_token_nprobe,
+                };
+                let sec = others
+                    .iter()
+                    .map(|shard| Ok(Some(DeviceAdaptiveProbes::upload_ref(&shard.runtime, &plan)?)))
+                    .collect::<Result<Vec<_>>>()?;
+                let pri = DeviceAdaptiveProbes::upload(&primary.runtime, plan)?;
+                (budget, Some(pri), sec)
+            },
+            None => (
+                ProbeBudget::uniform(selection.nprobe),
+                None,
+                others.iter().map(|_| None).collect(),
+            ),
+        };
         if refine_depth > 0 {
             let stage1_options = CudaSearchOptions {
                 k: refine_depth,
@@ -176,12 +208,25 @@ impl ShardedIndex {
                 tokens,
                 &stage1_options,
                 selection,
+                probe_budget,
+                primary_adaptive.as_ref(),
+                &secondary_adaptive,
                 subsets,
             )?;
             return self.refine_shortlists(primary, others, queries, tokens, options.k, shortlists);
         }
         self.search_stage1(
-            primary, others, queries, batch, tokens, options, selection, subsets,
+            primary,
+            others,
+            queries,
+            batch,
+            tokens,
+            options,
+            selection,
+            probe_budget,
+            primary_adaptive.as_ref(),
+            &secondary_adaptive,
+            subsets,
         )
     }
 
@@ -195,6 +240,9 @@ impl ShardedIndex {
         tokens: usize,
         options: &CudaSearchOptions,
         selection: SelectionOptions,
+        probe_budget: ProbeBudget,
+        primary_adaptive: Option<&DeviceAdaptiveProbes>,
+        secondary_adaptive: &[Option<DeviceAdaptiveProbes>],
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<Vec<CpuSearchResult>> {
         let budget = WorkspaceBudget::new(
@@ -202,12 +250,24 @@ impl ShardedIndex {
             others,
             options,
             selection,
+            probe_budget,
             subsets,
             self.cpu.is_some(),
         )?;
         budget.run(batch.min(options.batch_size), tokens, |plan| {
             self.search_with_plan(
-                primary, others, queries, batch, tokens, options, selection, plan, subsets,
+                primary,
+                others,
+                queries,
+                batch,
+                tokens,
+                options,
+                selection,
+                probe_budget,
+                primary_adaptive,
+                secondary_adaptive,
+                plan,
+                subsets,
             )
         })
     }
@@ -347,16 +407,29 @@ impl ShardedIndex {
         tokens: usize,
         options: &CudaSearchOptions,
         selection: SelectionOptions,
+        probe_budget: ProbeBudget,
+        primary_adaptive: Option<&DeviceAdaptiveProbes>,
+        secondary_adaptive: &[Option<DeviceAdaptiveProbes>],
         plan: SearchPlan,
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<Vec<CpuSearchResult>> {
         let dim = self.dim();
         let width = tokens * dim;
-        let workspace = SearchWorkspace::new(primary, tokens, options, selection, plan, subsets)?;
+        let workspace = SearchWorkspace::new(
+            primary,
+            tokens,
+            options,
+            selection,
+            probe_budget,
+            plan,
+            subsets,
+        )?;
         let tile = workspace.token.tile;
         let secondary = others
             .iter()
-            .map(|index| TokenWorkspace::new(index, tokens, options, selection, plan, subsets))
+            .map(|index| {
+                TokenWorkspace::new(index, tokens, options, selection, probe_budget, plan, subsets)
+            })
             .collect::<Result<Vec<_>>>()?;
         let incoming = if others.is_empty() {
             None
@@ -407,16 +480,22 @@ impl ShardedIndex {
                         queries,
                         span.clone(),
                         selection,
+                        primary_adaptive.map(|a| (a, i, start, tokens)),
                         documents,
                         filter.is_some(),
                         |device_query, selected, ranges| {
                             if let Some(incoming) = &incoming {
-                                for (index, scratch) in others.iter().zip(&secondary) {
+                                for ((index, scratch), shard_adaptive) in others
+                                    .iter()
+                                    .zip(&secondary)
+                                    .zip(secondary_adaptive)
+                                {
                                     index.with_scored_tile(
                                         scratch,
                                         queries,
                                         span.clone(),
                                         selection,
+                                        shard_adaptive.as_ref().map(|a| (a, i, start, tokens)),
                                         documents,
                                         filter.is_some(),
                                         |_, _, _| {
@@ -448,6 +527,7 @@ impl ShardedIndex {
                                     device_query,
                                     span,
                                     selection,
+                                    primary_adaptive.map(|a| (&a.plan, i, start, tokens)),
                                     selected,
                                     ranges,
                                     upload,
@@ -485,6 +565,7 @@ fn score_cpu_tile(
     device_query: &DeviceBuffer<f32>,
     span: Range<usize>,
     options: SelectionOptions,
+    adaptive_tile: Option<(&crate::storage::pole::AdaptiveProbePlan, usize, usize, usize)>,
     selected: &DeviceSelection,
     ranges: &QueryRanges,
     upload: &DeviceBuffer<CpuPosting>,
@@ -500,7 +581,19 @@ fn score_cpu_tile(
         },
     };
     for (token, embedding) in tile_query.chunks_exact(dim).enumerate() {
-        let cells = token * options.nprobe..(token + 1) * options.nprobe;
+        let cells = match adaptive_tile {
+            Some((plan, q_idx, start_tok, total_tokens)) => {
+                let q_base = q_idx * (total_tokens + 1);
+                let tile_base = plan.local_offsets[q_base + start_tok];
+                let lo = (plan.local_offsets[q_base + start_tok + token] - tile_base) as usize;
+                let hi = (plan.local_offsets[q_base + start_tok + token + 1] - tile_base) as usize;
+                lo..hi
+            },
+            None => token * options.nprobe..(token + 1) * options.nprobe,
+        };
+        if cells.is_empty() {
+            continue;
+        }
         cpu.score_selected_token(
             embedding,
             &selected.ids[cells.clone()],
@@ -566,6 +659,9 @@ mod tests {
                 residuals: DeviceBuffer::from_host(stream, &packed)?,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
                 deleted: HashSet::new(),
+                pole_u1: vec![0.0; 2],
+                pole_device: DeviceBuffer::from_host(stream, &[0.0f32; 2])?,
+                doc_mean_norm: 0.0,
                 document_ids: DocumentIds::Dense(9),
                 documents: DeviceDocumentIds {
                     count: 9,
@@ -583,6 +679,7 @@ mod tests {
                     num_centroids: 2,
                     dim: 2,
                     created_at: String::new(),
+                    doc_mean_norm: None,
                 },
                 runtime,
             })
@@ -636,6 +733,7 @@ mod tests {
             &index.cuda[1..],
             &constrained,
             constrained.selection,
+            ProbeBudget::uniform(constrained.selection.nprobe),
             None,
             false,
         )?;
@@ -655,6 +753,7 @@ mod tests {
             &index.cuda[1..],
             &options,
             options.selection,
+            ProbeBudget::uniform(options.selection.nprobe),
             None,
             false,
         )?

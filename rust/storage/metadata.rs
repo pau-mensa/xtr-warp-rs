@@ -14,6 +14,10 @@ pub struct IndexMetadata {
     pub num_centroids: usize,
     pub dim: usize,
     pub created_at: String,
+    /// L2 norm of the corpus mean embedding (`||mu_D||_2`), persisted alongside
+    /// `pole_u1.npy`. Absent (`None`) on v3.0.0 and older indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_mean_norm: Option<f32>,
 }
 
 impl IndexMetadata {
