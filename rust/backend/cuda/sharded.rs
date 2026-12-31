@@ -370,8 +370,16 @@ impl ShardedIndex {
                     primary.combine_refine_maxima(&primary_maxima, &incoming, total_entries)?;
                 }
             }
-            let mut combined = primary_maxima.to_host_vec(&primary.runtime.compute_stream)?;
+            let combined_tm = primary_maxima.to_host_vec(&primary.runtime.compute_stream)?;
             let mask = primary_mask.to_host_vec(&primary.runtime.compute_stream)?;
+            // GPU refinement writes token-major `[t * num_cands + cand_idx]`; transpose
+            // to candidate-major `[cand_idx * tokens + t]` for CPU shard merging and sum.
+            let mut combined = vec![f32::NEG_INFINITY; total_entries];
+            for t in 0..tokens {
+                for cand_idx in 0..num_cands {
+                    combined[cand_idx * tokens + t] = combined_tm[t * num_cands + cand_idx];
+                }
+            }
 
             if let (Some(cpu), Some(host_q)) = (&self.cpu, cpu_queries.as_deref()) {
                 cpu.refine_token_maxima(&host_q[span], tokens, &pids, &mut combined)?;
@@ -494,6 +502,7 @@ impl ShardedIndex {
                         primary_adaptive.map(|a| (a, i, start, tokens)),
                         documents,
                         filter.is_some(),
+                        false,
                         |device_query, selected, ranges| {
                             if let Some(incoming) = &incoming {
                                 for ((index, scratch), shard_adaptive) in
@@ -507,6 +516,7 @@ impl ShardedIndex {
                                         shard_adaptive.as_ref().map(|a| (a, i, start, tokens)),
                                         documents,
                                         filter.is_some(),
+                                        true,
                                         |_, _, _| {
                                             copy_device_prefix(
                                                 &scratch.maxima,

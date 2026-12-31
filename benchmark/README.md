@@ -1,235 +1,100 @@
-# Benchmark Suite
+# XTR-WARP Benchmark Suite
 
-## Quick Start
+Reproducible evaluation harness for the 10-dataset, 4-anisotropy-regime benchmark suite and cumulative v3.0.0 → v3.1.0 ablations.
 
-For an installed-wheel search comparison, use [release_search.py](release_search.py)
-with saved indexes and query embeddings. It uses `psutil` for RSS and
-`nvidia-ml-py` for GPU memory. The [pre-release report](baselines/pre-release-ee01b1e.md)
-records the sample sizes, settings, and measurements for nine datasets.
+## Suite Design
 
-```bash
-python benchmark/release_search.py quora .indices/quora /tmp/quora-cuda.json \
-  --device cuda:0 --queries 512 --quality
-```
+The suite spans 102.4M document tokens across four embedding anisotropy regimes ($\|\mu_D\|_2 \in [0.033, 0.977]$):
 
-Use an environment with the local XTR-WARP CPU or CUDA extension installed, plus
-`psutil`, `pyyaml` and `ranx`. Query caches are NumPy arrays at
-`embeddings/<dataset>/queries_embeddings_<dataset>.npy`. Document embeddings
-use paired `.npy` and `.doclens.npy` chunks in the same directory. To reuse a
-saved index, pass `--reuse-index`.
-
-The cached XTR-WARP benchmark runs with the native wheel. Install encoders
-and comparison frameworks separately to benchmark them.
-
-GPU memory in the YAML benchmark is a sampled change in free memory across
-visible devices.
-
-Run all benchmarks across all datasets and configurations:
-```bash
-uv run benchmark/run_benchmark.py --docs-per-file 25000 --stream
-```
-
-- Both the docs per file and stream args will get passed to the benchmark call, remove them at your will
-- Docs per file will only be used if the embeddings are not cached
-
-Run a specific experiment for a single dataset:
-```bash
-uv run benchmark/benchmark.py benchmark/experiments/xtr-warp_0.yaml --dataset scifact
-```
+| Regime | Encoder | Datasets | Query Format | $\|\mu_D\|_2$ |
+|---|---|---|---|---:|
+| **LateOn** | `lightonai/LateOn` | `nfcorpus`, `scifact`, `arguana`, `fiqa`, `quora`, `trec-covid` | Variable-length (no `[MASK]` expansion) | `0.972–0.977` |
+| **ColBERTv2** | `colbert-ir/colbertv2.0` | `lotte_lifestyle_dev_search` (logs `Success@5`) | Fixed 32 tokens (`[MASK]`-expanded) | `0.945` |
+| **ModernBERT-XTR** | `robro612/ModernBERT-XTR` | `fiqa`, `scifact` | Fixed 32 tokens | `0.702–0.715` |
+| **Isotropic Control** | `LateOn` tangent-sphere projection | `scifact` | Variable-length | `0.033` |
 
 ## Directory Structure
 
-```
+```text
 benchmark/
-├── benchmark.py              # Main benchmark script for individual experiments
-├── run_benchmark.py          # Orchestrator script for running all benchmarks
-└── experiments/              # Configuration files and results
-    ├── *.yaml                # Experiment configurations
-    └── results/              # JSON output files with benchmark results
+├── datasets.py      # Dataset specs, PyLate encoding, Exact FP32 reference, & IR metrics
+├── metrics_mem.py   # Subprocess RSS, per-PID NVML VRAM, and Serving vs. Mutable Disk stats
+├── build_index.py   # Isolated subprocess index builder (XTR-WARP & FastPlaid)
+├── search.py        # Isolated subprocess search evaluator (batched QPS, p50/p95/p99, quality, SHA-256)
+├── run_suite.py     # Unified CLI orchestrator (`prepare`, `run`, `report`)
+└── README.md
 ```
-
-## Configuration Format (YAML)
-
-Experiment configurations are stored as YAML files in the `experiments/` directory. The filename format should be `{framework}_{experiment_id}.yaml` (`xtr-warp_0.yaml` for example).
-
-### Common Parameters
-
-All frameworks support these basic parameters:
-- `top_k`: Number of top results to retrieve (e.g., 10, 20, 100)
-- `device`: Computing device ("cpu" or "cuda")
-
-### Framework-Specific Parameters
-
-**xtr-warp:**
-```yaml
-top_k: 100
-device: "cuda"
-precision: "float32"
-num_threads: 1
-bound: 128
-t_prime: 10000
-nprobe: 8
-max_candidates: 64000
-centroid_score_threshold: 0.5
-```
-
-**pylate:**
-```yaml
-top_k: 100
-device: "cuda"
-```
-
-**fast-plaid:**
-```yaml
-top_k: 100
-device: "cuda"
-n_ivf_probe: 8
-n_full_scores: 4096
-```
-
-> [!TIP]
-> Any parameter not specified will use the default value.
-
-## Running Benchmarks
-
-### Full Benchmark Suite
-
-The complete benchmarking suite evaluates all YAML configurations in the `experiments/` directory across the following BEIR datasets:
-- scifact
-- nfcorpus
-- arguana
-- quora
-- scidocs
-- fiqa
-- trec-covid
-- webis-touche2020
-
-```bash
-uv run benchmark/run_benchmark.py
-```
-
-This will:
-1. Iterate through all datasets
-2. Run each YAML configuration for each dataset
-3. Display progress with ETA calculations
-4. Save results to `experiments/results/`
-
-### Individual Experiments
-
-To run a specific configuration on a single dataset:
-
-```bash
-uv run benchmark/benchmark.py [config_path] --dataset [dataset_name] [options]
-```
-
-**Arguments:**
-- `config_path`: Path to YAML configuration file
-- `--dataset`: BEIR dataset name (required)
-- `--n-docs`: Limit number of documents (optional, for testing)
-- `--n-queries`: Limit number of queries (optional, for testing)
-
-**Examples:**
-```bash
-# Run xtr-warp configuration on scifact dataset
-uv run benchmark/benchmark.py benchmark/experiments/xtr-warp_8.yaml --dataset scifact
-
-# Test with limited data
-uv run benchmark/benchmark.py benchmark/experiments/xtr-warp_8.yaml --dataset nfcorpus --n-docs 1000 --n-queries 50
-```
-
-## Results Format
-
-Results are saved as JSON files in `experiments/results/` with the naming convention:
-```
-{dataset_name}_{framework}_{experiment_id}.json
-```
-
-### Result JSON Structure
-
-```json
-{
-    "dataset": "scifact",
-    "framework": "xtr-warp",
-    "config": {
-        "top_k": 20,
-        "device": "cuda",
-        "precision": "float32",
-        "num_threads": 64
-    },
-    "indexing": 12.61,           // Indexing time in seconds
-    "search": 0.308,             // Total search time in seconds
-    "qps": 1057.52,             // Queries per second
-    "size": 5183,               // Number of documents
-    "queries": 300,             // Number of queries processed
-    "scores": {
-        "map": 0.6856,          // Mean Average Precision
-        "ndcg@10": 0.7253,      // NDCG at 10
-        "ndcg@100": 0.7356,     // NDCG at 100
-        "recall@10": 0.8445,    // Recall at 10
-        "recall@100": 0.8845    // Recall at 100
-    },
-    "memory": {
-        "indexing": {
-            "cpu_increase_mb": 1110.25,   // CPU memory increase during indexing
-            "gpu_increase_mb": 3370.27    // GPU memory increase during indexing
-        },
-        "search": {
-            "cpu_increase_mb": 1236.38,   // CPU memory increase during search
-            "gpu_increase_mb": 1520.11    // GPU memory increase during search
-        }
-    }
-}
-```
-
-## Embeddings Cache
-
-The benchmark system caches document and query embeddings to speed up repeated experiments:
-- Embeddings are stored in the `embeddings/` directory
-- Query caches use `queries_embeddings_{dataset_name}.npy`.
-- Document chunks use `documents_embeddings_{dataset_name}_{chunk}.npy` and a matching `.doclens.npy` sidecar.
-
-## Memory Monitoring
-
-The benchmark automatically tracks memory usage:
-- CPU memory via `psutil`
-- The implementation of the cpu memory monitor (RAM) is not very accurate, do not rely too much on it.
-- GPU memory via sampled CUDA driver free memory in the YAML runner
-- Memory is measured before and after indexing/search phases
-- Peak memory usage is recorded for GPU operations
-
-## Adding New Configurations
-
-1. Create a new YAML file in `experiments/` following the naming convention
-2. Include all required parameters for the framework
-3. Run the benchmark for testing:
-   ```bash
-   uv run benchmark/benchmark.py experiments/your_config.yaml --dataset scifact
-   ```
-
-## Generating Comparison Reports
-
-After running benchmarks, generate comparison tables:
-```bash
-uv run benchmark/generate_comparison.py
-```
-
-This creates formatted comparison reports from the results in `experiments/results/`.
 
 ## Dependencies
 
-The benchmark suite requires the following Python packages (automatically managed by `uv`):
-- pylate>=1.3.3
-- beir>=2.2.0
-- fast_plaid
-- ranx
-- psutil
-- pyyaml
-- torch
-- numpy
+Install `xtr-warp` (CPU or CUDA wheel) plus the benchmark dependencies:
 
-## Troubleshooting
+```bash
+pip install numpy psutil torch pylate
+# Optional baseline comparison:
+pip install fast-plaid
+```
 
-### Out of Memory Errors
-- Reduce `batch_size` in the benchmark script
-- Use `--n-docs` and `--n-queries` to test with smaller datasets
-- Switch to CPU if GPU memory is insufficient
+Raw BEIR corpora (`nfcorpus`, `scifact`, `arguana`, `fiqa`, `quora`, `trec-covid`) and LoTTE (`lotte/lifestyle/dev`) are expected under `--eval-dir` (default `./evaluation_datasets`, or set `XTR_WARP_EVAL_DIR`). All generated embeddings, Exact FP32 ground truth, built indexes, and JSON reports are written under `--work-dir` (default `./benchmark_work`, or set `XTR_WARP_BENCH_DIR`).
+
+## 1. Prepare Datasets & Exact FP32 Ground Truth
+
+Encodes all 10 datasets into sharded FP16 `.npy` + `.doclens.npy` files and computes Exhaustive Exact FP32 MaxSim top-100 references on GPU:
+
+```bash
+python benchmark/run_suite.py prepare \
+  --eval-dir ./evaluation_datasets \
+  --work-dir ./benchmark_work
+```
+
+Pass `--datasets lateon_scifact lateon_fiqa` to prepare a subset, or `--preencoded-lotte <dir>` to symlink existing LoTTE `.npy` shards.
+
+## 2. Run the v3.1.0 Release Matrix
+
+Builds `4-bit`, `2-bit` (`CapCodec`), and `1-bit` (`CapCodec`) indexes across `prune_beta ∈ {0.0, 0.06, 0.12}` and evaluates both `auto+R64` and `p16+R64` on GPU and CPU in isolated subprocesses:
+
+```bash
+python benchmark/run_suite.py run \
+  --preset v310 \
+  --label v310 \
+  --work-dir ./benchmark_work \
+  --eval-dir ./evaluation_datasets \
+  --resume
+```
+
+Other presets:
+- `--preset quick`: smoke run on `lateon_scifact` and `lateon_fiqa` (`4-bit`, `prune_beta ∈ {0.0, 0.06}`, `p16_R64`).
+- `--preset prune-sweep`: full 5-beta Pareto curve (`prune_beta ∈ {0.0, 0.04, 0.06, 0.08, 0.12}`) across all three bit-widths.
+- Add `--with-fastplaid` to include FastPlaid 4-bit and 2-bit (`2/256`, `4/1024`, `8/4096`) baselines.
+
+## 3. Render Markdown Summary Tables
+
+```bash
+python benchmark/run_suite.py report --work-dir ./benchmark_work
+```
+
+## 4. Reproducing the Cumulative `v3.0.0 → v3.1.0` Ablation Ladder
+
+Each ablation stage can be built into an unpacked wheel directory and evaluated against the exact same cached datasets via `--build-dir` and `--label`:
+
+```bash
+# Example: build a wheel from any git tag/commit and unpack it
+git worktree add /tmp/wt-v300 v3.0.0
+(cd /tmp/wt-v300 && maturin build --release --features native-python,cuda -o /tmp/wheels-v300)
+python -m zipfile -e /tmp/wheels-v300/*.whl /tmp/builds/v300
+
+# Run with the unpacked wheel
+python benchmark/run_suite.py run \
+  --preset quick \
+  --label v300 \
+  --build-dir /tmp/builds/v300 \
+  --modes auto p16 \
+  --work-dir ./benchmark_work
+```
+
+### Timing & Memory Protocol
+- **Process isolation:** Every build and every `(tag, mode, dataset, device)` search runs in a fresh Python subprocess.
+- **Batched throughput:** GPU uses `batch_size=128` (2 warmups + median of 5 full timed passes); CPU uses `num_threads=16` (1 warmup + median of 3–5 passes).
+- **Single-query latency:** GPU runs `batch_size=1` (10 warmups + up to 200 evenly spaced queries); CPU runs `num_threads=1` (5 warmups + up to 100 queries, 40 on corpora >20M tokens).
+- **Memory & storage:** Resident RSS/VRAM is measured via `psutil` + `libnvidia-ml.so.1` before/after `.load()` and after the first query (capturing lazy Stage-2 posting-map allocation). Both **Serving Disk** (compacted files needed for search) and **Mutable Disk** (full directory including uncompacted chunks for incremental updates) are recorded.
+- **Parity verification:** Every search report logs `ordered_pid_sha256` and `score_sha256` over the full ranked result list for bit-for-bit regression checks.

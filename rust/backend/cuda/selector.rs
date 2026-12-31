@@ -13,6 +13,7 @@ use std::sync::Arc;
 const TILE: u32 = 256;
 const FINISH_BLOCK: u32 = 256;
 const INITIAL_PREFIX: usize = 128;
+const FUSED_PREFIX_LIMIT: u32 = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SelectionOptions {
@@ -48,6 +49,7 @@ pub struct CentroidSelection {
 
 #[derive(Clone)]
 pub(super) struct SelectionKernels {
+    fused: Function,
     tiles: Function,
     merge: Function,
     finish: Function,
@@ -56,6 +58,7 @@ pub(super) struct SelectionKernels {
 impl SelectionKernels {
     pub(super) fn load(module: &Arc<Module>) -> Result<Self> {
         Ok(Self {
+            fused: module.load_function("xtr_select_centroids_fused")?,
             tiles: module.load_function("xtr_sort_centroid_tiles")?,
             merge: module.load_function("xtr_merge_centroid_prefixes")?,
             finish: module.load_function("xtr_finish_native_selection")?,
@@ -186,6 +189,10 @@ fn selection_runs(centroids: u32, options: SelectionOptions, max_token_nprobe: u
     (runs, prefix)
 }
 
+fn use_fused_selection(centroids: u32, prefix: u32, rows: usize) -> bool {
+    prefix <= FUSED_PREFIX_LIMIT && (rows >= 64 || centroids <= 4096)
+}
+
 pub(super) fn selection_scratch_bytes(
     centroids: u32,
     options: SelectionOptions,
@@ -194,10 +201,16 @@ pub(super) fn selection_scratch_bytes(
     cells: usize,
 ) -> Result<usize> {
     let (runs, prefix) = selection_runs(centroids, options, max_token_nprobe);
-    let [first, second] = runs.capacity(prefix, 1)?;
-    // Dense scores, both ranking buffers, missing similarity, query token mask
-    // per token row; plus selected IDs/scores/valid flags per cell.
-    let per_row = (centroids as usize) * 4 + (first + second) * 8 + 5;
+    let keys_bytes = if use_fused_selection(centroids, prefix, rows) {
+        0
+    } else {
+        let [first, second] = runs.capacity(prefix, 1)?;
+        (first + second) * 8
+    };
+    // Dense scores, optional ranking buffers (when prefix > 256 or tiny single-query
+    // launches where multi-block tile sort saturates more SMs), missing similarity,
+    // query token mask per token row; plus selected IDs/scores/valid per cell.
+    let per_row = (centroids as usize) * 4 + keys_bytes + 5;
     Ok(rows.saturating_mul(per_row).saturating_add(cells.saturating_mul(9)))
 }
 
@@ -265,8 +278,13 @@ impl SelectionScratch {
             .checked_mul(centroids)
             .context("Dense score size overflow")?;
         let tokens = u32::try_from(rows)?;
-        let (initial, prefix) = selection_runs(u32::try_from(centroids)?, options, max_token_nprobe);
-        let [first, second] = initial.capacity(prefix, tokens)?;
+        let centroids_u32 = u32::try_from(centroids)?;
+        let (initial, prefix) = selection_runs(centroids_u32, options, max_token_nprobe);
+        let [first, second] = if use_fused_selection(centroids_u32, prefix, rows) {
+            [0, 0]
+        } else {
+            initial.capacity(prefix, tokens)?
+        };
         // SAFETY: all buffers are filled by the selector before use and
         // subsequent batches reuse them in stream order.
         unsafe {
@@ -457,21 +475,6 @@ impl CudaRuntime {
                     dim,
                 )?;
             }
-            self.selection
-                .sort_tiles(stream, dense, first, centroids, initial, tile_grid)?;
-            let mut active = first;
-            let mut scratch = second;
-            let mut runs = initial;
-            while runs.count > 1 {
-                let next = runs.next(prefix);
-                self.selection
-                    .merge_runs(stream, active, scratch, tokens, runs, next, limits.0)?;
-                std::mem::swap(&mut active, &mut scratch);
-                runs = next;
-            }
-            // One partial tile can contain fewer than 256 centroids. Its
-            // retained run already has the requested prefix length.
-            debug_assert_eq!(runs.width, prefix);
             if let Some(a) = adaptive {
                 if a.total_cells > 0 {
                     self.context.bind_to_thread()?;
@@ -486,19 +489,51 @@ impl CudaRuntime {
                     }
                 }
             }
-            self.selection.finish(
-                stream,
-                tokens,
-                dense,
-                active,
-                sizes,
-                mask,
-                output,
-                centroids,
-                prefix,
-                options,
-                adaptive,
-            )?;
+            // Always use fused selection if `keys` wasn't allocated for this scratch
+            // (e.g. a small remainder batch reusing a larger batch's fused scratch).
+            if prefix <= FUSED_PREFIX_LIMIT
+                && (use_fused_selection(centroids, prefix, rows) || first.is_empty())
+            {
+                self.selection.fused_select(
+                    stream,
+                    tokens,
+                    dense,
+                    sizes,
+                    mask,
+                    output,
+                    centroids,
+                    prefix,
+                    options,
+                    adaptive,
+                )?;
+            } else {
+                self.selection
+                    .sort_tiles(stream, dense, first, centroids, initial, tile_grid)?;
+                let mut active = first;
+                let mut scratch = second;
+                let mut runs = initial;
+                while runs.count > 1 {
+                    let next = runs.next(prefix);
+                    self.selection
+                        .merge_runs(stream, active, scratch, tokens, runs, next, limits.0)?;
+                    std::mem::swap(&mut active, &mut scratch);
+                    runs = next;
+                }
+                debug_assert_eq!(runs.width, prefix);
+                self.selection.finish(
+                    stream,
+                    tokens,
+                    dense,
+                    active,
+                    sizes,
+                    mask,
+                    output,
+                    centroids,
+                    prefix,
+                    options,
+                    adaptive,
+                )?;
+            }
             consume(self, queries, &output.prefix(rows, total_cells)?)
         })();
         if result.is_err() && stream.synchronize().is_err() {
@@ -599,6 +634,67 @@ impl SelectionKernels {
             )
         }
         .context("Merging centroid prefixes")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fused_select(
+        &self,
+        stream: &Stream,
+        tokens: u32,
+        dense: &DeviceBuffer<f32>,
+        sizes: &CudaPostingSizes,
+        mask: &DeviceBuffer<u8>,
+        output: &DeviceSelection,
+        mut centroids: u32,
+        mut prefix: u32,
+        options: SelectionOptions,
+        adaptive: Option<AdaptiveSelectionArgs>,
+    ) -> Result<()> {
+        let mut dense = dense.cu_deviceptr();
+        let mut sizes = sizes.sizes.cu_deviceptr();
+        let mut mask = mask.cu_deviceptr();
+        let mut ids = output.ids.cu_deviceptr();
+        let mut scores = output.scores.cu_deviceptr();
+        let mut valid = output.valid.cu_deviceptr();
+        let mut mse = output.mse.cu_deviceptr();
+        let mut bound = u32::try_from(options.bound)?;
+        let mut nprobe = u32::try_from(options.nprobe)?;
+        let mut target = options.t_prime;
+        let mut threshold = options.threshold;
+        let mut token_nprobes = adaptive.map_or(0, |a| a.token_nprobes);
+        let mut probe_offsets = adaptive.map_or(0, |a| a.probe_offsets);
+        let mut probe_offset_base = adaptive.map_or(0, |a| a.probe_offset_base);
+        let mut args = [
+            arg(&mut dense),
+            arg(&mut sizes),
+            arg(&mut mask),
+            arg(&mut ids),
+            arg(&mut scores),
+            arg(&mut valid),
+            arg(&mut mse),
+            arg(&mut centroids),
+            arg(&mut bound),
+            arg(&mut prefix),
+            arg(&mut nprobe),
+            arg(&mut target),
+            arg(&mut threshold),
+            arg(&mut token_nprobes),
+            arg(&mut probe_offsets),
+            arg(&mut probe_offset_base),
+        ];
+        // SAFETY: every block owns one token row of dense scores and its disjoint
+        // output slice; prefix <= 256 fits in block shared memory.
+        unsafe {
+            launch_kernel_on_stream(
+                &self.fused,
+                (tokens, 1, 1),
+                (FINISH_BLOCK, 1, 1),
+                0,
+                stream,
+                &mut args,
+            )
+        }
+        .context("Fused centroid top-k and MSE selection")
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use cuda_core::{sys, DriverError};
 
 const DENSE_TILE_BYTES: usize = 128 * 1024 * 1024;
-const MAXIMA_TILE_BYTES: usize = 64 * 1024 * 1024;
+const MAXIMA_TILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_HEADROOM: usize = 32 * 1024 * 1024;
 pub(super) const UPLOAD_CHUNK: usize = 16_384;
 
@@ -75,7 +75,7 @@ impl<'a> WorkspaceBudget<'a> {
         let devices = std::iter::once(primary)
             .chain(secondary)
             .map(|index| {
-                let available = available_bytes(&index.runtime)?;
+                let available = available_bytes_cached(&index.runtime)?;
                 Ok((
                     &index.runtime,
                     available.min(search.cuda_workspace_bytes.unwrap_or(usize::MAX)),
@@ -245,18 +245,19 @@ impl<'a> WorkspaceBudget<'a> {
 
     fn bytes(&self, plan: SearchPlan, query_tokens: usize) -> Result<(usize, usize)> {
         let docs = plan.documents as usize;
-        let (query_rows, selection_batch, lut_tokens) = if plan.batch_selection {
+        let (query_rows, selection_batch, lut_tokens, cell_tokens) = if plan.batch_selection {
             (
                 query_tokens.saturating_mul(plan.batch),
                 plan.batch,
+                query_tokens.saturating_mul(plan.batch),
                 query_tokens,
             )
         } else {
-            (plan.tokens, 1, plan.tokens)
+            (plan.tokens, 1, plan.tokens, plan.tokens)
         };
         let cells_per_query = self
             .probe_budget
-            .cells_for(lut_tokens, self.selection.nprobe);
+            .cells_for(cell_tokens, self.selection.nprobe);
         let total_cells = selection_batch.saturating_mul(cells_per_query);
         let selection_bytes = selection_scratch_bytes(
             u32::try_from(self.centroids)?,
@@ -282,16 +283,26 @@ impl<'a> WorkspaceBudget<'a> {
 
         let [first, second] =
             ScoreRanker::capacity(plan.documents, self.candidates.min(plan.documents))?;
+        let partials_bytes = if plan.batch_selection
+            && plan.documents == self.documents
+            && plan.tokens >= query_tokens
+        {
+            super::search::doc_partials_capacity(plan.documents, self.candidates)
+                .saturating_mul(size_of::<i64>())
+        } else {
+            0
+        };
         let refine_bytes = if self.refine_depth > 0 {
-            let maxima_tokens = if plan.batch_selection {
-                query_tokens
+            let (maxima_tokens, refine_batch) = if plan.batch_selection {
+                (query_tokens, plan.batch)
             } else {
-                plan.tokens
+                (plan.tokens, 1)
             };
             RefineWorkspace::required_bytes(
                 self.refine_depth,
                 self.k,
                 maxima_tokens,
+                refine_batch,
                 !plan.batch_selection,
             )?
         } else {
@@ -301,6 +312,7 @@ impl<'a> WorkspaceBudget<'a> {
             token_scratch,
             (docs + 1) * 4,
             (first + second) * 8,
+            partials_bytes,
             self.deleted.saturating_mul(8),
             self.k.saturating_mul(plan.batch).saturating_mul(16),
             refine_bytes,
@@ -358,6 +370,13 @@ pub(super) fn rank_limits(
         .min(target.saturating_add(deleted))
         .min(docs) as u32;
     (k, candidates)
+}
+
+fn available_bytes_cached(runtime: &CudaRuntime) -> Result<usize> {
+    let free = runtime
+        .cached_free_bytes()
+        .with_context(|| format!("Querying free VRAM on CUDA device {}", runtime.ordinal()))?;
+    Ok(free - (free / 16).min(MAX_HEADROOM))
 }
 
 fn available_bytes(runtime: &CudaRuntime) -> Result<usize> {
