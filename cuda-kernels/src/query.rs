@@ -50,12 +50,14 @@ pub unsafe fn xtr_mask_query_tokens(input: *const f32, output: *mut u8, dim: u32
     }
 }
 
+/// Compute per-token `r_q = sqrt(max(0, 1 - cos(q, u1)^2))` into `out_rq`.
+/// Inactive (all-zero) tokens write `-1.0f32` as a sentinel so a single D2H
+/// readback conveys both `r_q` and the activity mask.
 #[kernel]
 pub unsafe fn xtr_query_pole_stats(
     input: *const f32,
     pole: *const f32,
     out_rq: *mut f32,
-    out_active: *mut u8,
     dim: u32,
 ) {
     let token = thread::blockIdx_x() as usize;
@@ -90,12 +92,9 @@ pub unsafe fn xtr_query_pole_stats(
             let sin2 = (1.0 - cos * cos).max(0.0);
             sqrt_rn_f32(sin2)
         } else {
-            0.0
+            -1.0f32
         };
-        unsafe {
-            *out_rq.add(token) = r_q;
-            *out_active.add(token) = u8::from(active);
-        }
+        unsafe { *out_rq.add(token) = r_q };
     }
 }
 

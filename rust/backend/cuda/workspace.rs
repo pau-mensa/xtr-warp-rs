@@ -99,9 +99,7 @@ impl<'a> WorkspaceBudget<'a> {
             selection,
             probe_budget,
             dim,
-            lut_per_token: primary
-                .lut_floats_per_token(primary.resolve_nibble_lut(search.nibble_lut))
-                * size_of::<f32>(),
+            lut_per_token: primary.lut_floats_per_token() * size_of::<f32>(),
             cap_per_token,
             documents,
             k,
@@ -256,7 +254,9 @@ impl<'a> WorkspaceBudget<'a> {
         } else {
             (plan.tokens, 1, plan.tokens)
         };
-        let cells_per_query = self.probe_budget.cells_for(lut_tokens, self.selection.nprobe);
+        let cells_per_query = self
+            .probe_budget
+            .cells_for(lut_tokens, self.selection.nprobe);
         let total_cells = selection_batch.saturating_mul(cells_per_query);
         let selection_bytes = selection_scratch_bytes(
             u32::try_from(self.centroids)?,

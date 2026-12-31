@@ -1,7 +1,7 @@
 //! First fused packed-residual scoring backend, using posting-range tiles.
 
 use super::CudaRuntime;
-use crate::backend::cpu::residual::PackedResidualScorer;
+use crate::backend::cpu::residual::reverse_lut_codes;
 use anyhow::{ensure, Context, Result};
 use cuda_core::{launch_kernel_on_stream, DeviceBuffer, DeviceCopy, Function, Module};
 use std::{ffi::c_void, mem::size_of, sync::Arc};
@@ -200,8 +200,12 @@ impl CudaRuntime {
                 .context("LUT size overflow")?,
         );
         for query in queries.chunks_exact(index.dim) {
-            let scorer = PackedResidualScorer::new(query, bucket_weights, index.nbits)?;
-            luts.extend_from_slice(scorer.lut());
+            let mut lut: Vec<f32> = query
+                .iter()
+                .flat_map(|&q| bucket_weights.iter().map(move |&w| q * w))
+                .collect();
+            reverse_lut_codes(&mut lut, index.nbits);
+            luts.extend_from_slice(&lut);
         }
         let scratch_bytes = luts
             .len()
@@ -271,6 +275,7 @@ impl CudaRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::cpu::residual::PackedResidualScorer;
 
     #[test]
     #[ignore = "requires a CUDA 13-compatible NVIDIA GPU"]

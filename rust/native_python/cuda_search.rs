@@ -3,7 +3,7 @@ use crate::backend::cuda::{
     query::PreparedQueries, rerank::RerankWorkspace, sharded::ShardedIndex, CudaIndex, CudaRuntime,
     CudaSearchOptions, SelectionOptions,
 };
-use crate::storage::pole::{validate_stage1_skip_frac, ProbeWeighting};
+use crate::storage::pole::ProbeWeighting;
 use numpy::{PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -229,8 +229,7 @@ impl CudaSearcher {
     #[pyo3(signature = (queries, top_k, nprobe=4, bound=128, t_prime=8000,
         centroid_score_threshold=0.4, max_candidates=256, batch_size=32,
         max_rows_per_query=4000000, subsets=None, cuda_workspace_bytes=None,
-        refine_candidates=None, probe_weighting="uniform", stage1_skip_frac=0.0,
-        nibble_lut=None))]
+        refine_candidates=None, probe_weighting="rq2"))]
     #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
@@ -248,13 +247,9 @@ impl CudaSearcher {
         cuda_workspace_bytes: Option<usize>,
         refine_candidates: Option<usize>,
         probe_weighting: &str,
-        stage1_skip_frac: f32,
-        nibble_lut: Option<bool>,
     ) -> PyResult<Vec<Vec<(i64, f32)>>> {
         let probe_weighting = probe_weighting
             .parse::<ProbeWeighting>()
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        validate_stage1_skip_frac(stage1_skip_frac)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
         let options = CudaSearchOptions {
             selection: SelectionOptions {
@@ -270,8 +265,6 @@ impl CudaSearcher {
             cuda_workspace_bytes,
             refine_candidates,
             probe_weighting,
-            stage1_skip_frac,
-            nibble_lut,
         };
         let result = if let Ok(prepared) = queries.extract::<PyRef<'_, CudaQueryBatch>>() {
             if prepared.dim != self.dim() {

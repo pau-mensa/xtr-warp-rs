@@ -1,9 +1,7 @@
 //! Stream existing compacted rows into a staged incremental posting generation.
 
 use super::cap_codec::CAP_SCALES_COMPACTED;
-use super::compacted::{
-    decode_pid, open_compacted_pids, pid_dtype_for_range, pid_fits_i32, write_pid,
-};
+use super::compacted::{decode_pid, open_compacted_pids, write_pid};
 use super::compaction::{visit_chunk, write_array, CompactStats, PreparedPostings};
 use super::npy::{read_integer_vector, write_header, Dtype, NpyHeader};
 use super::posting_publish::{new_stage, IndexWriter, MaintenanceFiles, POSTINGS};
@@ -15,6 +13,7 @@ use std::path::Path;
 use tempfile::TempDir;
 
 const BLOCK_BYTES: usize = 1024 * 1024;
+const PID_WIDTH: usize = 4;
 
 /// Posting lists built from newly encoded chunks, in source row order.
 pub struct PartialCompacted {
@@ -124,11 +123,6 @@ pub(crate) fn prepare_incremental_postings(
             Ok(rows)
         })
         .collect::<Result<Vec<_>>>()?;
-    let appended_fit_i32 = partial
-        .centroid_pids
-        .iter()
-        .flat_map(|pids| pids.iter())
-        .all(|&pid| pid_fits_i32(pid));
     prepare_merge(
         index_path,
         stage,
@@ -136,12 +130,10 @@ pub(crate) fn prepare_incremental_postings(
         packed_dim,
         false,
         &counts,
-        appended_fit_i32,
         |cell, _, out| {
-            let appended = &partial.centroid_pids[cell];
-            for &pid in appended {
+            for &pid in &partial.centroid_pids[cell] {
                 out.active.insert(pid);
-                write_pid(&mut out.pids, pid, out.pid_dtype)?;
+                write_pid(&mut out.pids, pid)?;
             }
             out.residuals.write_all(&partial.centroid_residuals[cell])?;
             Ok(())
@@ -170,13 +162,11 @@ pub(crate) fn prepare_staged_incremental_postings(
         rows == delta.stats.total_embeddings && counts.len() == usize::try_from(delta.centroids)?,
         "Invalid incremental posting counts"
     );
-    let (pids, pid_header) = open_compacted_pids(&root.join(POSTINGS[0]), rows)?;
+    let (pids, _) = open_compacted_pids(&root.join(POSTINGS[0]), rows)?;
     let mut residuals = File::open(root.join(POSTINGS[1]))?;
     let res_header = NpyHeader::read(&mut residuals)?;
     ensure!(
-        pid_header.dtype == delta.pid_dtype
-            && res_header.dtype == Dtype::U8
-            && res_header.shape == [rows, delta.packed_dim],
+        res_header.dtype == Dtype::U8 && res_header.shape == [rows, delta.packed_dim],
         "Invalid incremental posting layout"
     );
     let mut delta_cap = if cap_codec {
@@ -190,8 +180,6 @@ pub(crate) fn prepare_staged_incremental_postings(
     } else {
         None
     };
-    let delta_pid_width = usize::try_from(pid_header.dtype.element_size())?;
-    let appended_fit_i32 = delta.pid_dtype == Dtype::I32;
     let mut pids = BufReader::with_capacity(BLOCK_BYTES, pids);
     let mut residuals = BufReader::with_capacity(BLOCK_BYTES, residuals);
     prepare_merge(
@@ -201,24 +189,15 @@ pub(crate) fn prepare_staged_incremental_postings(
         packed_dim,
         cap_codec,
         &counts,
-        appended_fit_i32,
         |cell, block, out| {
-            let max_rows = (block.len() / delta_pid_width).max(1);
+            let max_rows = (block.len() / PID_WIDTH).max(1);
             for start in (0..counts[cell]).step_by(max_rows) {
                 let count = max_rows.min(counts[cell] - start);
-                let block = &mut block[..count * delta_pid_width];
+                let block = &mut block[..count * PID_WIDTH];
                 pids.read_exact(block)?;
-                if delta_pid_width == out.pid_width && cfg!(target_endian = "little") {
-                    out.active
-                        .extend(block.chunks_exact(delta_pid_width).map(decode_pid));
-                    out.pids.write_all(block)?;
-                } else {
-                    for bytes in block.chunks_exact(delta_pid_width) {
-                        let pid = decode_pid(bytes);
-                        out.active.insert(pid);
-                        write_pid(&mut out.pids, pid, out.pid_dtype)?;
-                    }
-                }
+                out.active
+                    .extend(block.chunks_exact(PID_WIDTH).map(decode_pid));
+                out.pids.write_all(block)?;
                 copy_bytes(&mut residuals, &mut out.residuals, count * packed_dim)?;
                 if let (Some(src_cap), Some(dst_cap)) =
                     (delta_cap.as_mut(), out.cap_scales.as_mut())
@@ -244,8 +223,6 @@ struct PostingOutput {
     residuals: BufWriter<File>,
     cap_scales: Option<BufWriter<File>>,
     active: HashSet<i64>,
-    pid_dtype: Dtype,
-    pid_width: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,7 +233,6 @@ fn prepare_merge(
     packed_dim: usize,
     cap_codec: bool,
     appended: &[usize],
-    appended_fit_i32: bool,
     mut append_cell: impl FnMut(usize, &mut [u8], &mut PostingOutput) -> Result<()>,
     empty_passages: HashSet<i64>,
 ) -> Result<PreparedPostings> {
@@ -314,31 +290,25 @@ fn prepare_merge(
     } else {
         None
     };
-    let old_pid_width = usize::try_from(pid_header.dtype.element_size())?;
-    let block_rows = (BLOCK_BYTES / packed_dim.max(8)).max(1);
-    let mut pid_block = vec![0; block_rows * 8];
+    let block_rows = (BLOCK_BYTES / packed_dim.max(PID_WIDTH)).max(1);
+    let mut pid_block = vec![0; block_rows * PID_WIDTH];
     let mut res_block = vec![0; block_rows * packed_dim];
     let mut cap_block = vec![0; if cap_codec { block_rows * 2 } else { 0 }];
 
-    let mut all_fit_i32 = appended_fit_i32;
-    let mut scanned_old_pids = false;
     let mut sizes = Vec::with_capacity(num_centroids);
     let mut offsets = vec![0usize];
     for (cell, &old_count) in old_sizes.iter().enumerate() {
         let old_kept = if removed.is_empty() {
             old_count
         } else {
-            scanned_old_pids = true;
             let mut kept = 0;
             for start in (0..old_count).step_by(block_rows) {
                 let rows = block_rows.min(old_count - start);
-                let block = &mut pid_block[..rows * old_pid_width];
+                let block = &mut pid_block[..rows * PID_WIDTH];
                 pids.read_exact(block)?;
-                for bytes in block.chunks_exact(old_pid_width) {
-                    let pid = decode_pid(bytes);
-                    if !removed.contains(&pid) {
+                for bytes in block.chunks_exact(PID_WIDTH) {
+                    if !removed.contains(&decode_pid(bytes)) {
                         kept += 1;
-                        all_fit_i32 &= pid_fits_i32(pid);
                     }
                 }
             }
@@ -356,29 +326,11 @@ fn prepare_merge(
                 .context("Posting count overflow")?,
         );
     }
-    if removed.is_empty() && all_fit_i32 && old_rows > 0 {
-        scanned_old_pids = true;
-        let total_old = usize::try_from(old_rows)?;
-        for start in (0..total_old).step_by(block_rows) {
-            let count = block_rows.min(total_old - start);
-            let block = &mut pid_block[..count * old_pid_width];
-            pids.read_exact(block)?;
-            if block
-                .chunks_exact(old_pid_width)
-                .any(|bytes| !pid_fits_i32(decode_pid(bytes)))
-            {
-                all_fit_i32 = false;
-                break;
-            }
-        }
-    }
-    if scanned_old_pids {
+    if !removed.is_empty() {
         pids.seek(SeekFrom::Start(pid_header.data_offset))?;
     }
 
     let rows = *offsets.last().unwrap();
-    let out_pid_dtype = pid_dtype_for_range(all_fit_i32);
-    let out_pid_width = usize::try_from(out_pid_dtype.element_size())?;
     let mut out = PostingOutput {
         pids: BufWriter::with_capacity(BLOCK_BYTES, File::create(stage.path().join(POSTINGS[0]))?),
         residuals: BufWriter::with_capacity(
@@ -394,10 +346,8 @@ fn prepare_merge(
             None
         },
         active: empty_passages,
-        pid_dtype: out_pid_dtype,
-        pid_width: out_pid_width,
     };
-    write_header(&mut out.pids, out_pid_dtype, &[rows])?;
+    write_header(&mut out.pids, Dtype::I32, &[rows])?;
     write_header(&mut out.residuals, Dtype::U8, &[rows, packed_dim])?;
     if let Some(writer) = out.cap_scales.as_mut() {
         write_header(writer, Dtype::U8, &[rows, 2])?;
@@ -407,24 +357,15 @@ fn prepare_merge(
         let mut old_written = 0;
         for start in (0..old_sizes[cell]).step_by(block_rows) {
             let count = block_rows.min(old_sizes[cell] - start);
-            let block = &mut pid_block[..count * old_pid_width];
+            let block = &mut pid_block[..count * PID_WIDTH];
             pids.read_exact(block)?;
             let bytes = count * packed_dim;
             if removed.is_empty() {
-                if old_pid_width == out_pid_width && cfg!(target_endian = "little") {
-                    out.active
-                        .extend(block.chunks_exact(old_pid_width).map(decode_pid));
-                    out.pids.write_all(block)?;
-                } else {
-                    for value in block.chunks_exact(old_pid_width) {
-                        let pid = decode_pid(value);
-                        out.active.insert(pid);
-                        write_pid(&mut out.pids, pid, out_pid_dtype)?;
-                    }
-                }
+                out.active
+                    .extend(block.chunks_exact(PID_WIDTH).map(decode_pid));
+                out.pids.write_all(block)?;
                 copy_bytes(&mut residuals, &mut out.residuals, bytes)?;
-                if let (Some(src_cap), Some(dst_cap)) =
-                    (old_cap.as_mut(), out.cap_scales.as_mut())
+                if let (Some(src_cap), Some(dst_cap)) = (old_cap.as_mut(), out.cap_scales.as_mut())
                 {
                     copy_bytes(src_cap, dst_cap, count * 2)?;
                 }
@@ -436,14 +377,14 @@ fn prepare_merge(
                     src_cap.read_exact(&mut cap_block[..count * 2])?;
                 }
                 for (row_idx, (value, residual)) in block
-                    .chunks_exact(old_pid_width)
+                    .chunks_exact(PID_WIDTH)
                     .zip(packed.chunks_exact(packed_dim))
                     .enumerate()
                 {
                     let pid = decode_pid(value);
                     if !removed.contains(&pid) {
                         out.active.insert(pid);
-                        write_pid(&mut out.pids, pid, out_pid_dtype)?;
+                        out.pids.write_all(value)?;
                         out.residuals.write_all(residual)?;
                         if let Some(dst_cap) = out.cap_scales.as_mut() {
                             dst_cap.write_all(&cap_block[row_idx * 2..(row_idx + 1) * 2])?;
@@ -476,7 +417,6 @@ fn prepare_merge(
         },
         centroids: i64::try_from(num_centroids)?,
         packed_dim: packed_width,
-        pid_dtype: out_pid_dtype,
         cap_codec,
     })
 }
@@ -495,7 +435,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn streams_legacy_pids_and_preserves_old_open_payloads() -> Result<()> {
+    fn streams_i32_pids_and_preserves_old_open_payloads() -> Result<()> {
         for removed in [HashSet::new(), HashSet::from([5])] {
             let dir = tempfile::tempdir()?;
             let root = dir.path();
@@ -506,7 +446,6 @@ mod tests {
             let old_count = wide_count + 5;
             write_header(&mut old_pids, Dtype::I32, &[old_count])?;
             write_header(&mut old_residuals, Dtype::U8, &[old_count, 4])?;
-            // Repeat PID 5 across a buffer boundary and in a second centroid.
             old_pids.write_all(&vec![5i32.to_le_bytes(); wide_count].concat())?;
             old_residuals.write_all(&vec![18; wide_count * 4])?;
             for pid in [3i32, 5, 8, 8, 9] {
@@ -518,9 +457,9 @@ mod tests {
             let mut original = File::open(&files[1])?;
             let original_header = NpyHeader::read(&mut original)?;
 
-            let big_pid = 1 << 40;
+            let high_pid = i64::from(i32::MAX);
             let partial = PartialCompacted {
-                centroid_pids: vec![vec![big_pid], vec![], vec![5]],
+                centroid_pids: vec![vec![high_pid], vec![], vec![5]],
                 centroid_residuals: vec![vec![14; 4], vec![], vec![16; 4]],
                 centroid_counts: vec![1, 0, 1],
                 num_active_passages: 2,
@@ -536,7 +475,7 @@ mod tests {
             assert_eq!(stats.num_active_passages, 5);
             let mut pids = vec![5; kept];
             let mut residuals = vec![18; kept * 4];
-            pids.extend([3, big_pid]);
+            pids.extend([3, high_pid]);
             residuals.extend([3; 4]);
             residuals.extend([14; 4]);
             if maybe_five == 1 {
@@ -562,212 +501,8 @@ mod tests {
                 original_header.read_rows(&mut original, i64::try_from(old_count - 1)?, 1)?,
                 [9; 4]
             );
-            assert_eq!(NpyHeader::open(&files[0])?.dtype, Dtype::I64);
+            assert_eq!(NpyHeader::open(&files[0])?.dtype, Dtype::I32);
         }
-        Ok(())
-    }
-
-    fn write_postings(
-        root: &Path,
-        pid_dtype: Dtype,
-        pids: &[i64],
-        residuals: &[u8],
-        sizes: &[usize],
-    ) -> Result<()> {
-        let files = POSTINGS.map(|name| root.join(name));
-        let mut pid_file = File::create(&files[0])?;
-        write_header(&mut pid_file, pid_dtype, &[pids.len()])?;
-        for &pid in pids {
-            write_pid(&mut pid_file, pid, pid_dtype)?;
-        }
-        let mut res_file = File::create(&files[1])?;
-        write_header(&mut res_file, Dtype::U8, &[pids.len(), 2])?;
-        res_file.write_all(residuals)?;
-        let mut offsets = vec![0usize];
-        for &size in sizes {
-            offsets.push(offsets.last().unwrap() + size);
-        }
-        write_array(&files[2], sizes)?;
-        write_array(&files[3], &offsets)?;
-        Ok(())
-    }
-
-    #[test]
-    fn narrows_and_promotes_pid_width_across_mixed_merges() -> Result<()> {
-        let max_i32 = i64::from(i32::MAX);
-        let over_i32 = max_i32 + 1;
-
-        // 1. i32 old + i32::MAX appended -> stays i32.
-        let dir = tempfile::tempdir()?;
-        write_postings(dir.path(), Dtype::I32, &[1, 2], &[10, 11, 20, 21], &[1, 1])?;
-        let partial = PartialCompacted {
-            centroid_pids: vec![vec![max_i32], vec![]],
-            centroid_residuals: vec![vec![30, 31], vec![]],
-            centroid_counts: vec![1, 0],
-            num_active_passages: 1,
-            total_embeddings: 1,
-        };
-        merge_postings(dir.path(), &partial, &HashSet::new(), 2, 2)?;
-        assert_eq!(
-            NpyHeader::open(&dir.path().join(POSTINGS[0]))?.dtype,
-            Dtype::I32
-        );
-        assert_eq!(
-            read_integer_vector(&dir.path().join(POSTINGS[0]))?,
-            [1, max_i32, 2]
-        );
-
-        // 2. i32 old + (i32::MAX + 1) appended -> promotes to i64.
-        let partial = PartialCompacted {
-            centroid_pids: vec![vec![], vec![over_i32]],
-            centroid_residuals: vec![vec![], vec![40, 41]],
-            centroid_counts: vec![0, 1],
-            num_active_passages: 1,
-            total_embeddings: 1,
-        };
-        merge_postings(dir.path(), &partial, &HashSet::new(), 2, 2)?;
-        assert_eq!(
-            NpyHeader::open(&dir.path().join(POSTINGS[0]))?.dtype,
-            Dtype::I64
-        );
-        assert_eq!(
-            read_integer_vector(&dir.path().join(POSTINGS[0]))?,
-            [1, max_i32, 2, over_i32]
-        );
-
-        // 3. i64 old with surviving over_i32 + small appended -> stays i64.
-        let partial = PartialCompacted {
-            centroid_pids: vec![vec![7], vec![]],
-            centroid_residuals: vec![vec![50, 51], vec![]],
-            centroid_counts: vec![1, 0],
-            num_active_passages: 1,
-            total_embeddings: 1,
-        };
-        merge_postings(dir.path(), &partial, &HashSet::new(), 2, 2)?;
-        assert_eq!(
-            NpyHeader::open(&dir.path().join(POSTINGS[0]))?.dtype,
-            Dtype::I64
-        );
-        assert_eq!(
-            read_integer_vector(&dir.path().join(POSTINGS[0]))?,
-            [1, max_i32, 7, 2, over_i32]
-        );
-
-        // 4. Removing over_i32 while appending small PIDs narrows back to i32.
-        let partial = PartialCompacted {
-            centroid_pids: vec![vec![], vec![8]],
-            centroid_residuals: vec![vec![], vec![60, 61]],
-            centroid_counts: vec![0, 1],
-            num_active_passages: 1,
-            total_embeddings: 1,
-        };
-        merge_postings(dir.path(), &partial, &HashSet::from([over_i32]), 2, 2)?;
-        assert_eq!(
-            NpyHeader::open(&dir.path().join(POSTINGS[0]))?.dtype,
-            Dtype::I32
-        );
-        assert_eq!(
-            read_integer_vector(&dir.path().join(POSTINGS[0]))?,
-            [1, max_i32, 7, 2, 8]
-        );
-
-        // 5. Legacy i64 index whose surviving PIDs all fit i32 narrows on merge.
-        let dir = tempfile::tempdir()?;
-        write_postings(dir.path(), Dtype::I64, &[10, 20], &[1, 2, 3, 4], &[1, 1])?;
-        let partial = PartialCompacted {
-            centroid_pids: vec![vec![30], vec![]],
-            centroid_residuals: vec![vec![5, 6], vec![]],
-            centroid_counts: vec![1, 0],
-            num_active_passages: 1,
-            total_embeddings: 1,
-        };
-        merge_postings(dir.path(), &partial, &HashSet::new(), 2, 2)?;
-        assert_eq!(
-            NpyHeader::open(&dir.path().join(POSTINGS[0]))?.dtype,
-            Dtype::I32
-        );
-        assert_eq!(
-            read_integer_vector(&dir.path().join(POSTINGS[0]))?,
-            [10, 30, 20]
-        );
-
-        // 6. Staged incremental merge handles mixed i32/i64 deltas cleanly.
-        let dir = tempfile::tempdir()?;
-        write_postings(dir.path(), Dtype::I32, &[1, 2], &[1, 2, 3, 4], &[1, 1])?;
-        let make_delta = |pid_dtype: Dtype,
-                          pids: &[i64],
-                          res: &[u8],
-                          sizes: &[usize]|
-         -> Result<PreparedPostings> {
-            let delta_stage = new_stage(dir.path())?;
-            write_postings(delta_stage.path(), pid_dtype, pids, res, sizes)?;
-            Ok(PreparedPostings {
-                stage: delta_stage,
-                stats: CompactStats {
-                    total_embeddings: i64::try_from(pids.len())?,
-                    num_active_passages: pids.len(),
-                },
-                centroids: 2,
-                packed_dim: 2,
-                pid_dtype,
-                cap_codec: false,
-            })
-        };
-        let writer = IndexWriter::lock(dir.path())?;
-        let delta_i64 = make_delta(Dtype::I64, &[over_i32], &[9, 9], &[0, 1])?;
-        let promoted = prepare_staged_incremental_postings(
-            dir.path(),
-            new_stage(dir.path())?,
-            delta_i64,
-            &HashSet::new(),
-            HashSet::new(),
-        )?;
-        assert_eq!(promoted.pid_dtype, Dtype::I64);
-        promoted.publish(&writer, None, MaintenanceFiles::default())?;
-        assert_eq!(
-            NpyHeader::open(&dir.path().join(POSTINGS[0]))?.dtype,
-            Dtype::I64
-        );
-        assert_eq!(
-            read_integer_vector(&dir.path().join(POSTINGS[0]))?,
-            [1, 2, over_i32]
-        );
-
-        // Staged i32 delta merged onto i64 snapshot widens delta cleanly to i64.
-        let delta_i32 = make_delta(Dtype::I32, &[max_i32], &[7, 7], &[1, 0])?;
-        let kept_wide = prepare_staged_incremental_postings(
-            dir.path(),
-            new_stage(dir.path())?,
-            delta_i32,
-            &HashSet::new(),
-            HashSet::new(),
-        )?;
-        assert_eq!(kept_wide.pid_dtype, Dtype::I64);
-        kept_wide.publish(&writer, None, MaintenanceFiles::default())?;
-        assert_eq!(
-            read_integer_vector(&dir.path().join(POSTINGS[0]))?,
-            [1, max_i32, 2, over_i32]
-        );
-
-        // Staged empty i32 delta removing over_i32 narrows snapshot back to i32.
-        let delta_empty = make_delta(Dtype::I32, &[], &[], &[0, 0])?;
-        let narrowed = prepare_staged_incremental_postings(
-            dir.path(),
-            new_stage(dir.path())?,
-            delta_empty,
-            &HashSet::from([over_i32]),
-            HashSet::new(),
-        )?;
-        assert_eq!(narrowed.pid_dtype, Dtype::I32);
-        narrowed.publish(&writer, None, MaintenanceFiles::default())?;
-        assert_eq!(
-            NpyHeader::open(&dir.path().join(POSTINGS[0]))?.dtype,
-            Dtype::I32
-        );
-        assert_eq!(
-            read_integer_vector(&dir.path().join(POSTINGS[0]))?,
-            [1, max_i32, 2]
-        );
         Ok(())
     }
 }

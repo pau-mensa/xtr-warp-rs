@@ -128,18 +128,16 @@ def _reference_refine_scores(
     return out
 
 
-@pytest.mark.parametrize("nbits", [2, 4])
 @pytest.mark.parametrize("dim", [16, 96, 128])
-def test_stage2_numerical_parity_against_fp32_reference(tmp_path, nbits, dim):
+def test_stage2_numerical_parity_against_fp32_reference(tmp_path, dim):
     """CPU, CUDA (batch + tiled), and hybrid sharded Stage-2 match FP32 ref < 1e-5."""
-    rng = np.random.default_rng(100 + nbits * 10 + dim)
+    nbits = 4
+    rng = np.random.default_rng(140 + dim)
     docs = _unit_docs(rng, 40, tokens=6, dim=dim)
     index_dir = tmp_path / f"idx_{nbits}b_d{dim}"
 
     idx = XTRWarp(str(index_dir))
-    idx.create(
-        docs, device="cpu", num_partitions=8, nbits=nbits, codec="standard", seed=42
-    )
+    idx.create(docs, device="cpu", num_partitions=8, nbits=nbits, seed=42)
 
     # Mix padded trailing tokens and interior zero-norm masked tokens.
     queries = np.zeros((4, 10, dim), dtype=np.float32)
@@ -256,6 +254,7 @@ def test_stage2_edge_cases_negative_dots_zero_norms_ties_and_empty_docs(tmp_path
     np.save(index_dir / "residuals.compacted.npy", residuals)
     np.save(index_dir / "sizes.compacted.npy", sizes)
     np.save(index_dir / "offsets.compacted.npy", offsets)
+    np.save(index_dir / "pole_u1.npy", np.zeros(dim, dtype=np.float32))
     (index_dir / "metadata.json").write_text(
         json.dumps(
             {
@@ -439,8 +438,8 @@ def test_stage2_multi_tile_sort_tiled_workspace_tombstones_subsets_and_mutations
         idx.free()
 
 
-def test_stage2_sparse_high_pids_boundary(tmp_path):
-    """Sparse external PIDs including i32::MAX and i32::MAX + 1 refine cleanly."""
+def test_stage2_i32_max_pid_and_overflow_rejection(tmp_path):
+    """Sparse external PID at i32::MAX refines cleanly; > i32::MAX is rejected."""
     rng = np.random.default_rng(77)
     dim = 16
     index_dir = tmp_path / "sparse_refine"
@@ -461,8 +460,15 @@ def test_stage2_sparse_high_pids_boundary(tmp_path):
     query[:, 0] = 1.0
     opposite = np.zeros((3, dim), dtype=np.float32)
     opposite[:, 0] = -1.0
-    added = idx.add([query, opposite], reload=False)
-    assert added == [I32_MAX, OVER_I32]
+
+    # Adding 2 docs would allocate i32::MAX + 1 -> must fail cleanly.
+    with pytest.raises(RuntimeError, match="nonnegative i32"):
+        idx.add([query, opposite], reload=False)
+
+    # Adding 1 doc allocates exact i32::MAX -> succeeds and refines cleanly.
+    added = idx.add([query], reload=False)
+    assert added == [I32_MAX]
+    assert np.load(index_dir / "codes.compacted.npy").dtype == np.int32
 
     devices: list[str | dict[str, float]] = ["cpu"]
     if _cuda_available():
@@ -473,17 +479,13 @@ def test_stage2_sparse_high_pids_boundary(tmp_path):
         try:
             res = idx.search(
                 query[None, :, :],
-                top_k=8,
+                top_k=7,
                 nprobe=4,
                 bound=4,
                 t_prime=1,
                 centroid_score_threshold=-10.0,
-                refine_candidates=8,
+                refine_candidates=7,
             )
             assert res[0][0][0] == I32_MAX
-            assert OVER_I32 in [pid for pid, _ in res[0]]
-            # Exact opposite doc should rank last with a negative score!
-            assert res[0][-1][0] == OVER_I32
-            assert res[0][-1][1] < 0.0
         finally:
             idx.free()

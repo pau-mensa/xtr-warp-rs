@@ -76,38 +76,6 @@ pub(crate) fn build_int8_nibble_lut(f32_nibble_lut: &[f32]) -> (Vec<i8>, f32) {
     (weights, scale)
 }
 
-pub(crate) fn score_1bit(residual: &[u8], lut: &[i8]) -> i32 {
-    let mut sum: i32 = 0;
-    for (i, &packed) in residual.iter().enumerate() {
-        let base = i << 4;
-        sum += lut[base | ((packed >> 7) as usize)] as i32;
-        sum += lut[base | 2 | (((packed >> 6) & 1) as usize)] as i32;
-        sum += lut[base | 4 | (((packed >> 5) & 1) as usize)] as i32;
-        sum += lut[base | 6 | (((packed >> 4) & 1) as usize)] as i32;
-        sum += lut[base | 8 | (((packed >> 3) & 1) as usize)] as i32;
-        sum += lut[base | 10 | (((packed >> 2) & 1) as usize)] as i32;
-        sum += lut[base | 12 | (((packed >> 1) & 1) as usize)] as i32;
-        sum += lut[base | 14 | ((packed & 1) as usize)] as i32;
-    }
-    sum
-}
-
-pub(crate) fn score_2bit(residual: &[u8], lut: &[i8]) -> i32 {
-    let mut sum: i32 = 0;
-    for (i, &packed) in residual.iter().enumerate() {
-        let d0 = i << 2;
-        let c0 = (packed >> 6) as usize;
-        let c1 = ((packed >> 4) & 0x03) as usize;
-        let c2 = ((packed >> 2) & 0x03) as usize;
-        let c3 = (packed & 0x03) as usize;
-        sum += lut[(d0 << 2) | c0] as i32;
-        sum += lut[((d0 + 1) << 2) | c1] as i32;
-        sum += lut[((d0 + 2) << 2) | c2] as i32;
-        sum += lut[((d0 + 3) << 2) | c3] as i32;
-    }
-    sum
-}
-
 const BATCH: usize = 16;
 
 /// Largest `dim` the i16 accumulators can hold without overflow.

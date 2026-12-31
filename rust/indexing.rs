@@ -17,21 +17,18 @@ use crate::backend::cpu::{
     encoding::{packed_width, CapResidualEncoder, EncodedResiduals, ResidualEncoder},
 };
 use crate::storage::{
-    cap_codec::{cap_scales_chunk_file, load_dim_scales, DIM_SCALES_FILE},
+    cap_codec::cap_scales_chunk_file,
     chunk::{chunk_files, discard_chunk_markers, ChunkMetadata},
-    compacted::CompactedLayout,
+    compacted::{encode_pid, CompactedLayout},
     compaction::{prepare_postings, CompactionOptions, DEFAULT_PARTITION_BYTES},
     embedding_source::{EmbeddingRange, NpyEmbeddingSource, SourceFileStamp},
-    metadata::{IndexMetadata, PolarPruneConfig},
-    npy::{decode_f32, read_floats, read_integer_vector, write_header, Dtype},
-    pole::{estimate_pole_from_centroids, pole_from_sum, write_pole, POLE_FILE},
+    metadata::{IndexMetadata, LIBRARY_VERSION},
+    npy::{decode_f32, read_floats, write_header, Dtype},
+    pole::{load_pole, pole_from_sum, write_pole, POLE_FILE},
     posting_publish::{new_stage, read_guard, stage_file, IndexWriter, MaintenanceFiles},
     sync_dir, sync_file,
 };
-use anisotropy::{
-    project_tangent_rows_f16, prune_document_tokens, validate_polar_prune_config,
-    ANGULAR_CENTROIDS_FILE,
-};
+use anisotropy::prune_document_tokens;
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use half::f16;
@@ -58,7 +55,7 @@ pub struct FrozenBuildOptions {
     pub indexing_chunk_size: usize,
     pub compression_batch_size: usize,
     pub partition_bytes: usize,
-    pub polar_prune: Option<PolarPruneConfig>,
+    pub polar_prune: bool,
 }
 
 impl Default for FrozenBuildOptions {
@@ -68,7 +65,7 @@ impl Default for FrozenBuildOptions {
             indexing_chunk_size: 256,
             compression_batch_size: 32_768,
             partition_bytes: DEFAULT_PARTITION_BYTES,
-            polar_prune: None,
+            polar_prune: false,
         }
     }
 }
@@ -79,20 +76,9 @@ enum CpuSubEncoder {
 }
 
 enum Encoder {
-    Cpu {
-        assigner: CpuCentroidAssigner,
-        encoder: CpuSubEncoder,
-        angular_pole: Option<Vec<f32>>,
-        dim: usize,
-    },
+    Cpu(CpuCentroidAssigner, CpuSubEncoder),
     #[cfg(feature = "cuda")]
-    Cuda {
-        assigner: Option<crate::backend::cuda::CudaCentroidAssigner>,
-        encoder: Option<crate::backend::cuda::CudaResidualEncoder>,
-        cpu_fallback: Option<CpuSubEncoder>,
-        angular_pole: Option<Vec<f32>>,
-        dim: usize,
-    },
+    Cuda(crate::backend::cuda::CudaResidualEncoder),
 }
 
 impl Encoder {
@@ -104,123 +90,58 @@ impl Encoder {
             .map(f16::from_f32)
             .collect();
         let cutoffs = read_floats(&stage.join("bucket_cutoffs.npy"), &[(1 << codec.nbits) - 1])?;
-        let dim_scales = load_dim_scales(stage, codec.dim, codec.residual_dim_scales)?;
-        let ang_path = stage.join(ANGULAR_CENTROIDS_FILE);
-        let pole_path = stage.join(POLE_FILE);
-        let pole = if pole_path.try_exists()? {
-            Some(read_floats(&pole_path, &[dim])?)
-        } else {
-            None
-        };
-        let angular = if ang_path.try_exists()? {
-            if let Some(pole) = pole.clone() {
-                let ang_centroids: Vec<_> = read_floats(&ang_path, &[count, dim])?
-                    .into_iter()
-                    .map(f16::from_f32)
-                    .collect();
-                Some((ang_centroids, pole))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let build_cpu_sub = |centroids: Vec<f16>| -> Result<CpuSubEncoder> {
-            if let Some(cap_cfg) = codec.cap_codec {
-                let weights = read_floats(&stage.join("bucket_weights.npy"), &[1 << codec.nbits])?;
-                let cap_pole = pole
-                    .as_deref()
-                    .context("CapCodec requires pole_u1.npy in the index directory")?;
-                Ok(CpuSubEncoder::Cap(CapResidualEncoder::new(
-                    codec.dim,
-                    codec.nbits,
-                    &centroids,
-                    cutoffs.clone(),
-                    weights,
-                    dim_scales.clone(),
-                    cap_pole,
-                    cap_cfg,
-                )?))
-            } else {
-                Ok(CpuSubEncoder::Standard(ResidualEncoder::with_dim_scales(
+        match (device, codec.cap_codec) {
+            (BuildDevice::Cpu { num_threads }, None) => Ok(Self::Cpu(
+                CpuCentroidAssigner::new(codec.dim, &centroids, num_threads)?,
+                CpuSubEncoder::Standard(ResidualEncoder::new(
                     codec.dim,
                     codec.nbits,
                     centroids,
-                    cutoffs.clone(),
-                    dim_scales.clone(),
-                )?))
-            }
-        };
-        match (device, angular) {
-            (BuildDevice::Cpu { num_threads }, Some((ang_centroids, pole))) => Ok(Self::Cpu {
-                assigner: CpuCentroidAssigner::new(codec.dim, &ang_centroids, num_threads)?,
-                encoder: build_cpu_sub(centroids)?,
-                angular_pole: Some(pole),
-                dim: codec.dim,
-            }),
-            (BuildDevice::Cpu { num_threads }, None) => Ok(Self::Cpu {
-                assigner: CpuCentroidAssigner::new(codec.dim, &centroids, num_threads)?,
-                encoder: build_cpu_sub(centroids)?,
-                angular_pole: None,
-                dim: codec.dim,
-            }),
+                    cutoffs,
+                )?),
+            )),
+            (BuildDevice::Cpu { num_threads }, Some(cap_cfg)) => {
+                let weights = read_floats(&stage.join("bucket_weights.npy"), &[1 << codec.nbits])?;
+                let pole = load_pole(stage, codec.dim)?;
+                Ok(Self::Cpu(
+                    CpuCentroidAssigner::new(codec.dim, &centroids, num_threads)?,
+                    CpuSubEncoder::Cap(CapResidualEncoder::new(
+                        codec.dim,
+                        codec.nbits,
+                        &centroids,
+                        cutoffs,
+                        weights,
+                        &pole,
+                        cap_cfg,
+                    )?),
+                ))
+            },
             #[cfg(feature = "cuda")]
-            (BuildDevice::Cuda { ordinal }, angular_opt) => {
-                let uses_cpu_sub = codec.cap_codec.is_some() || dim_scales.is_some();
-                match (uses_cpu_sub, angular_opt) {
-                    (true, Some((ang_centroids, pole))) => Ok(Self::Cuda {
-                        assigner: Some(crate::backend::cuda::CudaCentroidAssigner::new(
-                            ordinal,
-                            codec.dim,
-                            &ang_centroids,
-                        )?),
-                        encoder: None,
-                        cpu_fallback: Some(build_cpu_sub(centroids)?),
-                        angular_pole: Some(pole),
-                        dim: codec.dim,
-                    }),
-                    (true, None) => Ok(Self::Cuda {
-                        assigner: Some(crate::backend::cuda::CudaCentroidAssigner::new(
-                            ordinal,
-                            codec.dim,
-                            &centroids,
-                        )?),
-                        encoder: None,
-                        cpu_fallback: Some(build_cpu_sub(centroids)?),
-                        angular_pole: None,
-                        dim: codec.dim,
-                    }),
-                    (false, Some((ang_centroids, pole))) => Ok(Self::Cuda {
-                        assigner: Some(crate::backend::cuda::CudaCentroidAssigner::new(
-                            ordinal,
-                            codec.dim,
-                            &ang_centroids,
-                        )?),
-                        encoder: Some(crate::backend::cuda::CudaResidualEncoder::new(
-                            ordinal,
-                            codec.dim,
-                            codec.nbits,
-                            &centroids,
-                            &cutoffs,
-                        )?),
-                        cpu_fallback: None,
-                        angular_pole: Some(pole),
-                        dim: codec.dim,
-                    }),
-                    (false, None) => Ok(Self::Cuda {
-                        assigner: None,
-                        encoder: Some(crate::backend::cuda::CudaResidualEncoder::new(
-                            ordinal,
-                            codec.dim,
-                            codec.nbits,
-                            &centroids,
-                            &cutoffs,
-                        )?),
-                        cpu_fallback: None,
-                        angular_pole: None,
-                        dim: codec.dim,
-                    }),
-                }
+            (BuildDevice::Cuda { ordinal }, None) => {
+                Ok(Self::Cuda(crate::backend::cuda::CudaResidualEncoder::new(
+                    ordinal,
+                    codec.dim,
+                    codec.nbits,
+                    &centroids,
+                    &cutoffs,
+                )?))
+            },
+            #[cfg(feature = "cuda")]
+            (BuildDevice::Cuda { ordinal }, Some(cap_cfg)) => {
+                let weights = read_floats(&stage.join("bucket_weights.npy"), &[1 << codec.nbits])?;
+                let pole = load_pole(stage, codec.dim)?;
+                Ok(Self::Cuda(
+                    crate::backend::cuda::CudaResidualEncoder::new_cap(
+                        ordinal,
+                        codec.dim,
+                        codec.nbits,
+                        &centroids,
+                        &cutoffs,
+                        &weights,
+                        &pole,
+                        cap_cfg,
+                    )?,
+                ))
             },
         }
     }
@@ -230,64 +151,18 @@ impl Encoder {
         values: &[f16],
         collect_norms: bool,
     ) -> Result<(Vec<i64>, EncodedResiduals)> {
-        let (codes, residuals) = match self {
-            Self::Cpu {
-                assigner,
-                encoder,
-                angular_pole,
-                dim,
-            } => {
-                let codes = if let Some(pole) = angular_pole.as_deref() {
-                    let tangent = project_tangent_rows_f16(values, *dim, pole);
-                    assigner.assign(&tangent)?
-                } else {
-                    assigner.assign(values)?
-                };
+        match self {
+            Self::Cpu(assigner, encoder) => {
+                let codes = assigner.assign(values)?;
                 let encoded = match encoder {
                     CpuSubEncoder::Standard(enc) => enc.encode(values, &codes, collect_norms)?,
                     CpuSubEncoder::Cap(enc) => enc.encode(values, &codes, collect_norms)?,
                 };
-                (codes, encoded)
+                Ok((codes, encoded))
             },
             #[cfg(feature = "cuda")]
-            Self::Cuda {
-                assigner,
-                encoder,
-                cpu_fallback,
-                angular_pole,
-                dim,
-            } => {
-                if let Some(sub) = cpu_fallback.as_ref() {
-                    let assigner = assigner.as_mut().context("Missing CUDA centroid assigner")?;
-                    let codes = if let Some(pole) = angular_pole.as_deref() {
-                        let tangent = project_tangent_rows_f16(values, *dim, pole);
-                        assigner.assign(&tangent)?
-                    } else {
-                        assigner.assign(values)?
-                    };
-                    let encoded = match sub {
-                        CpuSubEncoder::Standard(enc) => {
-                            enc.encode(values, &codes, collect_norms)?
-                        },
-                        CpuSubEncoder::Cap(enc) => enc.encode(values, &codes, collect_norms)?,
-                    };
-                    (codes, encoded)
-                } else {
-                    let encoder = encoder.as_mut().context("Missing CUDA residual encoder")?;
-                    if let (Some(assigner), Some(pole)) =
-                        (assigner.as_mut(), angular_pole.as_deref())
-                    {
-                        let tangent = project_tangent_rows_f16(values, *dim, pole);
-                        let codes = assigner.assign(&tangent)?;
-                        let encoded = encoder.encode(values, &codes, collect_norms)?;
-                        (codes, encoded)
-                    } else {
-                        encoder.assign_and_encode(values, collect_norms)?
-                    }
-                }
-            },
-        };
-        Ok((codes, residuals))
+            Self::Cuda(encoder) => encoder.assign_and_encode(values, collect_norms),
+        }
     }
 }
 
@@ -317,7 +192,7 @@ struct BuildInputs {
     indexing_chunk_size: usize,
     compression_batch_size: usize,
     #[serde(default)]
-    polar_prune: Option<PolarPruneConfig>,
+    polar_prune: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -459,9 +334,6 @@ fn build(
         options.partition_bytes > 0,
         "Partition byte budget must be positive"
     );
-    if let Some(prune) = options.polar_prune {
-        validate_polar_prune_config(prune)?;
-    }
     match options.device {
         BuildDevice::Cpu { num_threads } => {
             ensure!(num_threads > 0, "Assignment thread count must be positive")
@@ -471,6 +343,7 @@ fn build(
     }
     let source = NpyEmbeddingSource::open(embeddings_path)?;
     ensure!(source.num_docs() > 0, "No embeddings provided");
+    let _ = encode_pid(i64::try_from(source.num_docs() - 1)?)?;
     fs::create_dir_all(index_path)?;
     let codec_source = fs::canonicalize(codec_source)?;
     ensure!(
@@ -583,10 +456,8 @@ fn build(
         completed += 1;
     }
     discard_chunk_markers(&checkpoint, completed..num_chunks)?;
-    let checkpoint_pole = if options.polar_prune.is_some()
-        && checkpoint.join(POLE_FILE).try_exists()?
-    {
-        Some(read_floats(&checkpoint.join(POLE_FILE), &[i64::try_from(codec.dim)?])?)
+    let checkpoint_pole = if options.polar_prune && checkpoint.join(POLE_FILE).try_exists()? {
+        Some(load_pole(&checkpoint, codec.dim)?)
     } else {
         None
     };
@@ -597,8 +468,8 @@ fn build(
         {
             let prune = options
                 .polar_prune
-                .zip(checkpoint_pole.as_deref())
-                .map(|(cfg, pole)| (pole, cfg));
+                .then(|| checkpoint_pole.as_deref())
+                .flatten();
             let stats = write_chunk(
                 &checkpoint,
                 chunk,
@@ -651,20 +522,6 @@ fn build(
     for name in CODEC_FILES {
         stage_file(&checkpoint.join(name), &stage_path.join(name))?;
     }
-    let has_angular = checkpoint.join(ANGULAR_CENTROIDS_FILE).try_exists()?;
-    if has_angular {
-        stage_file(
-            &checkpoint.join(ANGULAR_CENTROIDS_FILE),
-            &stage_path.join(ANGULAR_CENTROIDS_FILE),
-        )?;
-    }
-    let has_dim_scales = checkpoint.join(DIM_SCALES_FILE).try_exists()?;
-    if has_dim_scales {
-        stage_file(
-            &checkpoint.join(DIM_SCALES_FILE),
-            &stage_path.join(DIM_SCALES_FILE),
-        )?;
-    }
     let has_cap = codec.cap_codec.is_some();
     for chunk in 0..num_chunks {
         for name in chunk_files(chunk) {
@@ -695,18 +552,12 @@ fn build(
             && usize::try_from(stats.total_embeddings)? == row_offset,
         "Posting counts do not match encoded chunks"
     );
-    let (computed_pole, doc_mean_norm) = if let Some(sum) =
-        total_embedding_sum.filter(|_| unpruned_row_offset > 0)
-    {
-        pole_from_sum(&sum, unpruned_row_offset)
-    } else {
-        let centroids = read_floats(
-            &stage_path.join("centroids.npy"),
-            &[i64::try_from(codec.num_centroids)?, i64::try_from(codec.dim)?],
-        )?;
-        let sizes = read_integer_vector(&stage_path.join("sizes.compacted.npy"))?;
-        estimate_pole_from_centroids(&centroids, &sizes, codec.dim)
-    };
+    let (computed_pole, doc_mean_norm) =
+        if let Some(sum) = total_embedding_sum.filter(|_| unpruned_row_offset > 0) {
+            pole_from_sum(&sum, unpruned_row_offset)
+        } else {
+            (vec![0.0; codec.dim], 0.0)
+        };
     // CapCodec encodes tokens using the exact Householder reflection from
     // checkpoint/pole_u1.npy, so preserve that exact pole vector on disk.
     if has_cap && checkpoint.join(POLE_FILE).try_exists()? {
@@ -716,6 +567,7 @@ fn build(
     }
 
     let metadata = IndexMetadata {
+        version: Some(LIBRARY_VERSION.to_owned()),
         num_chunks,
         nbits: codec.nbits,
         num_partitions: i64::try_from(codec.num_centroids)?,
@@ -726,11 +578,10 @@ fn build(
         num_centroids: codec.num_centroids,
         dim: codec.dim,
         created_at: plan.created_at,
-        doc_mean_norm: Some(doc_mean_norm),
-        angular_kmeans: has_angular,
+        doc_mean_norm,
+        angular_kmeans: codec.angular_kmeans,
         polar_prune: options.polar_prune,
         cap_codec: codec.cap_codec,
-        residual_dim_scales: has_dim_scales,
     };
     prepared.publish(
         &writer,
@@ -739,9 +590,7 @@ fn build(
             incremental_start: Some(0),
             publish_codec: true,
             pole: true,
-            angular_centroids: has_angular,
             cap_scales: has_cap,
-            dim_scales: has_dim_scales,
             ..MaintenanceFiles::default()
         },
     )?;
@@ -760,14 +609,10 @@ fn prepare_checkpoint(
         if let Some(options) = inputs.clustering {
             let trained = kmeans::train(source, options, device, training.seed)?;
             write_pole(snapshot.path(), &trained.pole_u1)?;
-            let angular = trained
-                .angular_centroids
-                .as_deref()
-                .map(|ang| (ang, trained.pole_u1.as_slice()));
             codec::fit(
                 source,
                 trained.centroids,
-                angular,
+                trained.angular_kmeans,
                 Some(&trained.pole_u1),
                 snapshot.path(),
                 training,
@@ -786,18 +631,6 @@ fn prepare_checkpoint(
                     == Some(&SourceFileStamp::read(&inputs.codec_source)?),
                 "Centroid source changed during training"
             );
-            if inputs.polar_prune.is_some() {
-                let centroids = read_floats(
-                    &snapshot.path().join("centroids.npy"),
-                    &[
-                        i64::try_from(metadata.num_centroids)?,
-                        i64::try_from(metadata.dim)?,
-                    ],
-                )?;
-                let (pole_u1, _) =
-                    estimate_pole_from_centroids(&centroids, &[], metadata.dim);
-                write_pole(snapshot.path(), &pole_u1)?;
-            }
             metadata
         }
     } else {
@@ -812,23 +645,19 @@ fn prepare_checkpoint(
             fs::copy(inputs.codec_source.join(name), snapshot.path().join(name))
                 .with_context(|| format!("Copying saved codec {name}"))?;
         }
-        for optional in [POLE_FILE, ANGULAR_CENTROIDS_FILE, DIM_SCALES_FILE] {
-            let src = inputs.codec_source.join(optional);
-            if src.try_exists()? {
-                fs::copy(&src, snapshot.path().join(optional))
-                    .with_context(|| format!("Copying saved codec {optional}"))?;
-            }
+        let pole_src = inputs.codec_source.join(POLE_FILE);
+        if pole_src.try_exists()? {
+            fs::copy(&pole_src, snapshot.path().join(POLE_FILE))
+                .with_context(|| format!("Copying saved codec {POLE_FILE}"))?;
         }
         metadata
     };
     for name in CODEC_FILES {
         sync_file(&snapshot.path().join(name))?;
     }
-    for optional in [POLE_FILE, ANGULAR_CENTROIDS_FILE, DIM_SCALES_FILE] {
-        let path = snapshot.path().join(optional);
-        if path.try_exists()? {
-            sync_file(&path)?;
-        }
+    let pole_path = snapshot.path().join(POLE_FILE);
+    if pole_path.try_exists()? {
+        sync_file(&pole_path)?;
     }
     let file = File::create(snapshot.path().join(PLAN))?;
     serde_json::to_writer(
@@ -867,7 +696,7 @@ struct ChunkOutput<'a> {
     row_offset: usize,
     passage_ids: Option<&'a [i64]>,
     norms: Option<&'a mut dyn Write>,
-    polar_prune: Option<(&'a [f32], PolarPruneConfig)>,
+    polar_prune: Option<&'a [f32]>,
 }
 
 #[cfg(test)]
@@ -932,7 +761,7 @@ fn write_chunk(
     let has_cap = codec.cap_codec.is_some();
     let cap_path = has_cap.then(|| stage.join(cap_scales_chunk_file(chunk)));
     let mut embedding_sum = vec![0.0f64; codec.dim];
-    let (rows, unpruned_opt) = if let Some((pole_u1, prune_cfg)) = output.polar_prune {
+    let (rows, unpruned_opt) = if let Some(pole_u1) = output.polar_prune {
         // Polar-Core Document Token Pruning: prune per document within this chunk
         // before writing final headers and encoding residuals.
         let mut pruned_doclens = Vec::with_capacity(documents);
@@ -950,7 +779,7 @@ fn write_chunk(
                 block_row += len;
                 accumulate_f64_sum(dtype, &raw, codec.dim, &mut embedding_sum);
                 let doc_f32 = decode_f32(dtype, &raw);
-                if let Some(kept) = prune_document_tokens(&doc_f32, codec.dim, pole_u1, prune_cfg) {
+                if let Some(kept) = prune_document_tokens(&doc_f32, codec.dim, pole_u1) {
                     pruned_doclens.push(i64::try_from(kept.len())?);
                     for j in kept {
                         let slice = &doc_f32[j * codec.dim..(j + 1) * codec.dim];
@@ -1101,7 +930,9 @@ fn accumulate_f64_sum(dtype: Dtype, bytes: &[u8], dim: usize, sum: &mut [f64]) {
         Dtype::F16 => {
             for row in bytes.chunks_exact(dim * 2) {
                 for (acc, chunk) in sum.iter_mut().zip(row.chunks_exact(2)) {
-                    *acc += f64::from(f16::from_bits(u16::from_ne_bytes(chunk.try_into().unwrap())).to_f32());
+                    *acc += f64::from(
+                        f16::from_bits(u16::from_ne_bytes(chunk.try_into().unwrap())).to_f32(),
+                    );
                 }
             }
         },
@@ -1164,6 +995,7 @@ mod tests {
         let codec = root.join("codec");
         fs::create_dir(&codec)?;
         let metadata = IndexMetadata {
+            version: Some(LIBRARY_VERSION.to_owned()),
             num_chunks: 0,
             nbits: 2,
             num_partitions: 2,
@@ -1174,11 +1006,10 @@ mod tests {
             num_centroids: 2,
             dim: 8,
             created_at: String::new(),
-            doc_mean_norm: None,
+            doc_mean_norm: 0.0,
             angular_kmeans: false,
-            polar_prune: None,
+            polar_prune: false,
             cap_codec: None,
-            residual_dim_scales: false,
         };
         metadata.save(&codec)?;
         let mut centers = [0f32; 16];
@@ -1282,7 +1113,10 @@ mod tests {
             fs::metadata(output.join("0.codes.npy"))?.modified()?,
             timestamp
         );
-        assert_eq!(read_integer_vector(&output.join("2.passage_ids.npy"))?, [4]);
+        assert_eq!(
+            crate::storage::npy::read_integer_vector(&output.join("2.passage_ids.npy"))?,
+            [4]
+        );
         for name in ["codes", "sizes", "offsets", "residuals"] {
             let name = format!("{name}.compacted.npy");
             assert_eq!(fs::read(output.join(&name))?, fs::read(clean.join(name))?);

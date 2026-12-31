@@ -227,6 +227,7 @@ def test_repeated_update_survives_compaction(tmp_path):
 
     def assert_counts(expected):
         pids = np.load(index_name / "codes.compacted.npy")
+        assert pids.dtype == np.int32
         unique, counts = np.unique(pids, return_counts=True)
         assert dict(zip(unique, counts)) == expected
         meta = _load_metadata(index_name)

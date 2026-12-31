@@ -162,15 +162,8 @@ impl ShardedIndex {
         }
         let refine_depth = effective_refine_depth(options.refine_candidates, options.k)
             .min(primary.documents.count as usize);
-        let stage2_active = refine_depth > 0;
-        let adaptive_plan = primary.compute_adaptive_plan(
-            queries,
-            batch,
-            tokens,
-            selection,
-            options,
-            stage2_active,
-        )?;
+        let adaptive_plan =
+            primary.compute_adaptive_plan(queries, batch, tokens, selection, options)?;
         let (probe_budget, primary_adaptive, secondary_adaptive) = match adaptive_plan {
             Some(plan) => {
                 if plan.cells_per_query == 0 {
@@ -182,7 +175,12 @@ impl ShardedIndex {
                 };
                 let sec = others
                     .iter()
-                    .map(|shard| Ok(Some(DeviceAdaptiveProbes::upload_ref(&shard.runtime, &plan)?)))
+                    .map(|shard| {
+                        Ok(Some(DeviceAdaptiveProbes::upload_ref(
+                            &shard.runtime,
+                            &plan,
+                        )?))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let pri = DeviceAdaptiveProbes::upload(&primary.runtime, plan)?;
                 (budget, Some(pri), sec)
@@ -213,15 +211,7 @@ impl ShardedIndex {
                 &secondary_adaptive,
                 subsets,
             )?;
-            return self.refine_shortlists(
-                primary,
-                others,
-                queries,
-                tokens,
-                options.k,
-                primary.resolve_nibble_lut(options.nibble_lut),
-                shortlists,
-            );
+            return self.refine_shortlists(primary, others, queries, tokens, options.k, shortlists);
         }
         self.search_stage1(
             primary,
@@ -314,7 +304,6 @@ impl ShardedIndex {
         queries: QueryInput<'_>,
         tokens: usize,
         top_k: usize,
-        nibble_lut: bool,
         shortlists: Vec<CpuSearchResult>,
     ) -> Result<Vec<CpuSearchResult>> {
         self.ensure_sharded_posting_maps(primary, others)?;
@@ -357,13 +346,8 @@ impl ShardedIndex {
             let slots: Vec<u32> = pids.iter().map(|&pid| slot_of(pid)).collect();
             let span = i * width..(i + 1) * width;
 
-            let (primary_maxima, primary_mask) = primary.refine_shard_token_maxima(
-                queries,
-                span.clone(),
-                tokens,
-                nibble_lut,
-                &slots,
-            )?;
+            let (primary_maxima, primary_mask) =
+                primary.refine_shard_token_maxima(queries, span.clone(), tokens, &slots)?;
             let total_entries = num_cands * tokens;
             if !others.is_empty() {
                 // SAFETY: each transfer initializes all `total_entries` floats before combine.
@@ -374,13 +358,8 @@ impl ShardedIndex {
                     )?
                 };
                 for shard in others {
-                    let (shard_maxima, _) = shard.refine_shard_token_maxima(
-                        queries,
-                        span.clone(),
-                        tokens,
-                        nibble_lut,
-                        &slots,
-                    )?;
+                    let (shard_maxima, _) =
+                        shard.refine_shard_token_maxima(queries, span.clone(), tokens, &slots)?;
                     copy_device_prefix(
                         &shard_maxima,
                         &shard.runtime.compute_stream,
@@ -452,7 +431,15 @@ impl ShardedIndex {
         let secondary = others
             .iter()
             .map(|index| {
-                TokenWorkspace::new(index, tokens, options, selection, probe_budget, plan, subsets)
+                TokenWorkspace::new(
+                    index,
+                    tokens,
+                    options,
+                    selection,
+                    probe_budget,
+                    plan,
+                    subsets,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let incoming = if others.is_empty() {
@@ -499,29 +486,24 @@ impl ShardedIndex {
                     let count = tile.min(tokens - start);
                     let offset = i * width + start * dim;
                     let span = offset..offset + count * dim;
-                    let nibble_lut = primary.resolve_nibble_lut(options.nibble_lut);
                     primary.with_scored_tile(
                         &workspace.token,
                         queries,
                         span.clone(),
                         selection,
-                        nibble_lut,
                         primary_adaptive.map(|a| (a, i, start, tokens)),
                         documents,
                         filter.is_some(),
                         |device_query, selected, ranges| {
                             if let Some(incoming) = &incoming {
-                                for ((index, scratch), shard_adaptive) in others
-                                    .iter()
-                                    .zip(&secondary)
-                                    .zip(secondary_adaptive)
+                                for ((index, scratch), shard_adaptive) in
+                                    others.iter().zip(&secondary).zip(secondary_adaptive)
                                 {
                                     index.with_scored_tile(
                                         scratch,
                                         queries,
                                         span.clone(),
                                         selection,
-                                        nibble_lut,
                                         shard_adaptive.as_ref().map(|a| (a, i, start, tokens)),
                                         documents,
                                         filter.is_some(),
@@ -592,7 +574,12 @@ fn score_cpu_tile(
     device_query: &DeviceBuffer<f32>,
     span: Range<usize>,
     options: SelectionOptions,
-    adaptive_tile: Option<(&crate::storage::pole::AdaptiveProbePlan, usize, usize, usize)>,
+    adaptive_tile: Option<(
+        &crate::storage::pole::AdaptiveProbePlan,
+        usize,
+        usize,
+        usize,
+    )>,
     selected: &DeviceSelection,
     ranges: &QueryRanges,
     upload: &DeviceBuffer<CpuPosting>,
@@ -681,14 +668,12 @@ mod tests {
                 sizes,
                 local_sizes,
                 local_cell_sizes: counts.to_vec(),
-                pid_width: 4,
                 pids: DeviceBuffer::from_host(stream, &bytes)?,
                 residuals: DeviceBuffer::from_host(stream, &packed)?,
                 cap_scales: None,
                 cap_w_device: None,
                 cap_sign: 1.0,
                 centroid_alphas: None,
-                dim_scales: None,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
                 deleted: HashSet::new(),
                 pole_u1: vec![0.0; 2],
@@ -701,6 +686,7 @@ mod tests {
                 },
                 posting_map: std::sync::Mutex::new(None),
                 metadata: IndexMetadata {
+                    version: Some(crate::storage::metadata::LIBRARY_VERSION.to_owned()),
                     num_chunks: 0,
                     nbits: 4,
                     num_partitions: 2,
@@ -711,11 +697,10 @@ mod tests {
                     num_centroids: 2,
                     dim: 2,
                     created_at: String::new(),
-                    doc_mean_norm: None,
+                    doc_mean_norm: 0.0,
                     angular_kmeans: false,
-                    polar_prune: None,
+                    polar_prune: false,
                     cap_codec: None,
-                    residual_dim_scales: false,
                 },
                 runtime,
             })

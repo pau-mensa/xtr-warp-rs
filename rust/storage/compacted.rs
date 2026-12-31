@@ -1,6 +1,6 @@
 //! Validated compacted index layout shared by CPU and accelerator loaders.
 
-use super::cap_codec::{CAP_SCALES_COMPACTED, DIM_SCALES_FILE};
+use super::cap_codec::CAP_SCALES_COMPACTED;
 use super::metadata::IndexMetadata;
 use super::npy::{read_integer_vector, Dtype, NpyHeader};
 use super::posting_publish::read_guard;
@@ -14,61 +14,40 @@ pub struct CompactedLayout {
     pub sizes: Vec<i64>,
     pub offsets: Vec<i64>,
     pub codes_path: PathBuf,
-    pub pid_dtype: Dtype,
     pub residuals_path: PathBuf,
     pub cap_scales_path: Option<PathBuf>,
-    pub dim_scales_path: Option<PathBuf>,
     pub packed_dim: i64,
 }
 
-/// Compacted PIDs narrow to signed 32-bit storage only when every live PID
-/// fits in `0..=i32::MAX`.
-pub(crate) fn pid_fits_i32(pid: i64) -> bool {
-    (0..=i64::from(i32::MAX)).contains(&pid)
+/// Compacted PIDs are stored unconditionally as nonnegative signed 32-bit ints.
+#[inline]
+pub(crate) fn encode_pid(pid: i64) -> Result<i32> {
+    ensure!(
+        (0..=i64::from(i32::MAX)).contains(&pid),
+        "Passage ID {pid} does not fit in nonnegative i32"
+    );
+    Ok(pid as i32)
 }
 
-pub(crate) fn pid_dtype_for_range(all_fit_i32: bool) -> Dtype {
-    if all_fit_i32 {
-        Dtype::I32
-    } else {
-        Dtype::I64
-    }
-}
-
+#[inline]
 pub(crate) fn decode_pid(bytes: &[u8]) -> i64 {
-    match bytes.len() {
-        4 => i64::from(i32::from_ne_bytes(bytes.try_into().unwrap())),
-        8 => i64::from_ne_bytes(bytes.try_into().unwrap()),
-        len => panic!("Unsupported compacted PID byte width: {len}"),
-    }
+    i64::from(i32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
-pub(crate) fn write_pid(writer: &mut impl Write, pid: i64, dtype: Dtype) -> Result<()> {
-    match dtype {
-        Dtype::I32 => {
-            ensure!(
-                pid_fits_i32(pid),
-                "Compacted passage ID {pid} does not fit in nonnegative i32"
-            );
-            writer.write_all(&(pid as i32).to_le_bytes())?;
-        },
-        Dtype::I64 => {
-            writer.write_all(&pid.to_le_bytes())?;
-        },
-        _ => anyhow::bail!("Unsupported compacted PID dtype"),
-    }
+#[inline]
+pub(crate) fn write_pid(writer: &mut impl Write, pid: i64) -> Result<()> {
+    writer.write_all(&encode_pid(pid)?.to_le_bytes())?;
     Ok(())
 }
 
-/// Open and validate a compacted PID array (`codes.compacted.npy`), accepting
-/// both narrowed `i32` and wide `i64` payloads.
+/// Open and validate a compacted `i32` PID array (`codes.compacted.npy`).
 pub(crate) fn open_compacted_pids(path: &Path, expected_rows: i64) -> Result<(File, NpyHeader)> {
     let mut file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     let header = NpyHeader::read(&mut file)
         .with_context(|| format!("Reading compacted PID header {}", path.display()))?;
     ensure!(
-        matches!(header.dtype, Dtype::I32 | Dtype::I64) && header.shape == [expected_rows],
-        "Invalid compacted PID layout"
+        header.dtype == Dtype::I32 && header.shape == [expected_rows],
+        "Invalid compacted PID layout (expected i32[{expected_rows}])"
     );
     Ok((file, header))
 }
@@ -146,7 +125,7 @@ impl CompactedLayout {
         );
 
         let codes_path = index_path.join("codes.compacted.npy");
-        let (_, codes) = open_compacted_pids(&codes_path, rows)?;
+        let _ = open_compacted_pids(&codes_path, rows)?;
         let residuals = NpyHeader::open(&residuals_path)?;
         ensure!(
             residuals.dtype == Dtype::U8 && residuals.shape == [rows, packed_dim],
@@ -163,34 +142,14 @@ impl CompactedLayout {
         } else {
             None
         };
-        let dim_scales_path = {
-            let path = index_path.join(DIM_SCALES_FILE);
-            if path.try_exists()? {
-                let header = NpyHeader::open(&path)?;
-                ensure!(
-                    matches!(header.dtype, Dtype::F16 | Dtype::F32 | Dtype::F64)
-                        && header.shape == [dim],
-                    "Invalid residual_dim_scales layout"
-                );
-                Some(path)
-            } else {
-                ensure!(
-                    !metadata.residual_dim_scales,
-                    "Missing residual_dim_scales.npy required by metadata"
-                );
-                None
-            }
-        };
 
         Ok(Self {
             metadata,
             sizes,
             offsets,
             codes_path,
-            pid_dtype: codes.dtype,
             residuals_path,
             cap_scales_path,
-            dim_scales_path,
             packed_dim,
         })
     }
@@ -218,6 +177,7 @@ pub fn invalidate_repacked_residuals(index_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::metadata::LIBRARY_VERSION;
     use crate::storage::npy::write_header;
     use std::fs::File;
     use std::io::Write;
@@ -227,6 +187,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path();
         let metadata = IndexMetadata {
+            version: Some(LIBRARY_VERSION.to_owned()),
             num_chunks: 1,
             nbits: 2,
             num_partitions: 2,
@@ -237,11 +198,10 @@ mod tests {
             num_centroids: 2,
             dim: 128,
             created_at: String::new(),
-            doc_mean_norm: None,
+            doc_mean_norm: 0.0,
             angular_kmeans: false,
-            polar_prune: None,
+            polar_prune: false,
             cap_codec: None,
-            residual_dim_scales: false,
         };
         metadata.save(path)?;
         let write = |name, dtype, shape: &[usize], bytes: &[u8]| -> Result<()> {
@@ -256,11 +216,17 @@ mod tests {
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>()
         };
+        let i32s = |values: &[i32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
         write("sizes.compacted.npy", Dtype::I64, &[2], &ints(&[1, 2]))?;
         write("offsets.compacted.npy", Dtype::I64, &[3], &ints(&[0, 1, 3]))?;
         write("centroids.npy", Dtype::F16, &[2, 128], &[0; 512])?;
         write("bucket_weights.npy", Dtype::F32, &[4], &[0; 16])?;
-        write("codes.compacted.npy", Dtype::I64, &[3], &ints(&[0, 1, 1]))?;
+        write("codes.compacted.npy", Dtype::I32, &[3], &i32s(&[0, 1, 1]))?;
         write("residuals.compacted.npy", Dtype::U8, &[3, 32], &[0; 96])?;
         let layout = CompactedLayout::open(path)?;
         assert_eq!(layout.offsets, [0, 1, 3]);

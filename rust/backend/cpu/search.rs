@@ -5,9 +5,7 @@ use super::{
     index::CpuIndex,
     residual::{PackedResidualScorer, QuantizedResidualScorer},
 };
-use crate::storage::pole::{
-    allocate_query_nprobes, uses_per_token_nprobes, validate_stage1_skip_frac, ProbeWeighting,
-};
+use crate::storage::pole::{allocate_query_nprobes, uses_per_token_nprobes, ProbeWeighting};
 use crate::storage::posting_map::{effective_refine_depth, BLOCK_SHIFT, LANE_MASK};
 use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
@@ -27,13 +25,8 @@ pub struct CpuSearchOptions {
     /// Optional Stage-2 packed exact refinement shortlist depth.
     /// `None` or `Some(0)` disables refinement; positive values enforce `>= k`.
     pub refine_candidates: Option<usize>,
-    /// Per-token Stage-1 probe weighting (`Uniform` or `Rq2`).
+    /// Per-token Stage-1 probe weighting (`Rq2` or `Uniform`).
     pub probe_weighting: ProbeWeighting,
-    /// Optional fraction of lowest-`r_q` query tokens skipped in Stage 1 when
-    /// Stage-2 refinement is active (must be in `[0.0, 1.0)`).
-    pub stage1_skip_frac: f32,
-    /// Use 4-bit nibble-grouped LUTs for sub-4-bit (`nbits=1,2`) scoring.
-    pub nibble_lut: bool,
 }
 
 impl Default for CpuSearchOptions {
@@ -48,9 +41,7 @@ impl Default for CpuSearchOptions {
             num_threads: 1,
             int8: true,
             refine_candidates: None,
-            probe_weighting: ProbeWeighting::Uniform,
-            stage1_skip_frac: 0.0,
-            nibble_lut: true,
+            probe_weighting: ProbeWeighting::Rq2,
         }
     }
 }
@@ -230,7 +221,7 @@ enum TokenScorerKind {
 }
 
 impl TokenScorer {
-    fn new(index: &CpuIndex, token: &[f32], int8: bool, nibble_lut: bool) -> Result<Self> {
+    fn new(index: &CpuIndex, token: &[f32], int8: bool) -> Result<Self> {
         let mut transformed;
         let (query_for_lut, q_alpha) = if let Some(h) = &index.cap_householder {
             transformed = vec![0.0f32; token.len()];
@@ -241,22 +232,17 @@ impl TokenScorer {
         } else {
             (token, 0.0)
         };
-        let scales = index.dim_scales.as_deref();
         let inner = if int8 {
-            TokenScorerKind::Int8(QuantizedResidualScorer::with_options(
+            TokenScorerKind::Int8(QuantizedResidualScorer::new(
                 query_for_lut,
                 &index.weights,
                 index.metadata.nbits,
-                scales,
-                nibble_lut,
             )?)
         } else {
-            TokenScorerKind::F32(PackedResidualScorer::with_options(
+            TokenScorerKind::F32(PackedResidualScorer::new(
                 query_for_lut,
                 &index.weights,
                 index.metadata.nbits,
-                scales,
-                nibble_lut,
             )?)
         };
         Ok(Self { inner, q_alpha })
@@ -281,7 +267,7 @@ impl CpuIndex {
         filter: Option<&HashSet<i64>>,
         mut visit: impl FnMut(i64, f32) -> Result<()>,
     ) -> Result<()> {
-        let scorer = TokenScorer::new(self, token, false, true)?;
+        let scorer = TokenScorer::new(self, token, false)?;
         let mut cell_scores = Vec::new();
         for ((&cell, &score), &valid) in ids.iter().zip(scores).zip(valid) {
             if valid != 0 {
@@ -344,13 +330,7 @@ impl CpuIndex {
             } else {
                 (token_vec, 0.0)
             };
-            let scorer = PackedResidualScorer::with_options(
-                q_lut,
-                &self.weights,
-                self.metadata.nbits,
-                self.dim_scales.as_deref(),
-                true,
-            )?;
+            let scorer = PackedResidualScorer::new(q_lut, &self.weights, self.metadata.nbits)?;
             self.refine_single_token(
                 &map,
                 &scorer,
@@ -443,7 +423,6 @@ impl CpuIndex {
             options.centroid_score_threshold.is_finite(),
             "Centroid threshold must be finite"
         );
-        validate_stage1_skip_frac(options.stage1_skip_frac)?;
         ensure!(
             queries.iter().all(|v| v.is_finite()),
             "Query values must be finite"
@@ -512,12 +491,7 @@ impl CpuIndex {
             .rposition(|row| row.iter().any(|&v| v != 0.0))
             .map_or(0, |last| last + 1);
         let refine_depth = effective_refine_depth(options.refine_candidates, options.k);
-        let stage2_active = refine_depth > 0;
-        let token_nprobes = if uses_per_token_nprobes(
-            options.probe_weighting,
-            options.stage1_skip_frac,
-            stage2_active,
-        ) {
+        let token_nprobes = if uses_per_token_nprobes(options.probe_weighting, self.doc_mean_norm) {
             Some(allocate_query_nprobes(
                 &query[..tokens * dim],
                 tokens,
@@ -526,8 +500,6 @@ impl CpuIndex {
                 resolved.nprobe,
                 self.metadata.num_centroids,
                 options.probe_weighting,
-                options.stage1_skip_frac,
-                stage2_active,
             ))
         } else {
             None
@@ -565,7 +537,7 @@ impl CpuIndex {
                 }
                 let mse = select_cells(scores, &mut ranks, &self.offsets, resolved, tok_nprobe);
                 baseline += mse;
-                let scorer = TokenScorer::new(self, token, options.int8, options.nibble_lut)?;
+                let scorer = TokenScorer::new(self, token, options.int8)?;
                 token_max.clear();
                 for &(cell, centroid_score) in &ranks[..tok_nprobe] {
                     self.score_cell(cell, centroid_score, &scorer, filter, &mut cell_scores)?;
@@ -685,7 +657,7 @@ impl CpuIndex {
             };
             for (local_row, residual) in packed.chunks_exact(self.packed_dim).enumerate() {
                 let row_idx = first + local_row;
-                let pid = self.pids.get(row_idx);
+                let pid = self.pids.pid_at(row_idx);
                 if pid < 0 || filter.is_some_and(|filter| !filter.contains(&pid)) {
                     continue;
                 }
