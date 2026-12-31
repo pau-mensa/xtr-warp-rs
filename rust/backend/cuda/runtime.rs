@@ -1,5 +1,6 @@
 use super::dense::DenseKernels;
 use super::query::QueryKernels;
+use super::refine::RefineKernels;
 use super::residual::ScoringKernels;
 use super::scoring::RangeScoringKernels;
 use super::search::SearchKernels;
@@ -67,6 +68,7 @@ pub struct CudaRuntime {
     pub(super) prepare_ranges: Function,
     pub(super) range_scoring: RangeScoringKernels,
     pub(super) search: SearchKernels,
+    pub(super) refine: RefineKernels,
     pub(super) query: QueryKernels,
     #[cfg(feature = "native-python")]
     pub(super) maxsim: Function,
@@ -88,6 +90,7 @@ impl CudaRuntime {
         let prepare_ranges = module.load_function("xtr_prepare_posting_ranges")?;
         let range_scoring = RangeScoringKernels::load(&module)?;
         let search = SearchKernels::load(&module)?;
+        let refine = RefineKernels::load(&module).context("Resolving Stage-2 refine kernels")?;
         let query = QueryKernels::load(&module)?;
         #[cfg(feature = "native-python")]
         let maxsim = module.load_function("xtr_rerank_maxsim")?;
@@ -105,6 +108,7 @@ impl CudaRuntime {
             prepare_ranges,
             range_scoring,
             search,
+            refine,
             query,
             #[cfg(feature = "native-python")]
             maxsim,

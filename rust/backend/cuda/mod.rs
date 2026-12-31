@@ -8,6 +8,7 @@ mod index;
 pub(crate) mod kmeans;
 pub(crate) mod query;
 mod ranges;
+mod refine;
 #[cfg(feature = "native-python")]
 pub(crate) mod rerank;
 mod residual;

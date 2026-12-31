@@ -1,6 +1,7 @@
 //! Owned compacted posting buffers for the native CPU engine.
 
 use super::dense::{CentroidLayout, CentroidTable};
+use super::posting_map::CpuPostingMap;
 use crate::storage::{
     compacted::{open_compacted_pids, CompactedLayout},
     metadata::IndexMetadata,
@@ -26,6 +27,7 @@ pub struct CpuIndex {
     pub(super) residuals: PostingBytes,
     pub(super) deleted: HashSet<i64>,
     pools: Mutex<HashMap<usize, Arc<ThreadPool>>>,
+    posting_map: Mutex<Option<Arc<CpuPostingMap>>>,
 }
 
 pub(super) enum PostingBytes {
@@ -167,6 +169,7 @@ impl CpuIndex {
             residuals,
             deleted,
             pools: Mutex::new(HashMap::new()),
+            posting_map: Mutex::new(None),
         })
     }
 
@@ -177,6 +180,31 @@ impl CpuIndex {
     /// Update the loaded search snapshot after persistent deletion.
     pub fn update_tombstones(&mut self, pids: &[i64]) {
         self.deleted.extend(pids);
+    }
+
+    pub(crate) fn posting_map(&self) -> Result<Arc<CpuPostingMap>> {
+        self.posting_map_with_scale(None)
+    }
+
+    pub(crate) fn posting_map_with_scale(
+        &self,
+        scale_override: Option<(f32, f32)>,
+    ) -> Result<Arc<CpuPostingMap>> {
+        let mut guard = self
+            .posting_map
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CPU posting map lock poisoned"))?;
+        if let Some(map) = guard.as_ref() {
+            return Ok(Arc::clone(map));
+        }
+        let built = Arc::new(CpuPostingMap::build_with_scale(self, scale_override)?);
+        *guard = Some(Arc::clone(&built));
+        Ok(built)
+    }
+
+    #[cfg(all(feature = "cuda", feature = "native-python"))]
+    pub(crate) fn sample_inv_norms(&self) -> Result<Vec<f32>> {
+        CpuPostingMap::sample_inv_norms(self)
     }
 
     pub(super) fn worker_pool(&self, threads: usize) -> Result<Arc<ThreadPool>> {

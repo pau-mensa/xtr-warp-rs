@@ -12,6 +12,7 @@ mod kmeans;
 mod native_selector;
 mod posting_ranges;
 mod query;
+mod refine;
 mod rerank;
 mod residual;
 mod search;

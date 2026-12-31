@@ -3,11 +3,13 @@
 use super::{
     query::{upload_prefix, QueryInput},
     ranges::{DevicePostingRanges, RangeShape, SearchRangeScratch},
+    refine::{CudaPostingMap, RefineWorkspace},
     selector::{DeviceSelection, ScoreRanker},
     workspace::{rank_limits, SearchPlan, WorkspaceBudget, UPLOAD_CHUNK},
     CudaIndex, CudaRuntime, DenseKernel, SelectionOptions,
 };
 use crate::backend::cpu::search::CpuSearchResult;
+use crate::storage::posting_map::effective_refine_depth;
 use anyhow::{ensure, Context, Result};
 use cuda_core::{
     launch_kernel_on_stream, memory::memset_d8_async, DeviceBuffer, DeviceCopy, Function, Module,
@@ -29,6 +31,9 @@ pub struct CudaSearchOptions {
     pub max_rows_per_query: usize,
     /// Optional per-device scratch limit for retrieval, in bytes.
     pub cuda_workspace_bytes: Option<usize>,
+    /// Optional Stage-2 packed exact refinement shortlist depth.
+    /// `None` or `Some(0)` disables refinement; positive values enforce `>= k`.
+    pub refine_candidates: Option<usize>,
 }
 
 impl Default for CudaSearchOptions {
@@ -45,6 +50,7 @@ impl Default for CudaSearchOptions {
             batch_size: 32,
             max_rows_per_query: 4_000_000,
             cuda_workspace_bytes: None,
+            refine_candidates: None,
         }
     }
 }
@@ -141,17 +147,41 @@ impl CudaIndex {
         {
             return Ok(vec![CpuSearchResult::default(); batch]);
         }
+        let refine_depth = effective_refine_depth(options.refine_candidates, options.k)
+            .min(self.documents.count as usize);
+        let posting_map = if refine_depth > 0 {
+            Some(self.posting_map()?)
+        } else {
+            None
+        };
         let budget = WorkspaceBudget::new(self, &[], options, selection, subsets, false)?;
         budget.run(batch.min(options.batch_size), tokens, |plan| {
             let workspace = SearchWorkspace::new(self, tokens, options, selection, plan, subsets)?;
             if plan.batch_selection {
-                self.search_batches(queries, batch, tokens, selection, &workspace, subsets)
+                self.search_batches(
+                    queries,
+                    batch,
+                    tokens,
+                    selection,
+                    &workspace,
+                    posting_map.as_deref(),
+                    subsets,
+                )
             } else {
-                self.search_tiled(queries, batch, tokens, selection, &workspace, subsets)
+                self.search_tiled(
+                    queries,
+                    batch,
+                    tokens,
+                    selection,
+                    &workspace,
+                    posting_map.as_deref(),
+                    subsets,
+                )
             }
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_batches(
         &self,
         queries: QueryInput<'_>,
@@ -159,6 +189,7 @@ impl CudaIndex {
         tokens: usize,
         selection: SelectionOptions,
         workspace: &SearchWorkspace,
+        posting_map: Option<&CudaPostingMap>,
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<Vec<CpuSearchResult>> {
         let width = tokens * self.metadata.dim;
@@ -219,7 +250,37 @@ impl CudaIndex {
                                 start == 0,
                             )?;
                         }
-                        self.finish_document_range(workspace, documents, i)?;
+                        if let (Some(map), Some(refine_ws)) =
+                            (posting_map, workspace.refine.as_ref())
+                        {
+                            if let Some(ranked) = self.rank_document_range(workspace, documents)? {
+                                let result = workspace
+                                    .output
+                                    .slice(i * workspace.k * 2..(i + 1) * workspace.k * 2)?;
+                                let dense_ptr =
+                                    workspace.token.ranges.selection.dense.cu_deviceptr()
+                                        + (i * tokens
+                                            * self.metadata.num_centroids
+                                            * size_of::<f32>())
+                                            as u64;
+                                let mask_ptr = workspace.token.ranges.selection.mask.cu_deviceptr()
+                                    + (i * tokens) as u64;
+                                self.refine_query_from_batch(
+                                    map,
+                                    refine_ws,
+                                    ranked,
+                                    &workspace.deleted,
+                                    workspace.candidates,
+                                    dense_ptr,
+                                    workspace.token.lut.cu_deviceptr(),
+                                    mask_ptr,
+                                    tokens,
+                                    result.cu_deviceptr(),
+                                )?;
+                            }
+                        } else {
+                            self.finish_document_range(workspace, documents, i)?;
+                        }
                     }
                     workspace.read_results(&self.runtime, shape.queries as usize)
                 },
@@ -229,6 +290,7 @@ impl CudaIndex {
         Ok(output)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_tiled(
         &self,
         queries: QueryInput<'_>,
@@ -236,6 +298,7 @@ impl CudaIndex {
         tokens: usize,
         selection: SelectionOptions,
         workspace: &SearchWorkspace,
+        posting_map: Option<&CudaPostingMap>,
         subsets: Option<&[Vec<i64>]>,
     ) -> Result<Vec<CpuSearchResult>> {
         let dim = self.metadata.dim;
@@ -268,7 +331,27 @@ impl CudaIndex {
                         },
                     )?;
                 }
-                self.finish_document_range(workspace, documents, slot)?;
+                if let (Some(map), Some(refine_ws)) = (posting_map, workspace.refine.as_ref()) {
+                    if let Some(ranked) = self.rank_document_range(workspace, documents)? {
+                        let result = workspace
+                            .output
+                            .slice(slot * workspace.k * 2..(slot + 1) * workspace.k * 2)?;
+                        self.refine_query_tiled(
+                            map,
+                            refine_ws,
+                            &workspace.token,
+                            queries,
+                            i,
+                            tokens,
+                            ranked,
+                            &workspace.deleted,
+                            workspace.candidates,
+                            result.cu_deviceptr(),
+                        )?;
+                    }
+                } else {
+                    self.finish_document_range(workspace, documents, slot)?;
+                }
             }
             if slot + 1 == workspace.batch || i + 1 == batch {
                 output.extend(workspace.read_results(&self.runtime, slot + 1)?);
@@ -530,12 +613,11 @@ impl CudaIndex {
         }
     }
 
-    pub(super) fn finish_document_range(
+    pub(super) fn rank_document_range<'a>(
         &self,
-        workspace: &SearchWorkspace,
+        workspace: &'a SearchWorkspace,
         range: DocumentRange,
-        query: usize,
-    ) -> Result<()> {
+    ) -> Result<Option<&'a DeviceBuffer<i64>>> {
         let runtime = &self.runtime;
         let mut ptr = workspace.totals.cu_deviceptr();
         let mut documents = range.count;
@@ -584,17 +666,29 @@ impl CudaIndex {
                 )?;
             }
             if range.first + documents < self.documents.count {
-                return Ok(());
+                return Ok(None);
             }
             ranked = &prefixes[slot];
         }
+        Ok(Some(ranked))
+    }
+
+    pub(super) fn finish_document_range(
+        &self,
+        workspace: &SearchWorkspace,
+        range: DocumentRange,
+        query: usize,
+    ) -> Result<()> {
+        let Some(ranked) = self.rank_document_range(workspace, range)? else {
+            return Ok(());
+        };
         let result = workspace
             .output
             .slice(query * workspace.k * 2..(query + 1) * workspace.k * 2)?;
         // SAFETY: this query owns the output slice, and the rank run and
         // tombstones were initialized on this stream.
         unsafe {
-            runtime.write_ranked_results(
+            self.runtime.write_ranked_results(
                 ranked,
                 self.documents.pointer(),
                 Some(&workspace.deleted),
@@ -622,6 +716,7 @@ pub(super) struct SearchWorkspace {
     deleted: DeviceBuffer<i64>,
     ranker: ScoreRanker,
     prefixes: Option<[DeviceBuffer<i64>; 2]>,
+    refine: Option<RefineWorkspace>,
     k: usize,
     candidates: u32,
     documents: u32,
@@ -643,11 +738,28 @@ impl SearchWorkspace {
         let mut deleted = index.deleted.iter().copied().collect::<Vec<_>>();
         deleted.sort_unstable();
         let (k, candidates) = rank_limits(options, index.documents.count, deleted.len());
+        let refine_depth = effective_refine_depth(options.refine_candidates, k).min(total_docs);
         let deleted = DeviceBuffer::from_host(stream, &deleted)?;
         let output_len = k
             .checked_mul(plan.batch)
             .and_then(|n| n.checked_mul(2))
             .context("CUDA result size overflow")?;
+        let refine = if refine_depth > 0 {
+            let maxima_tokens = if plan.batch_selection {
+                tokens
+            } else {
+                plan.tokens
+            };
+            Some(RefineWorkspace::new(
+                stream,
+                refine_depth,
+                k,
+                maxima_tokens,
+                !plan.batch_selection,
+            )?)
+        } else {
+            None
+        };
         // SAFETY: each scratch allocation is initialized by its first producer
         // and used only on this allocation stream.
         unsafe {
@@ -665,6 +777,7 @@ impl SearchWorkspace {
                 } else {
                     None
                 },
+                refine,
                 k,
                 candidates,
                 documents: plan.documents,
@@ -783,7 +896,7 @@ pub(super) struct TokenWorkspace {
     pub(super) lut: DeviceBuffer<f32>,
     allowed: DeviceBuffer<u8>,
     filter_upload: DeviceBuffer<i64>,
-    ranges: SearchRangeScratch,
+    pub(super) ranges: SearchRangeScratch,
     pub(super) tile: usize,
     score_grid: u32,
 }

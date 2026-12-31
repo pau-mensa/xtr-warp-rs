@@ -122,9 +122,9 @@ impl DevicePostingRanges {
 }
 
 pub(super) struct SearchRangeScratch {
-    selection: SelectionScratch,
+    pub(super) selection: SelectionScratch,
     ranges: DevicePostingRanges,
-    query_upload: DeviceBuffer<f32>,
+    pub(super) query_upload: DeviceBuffer<f32>,
 }
 
 impl SearchRangeScratch {

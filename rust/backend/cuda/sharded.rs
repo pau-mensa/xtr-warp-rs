@@ -11,10 +11,15 @@ use super::{
     workspace::{SearchPlan, WorkspaceBudget, UPLOAD_CHUNK},
     CudaIndex, CudaSearchOptions, SelectionOptions,
 };
-use crate::backend::cpu::{index::CpuIndex, search::CpuSearchResult, CentroidLayout};
+use crate::backend::cpu::{
+    index::CpuIndex,
+    search::{finish_ranked, CpuSearchResult},
+    CentroidLayout,
+};
 use crate::storage::{
     compacted::CompactedLayout,
     metadata::IndexMetadata,
+    posting_map::{compute_inv_norm_scale, effective_refine_depth},
     posting_publish::read_guard,
     sharding::{shard_boundaries, SearchDevice},
 };
@@ -154,6 +159,44 @@ impl ShardedIndex {
         {
             return Ok(vec![CpuSearchResult::default(); batch]);
         }
+        let refine_depth = effective_refine_depth(options.refine_candidates, options.k)
+            .min(primary.documents.count as usize);
+        if refine_depth > 0 {
+            let stage1_options = CudaSearchOptions {
+                k: refine_depth,
+                max_candidates: options.max_candidates.max(refine_depth),
+                refine_candidates: None,
+                ..*options
+            };
+            let shortlists = self.search_stage1(
+                primary,
+                others,
+                queries,
+                batch,
+                tokens,
+                &stage1_options,
+                selection,
+                subsets,
+            )?;
+            return self.refine_shortlists(primary, others, queries, tokens, options.k, shortlists);
+        }
+        self.search_stage1(
+            primary, others, queries, batch, tokens, options, selection, subsets,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_stage1(
+        &self,
+        primary: &CudaIndex,
+        others: &[CudaIndex],
+        queries: QueryInput<'_>,
+        batch: usize,
+        tokens: usize,
+        options: &CudaSearchOptions,
+        selection: SelectionOptions,
+        subsets: Option<&[Vec<i64>]>,
+    ) -> Result<Vec<CpuSearchResult>> {
         let budget = WorkspaceBudget::new(
             primary,
             others,
@@ -167,6 +210,131 @@ impl ShardedIndex {
                 primary, others, queries, batch, tokens, options, selection, plan, subsets,
             )
         })
+    }
+
+    fn ensure_sharded_posting_maps(&self, primary: &CudaIndex, others: &[CudaIndex]) -> Result<()> {
+        if primary.has_posting_map() {
+            return Ok(());
+        }
+        let mut global_sample = primary.sample_inv_norms()?;
+        for shard in others {
+            global_sample.extend(shard.sample_inv_norms()?);
+        }
+        if let Some(cpu) = &self.cpu {
+            global_sample.extend(cpu.sample_inv_norms()?);
+        }
+        let shared_scale = compute_inv_norm_scale(&global_sample);
+        primary.posting_map_with_scale(Some(shared_scale))?;
+        for shard in others {
+            shard.posting_map_with_scale(Some(shared_scale))?;
+        }
+        if let Some(cpu) = &self.cpu {
+            cpu.posting_map_with_scale(Some(shared_scale))?;
+        }
+        Ok(())
+    }
+
+    fn refine_shortlists(
+        &self,
+        primary: &CudaIndex,
+        others: &[CudaIndex],
+        queries: QueryInput<'_>,
+        tokens: usize,
+        top_k: usize,
+        shortlists: Vec<CpuSearchResult>,
+    ) -> Result<Vec<CpuSearchResult>> {
+        self.ensure_sharded_posting_maps(primary, others)?;
+        let dim = self.dim();
+        let width = tokens * dim;
+        let mut results = Vec::with_capacity(shortlists.len());
+        let slot_of = |pid: i64| -> u32 {
+            if pid < 0 {
+                return u32::MAX;
+            }
+            match &primary.document_ids {
+                DocumentIds::Dense(count) => u32::try_from(pid)
+                    .ok()
+                    .filter(|&slot| slot < *count)
+                    .unwrap_or(u32::MAX),
+                DocumentIds::Sparse(ids) => ids
+                    .binary_search(&pid)
+                    .ok()
+                    .and_then(|pos| u32::try_from(pos).ok())
+                    .unwrap_or(u32::MAX),
+            }
+        };
+
+        let cpu_queries: Option<Cow<'_, [f32]>> = if self.cpu.is_some() {
+            Some(match queries {
+                QueryInput::Host(values) => Cow::Borrowed(values),
+                QueryInput::Device(buf, stream) => Cow::Owned(buf.to_host_vec(stream)?),
+            })
+        } else {
+            None
+        };
+
+        for (i, shortlist) in shortlists.into_iter().enumerate() {
+            if shortlist.passage_ids.is_empty() {
+                results.push(CpuSearchResult::default());
+                continue;
+            }
+            let pids = shortlist.passage_ids;
+            let num_cands = pids.len();
+            let slots: Vec<u32> = pids.iter().map(|&pid| slot_of(pid)).collect();
+            let span = i * width..(i + 1) * width;
+
+            let (primary_maxima, primary_mask) =
+                primary.refine_shard_token_maxima(queries, span.clone(), tokens, &slots)?;
+            let total_entries = num_cands * tokens;
+            if !others.is_empty() {
+                // SAFETY: each transfer initializes all `total_entries` floats before combine.
+                let incoming = unsafe {
+                    DeviceBuffer::<f32>::uninitialized_async(
+                        &primary.runtime.compute_stream,
+                        total_entries,
+                    )?
+                };
+                for shard in others {
+                    let (shard_maxima, _) =
+                        shard.refine_shard_token_maxima(queries, span.clone(), tokens, &slots)?;
+                    copy_device_prefix(
+                        &shard_maxima,
+                        &shard.runtime.compute_stream,
+                        &incoming,
+                        &primary.runtime.compute_stream,
+                        total_entries,
+                    )?;
+                    primary.combine_refine_maxima(&primary_maxima, &incoming, total_entries)?;
+                }
+            }
+            let mut combined = primary_maxima.to_host_vec(&primary.runtime.compute_stream)?;
+            let mask = primary_mask.to_host_vec(&primary.runtime.compute_stream)?;
+
+            if let (Some(cpu), Some(host_q)) = (&self.cpu, cpu_queries.as_deref()) {
+                cpu.refine_token_maxima(&host_q[span], tokens, &pids, &mut combined)?;
+            }
+
+            let active_count = mask.iter().filter(|&&m| m != 0).count();
+            let scored = pids.iter().enumerate().map(|(cand_idx, &pid)| {
+                if active_count == 0 {
+                    return (pid, f32::NEG_INFINITY);
+                }
+                let row = &combined[cand_idx * tokens..(cand_idx + 1) * tokens];
+                let mut sum = 0.0f32;
+                for (t, &active) in mask.iter().enumerate() {
+                    if active != 0 {
+                        let m = row[t];
+                        if !m.is_finite() {
+                            return (pid, f32::NEG_INFINITY);
+                        }
+                        sum += m;
+                    }
+                }
+                (pid, sum)
+            });
+            results.push(finish_ranked(scored, top_k, num_cands, &primary.deleted));
+        }
+        Ok(results)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -392,15 +560,18 @@ mod tests {
                 centroids,
                 sizes,
                 local_sizes,
+                local_cell_sizes: counts.to_vec(),
                 pid_width: 4,
                 pids: DeviceBuffer::from_host(stream, &bytes)?,
                 residuals: DeviceBuffer::from_host(stream, &packed)?,
                 weights: DeviceBuffer::from_host(stream, &weights)?,
                 deleted: HashSet::new(),
+                document_ids: DocumentIds::Dense(9),
                 documents: DeviceDocumentIds {
                     count: 9,
                     sparse: None,
                 },
+                posting_map: std::sync::Mutex::new(None),
                 metadata: IndexMetadata {
                     num_chunks: 0,
                     nbits: 4,
@@ -434,6 +605,24 @@ mod tests {
         let result = index.search(&query, 1, 2, &options, None)?;
         assert_eq!(result[0].passage_ids, [0]);
         assert_eq!(result[0].scores, [1.2]);
+
+        // Stage-2 refinement across two CUDA shards takes element-wise max per
+        // query token across shards BEFORE summing over query tokens.
+        // PID 0 has token 0 on shard 0 ([0.6, 0.0] -> normalized [1.0, 0.0]) and
+        // token 1 on shard 1 ([0.0, 0.6] -> normalized [0.0, 1.0]) => exact MaxSim = 2.0.
+        // PID 1 only has token 0 on shard 0 ([1.0, 0.0]) => MaxSim = 1.0 + 0.0 = 1.0.
+        // PID 2 only has token 1 on shard 1 ([0.0, 1.0]) => MaxSim = 0.0 + 1.0 = 1.0.
+        let refined_opts = CudaSearchOptions {
+            k: 3,
+            refine_candidates: Some(3),
+            ..options
+        };
+        let refined = index.search(&query, 1, 2, &refined_opts, None)?;
+        assert_eq!(refined[0].passage_ids, [0, 1, 2]);
+        assert!((refined[0].scores[0] - 2.0).abs() < 1e-4);
+        assert!((refined[0].scores[1] - 1.0).abs() < 1e-4);
+        assert!((refined[0].scores[2] - 1.0).abs() < 1e-4);
+
         index.update_tombstones(&[0]);
         let result = index.search(&query, 1, 2, &options, None)?;
         assert_eq!(result[0].passage_ids, [1]);

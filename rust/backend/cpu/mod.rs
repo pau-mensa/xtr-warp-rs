@@ -6,5 +6,6 @@ pub mod encoding;
 pub mod index;
 pub(crate) mod int8_simd;
 pub(crate) mod kmeans;
+pub(crate) mod posting_map;
 pub mod residual;
 pub mod search;

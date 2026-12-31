@@ -593,6 +593,7 @@ class XTRWarp:
         show_progress: bool = True,
         *,
         cuda_workspace_bytes: int | None = None,
+        refine_candidates: int | None = None,
     ) -> list[list[tuple[int, float]]]:
         """Search with a padded array or a list of variable-length queries.
 
@@ -612,6 +613,9 @@ class XTRWarp:
             self.device == "cpu" or cuda_workspace_bytes <= 0
         ):
             message = "cuda_workspace_bytes requires a positive CUDA search budget"
+            raise ValueError(message)
+        if refine_candidates is not None and refine_candidates < 0:
+            message = "refine_candidates must be nonnegative"
             raise ValueError(message)
         round_half = self._precision == "float16"
         ragged = isinstance(queries_embeddings, (list, tuple))
@@ -658,6 +662,7 @@ class XTRWarp:
             centroid_score_threshold=threshold,
             max_candidates=max_candidates,
             subsets=subsets,
+            refine_candidates=refine_candidates,
         )
         if self.device == "cpu":
             return self._searcher.search(
